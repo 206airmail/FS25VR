@@ -47,6 +47,10 @@ struct FrameRecord {
 struct TurnSample { LARGE_INTEGER t; double yaw; };  // unwrapped heading (radians)
 constexpr int kTurnSamples = 16;
 
+// One calibration-marker sample per slot: placed-footprint offsets must be 512-byte aligned
+// (D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT).
+constexpr UINT kReadbackSlot = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+
 struct Chain {
     XrSwapchain                              handle = XR_NULL_HANDLE;
     std::vector<ID3D12Resource*>             images;
@@ -60,6 +64,12 @@ struct Chain {
     D3D12_CPU_DESCRIPTOR_HANDLE              stagingRtv[2]{};
     int                                      writeSet = 0;        // staging texture the game draws into
     bool                                     staged = false;      // menu screen: new image not yet copied
+    // Swapchain image checked out across calls: acquired but not yet waited on (the wait timed
+    // out or failed: wait on the same image again, never release it or acquire another), or
+    // waited on but not written (kept until written: releasing it would make the runtime show it)
+    bool                                     waitPending = false;
+    bool                                     held = false;
+    uint32_t                                 pendingIndex = 0;
 };
 
 struct State {
@@ -67,6 +77,7 @@ struct State {
     std::mutex           chainMtx;  // swapchain acquire/release (game thread) vs xrEndFrame (compositor)
     uint64_t             chainGen = 0;  // bumped (under chainMtx) whenever swapchains are destroyed
     bool                 compUsingChains = false;  // compositor is between acquire and xrEndFrame
+    UINT                 chainFailW = 0, chainFailH = 0;  // size whose swapchain build failed
 
     // compositor thread GPU objects (staging -> swapchain copies)
     ID3D12CommandAllocator*    cAlloc[3] = {};
@@ -343,6 +354,42 @@ XrPosef TurnCorrectedPose(int e, LARGE_INTEGER at)
         }                                                                                 \
     } while (0)
 
+// Keep a writable image (from AcquireWritable) checked out unwritten; the next AcquireWritable
+// returns it again.
+void HoldImage(Chain& c, uint32_t idx)
+{
+    c.held = true;
+    c.pendingIndex = idx;
+}
+
+// Acquire (unless a previous wait timed out) and wait for a writable swapchain image. False on a
+// timeout, which leaves the image acquired for the next call, or on an error.
+bool AcquireWritable(Chain& c, uint32_t& idx)
+{
+    if (c.held) {
+        c.held = false;
+        idx = c.pendingIndex;
+        return true;
+    }
+    if (!c.waitPending) {
+        XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+        if (XR_FAILED(xrAcquireSwapchainImage(c.handle, &ai, &c.pendingIndex))) return false;
+        c.waitPending = true;
+    }
+    XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wi.timeout = 100000000;  // 100 ms
+    XrResult r = xrWaitSwapchainImage(c.handle, &wi);
+    if (XR_FAILED(r) || r == XR_TIMEOUT_EXPIRED) {
+        // XR_TIMEOUT_EXPIRED is a success code: the image is not writable yet. On an error the
+        // session is going away; the next call waits on the same image until the chain is destroyed.
+        // (XR_SESSION_LOSS_PENDING is a success code too, and the image is writable.)
+        return false;
+    }
+    c.waitPending = false;
+    idx = c.pendingIndex;
+    return true;
+}
+
 void DestroyChain(Chain& c)
 {
     if (c.handle) xrDestroySwapchain(c.handle);
@@ -351,15 +398,33 @@ void DestroyChain(Chain& c)
     c = Chain{};
 }
 
+// Waits until the fence reaches v. Keeps waiting past a slow GPU; gives up (false) only when the
+// device is lost or after ~10 s, so a command allocator is never reset while the GPU still uses it.
+bool WaitFence(ID3D12Fence* fence, UINT64 v, HANDLE ev)
+{
+    // A lost device reports UINT64_MAX as the completed value: that is not completion.
+    auto done = [&] {
+        UINT64 c = fence->GetCompletedValue();
+        return c != UINT64_MAX && c >= v;
+    };
+    if (done()) return true;
+    fence->SetEventOnCompletion(v, ev);
+    // the event is only a wakeup: a late signal from an earlier timed-out wait can set it too
+    for (int i = 0; i < 10; i++) {
+        WaitForSingleObject(ev, 1000);
+        if (done()) return true;
+        if (FAILED(S.device->GetDeviceRemovedReason())) break;
+    }
+    Log("GPU fence wait gave up (fence %llu, waiting for %llu)", fence->GetCompletedValue(), v);
+    return false;
+}
+
 void WaitGpuIdle()
 {
     if (!S.fence || !S.queue) return;
     UINT64 v = ++S.fenceValue;
     S.queue->Signal(S.fence, v);
-    if (S.fence->GetCompletedValue() < v) {
-        S.fence->SetEventOnCompletion(v, S.fenceEvent);
-        WaitForSingleObject(S.fenceEvent, 2000);
-    }
+    WaitFence(S.fence, v, S.fenceEvent);
 }
 
 void DestroySwapchains()
@@ -374,6 +439,7 @@ void DestroySwapchains()
     S.eyeValid[0] = S.eyeValid[1] = false;
     S.pairReady = false;
     S.pairMask = 0;
+    S.quadValid = false;
 }
 
 void DestroySession()
@@ -382,6 +448,7 @@ void DestroySession()
     if (S.local) xrDestroySpace(S.local), S.local = XR_NULL_HANDLE;
     if (S.view) xrDestroySpace(S.view), S.view = XR_NULL_HANDLE;
     if (S.session) xrDestroySession(S.session), S.session = XR_NULL_HANDLE;
+    S.chainFailW = S.chainFailH = 0;
     S.running = false;
     S.frameBegun = false;
     S.sessionState = XR_SESSION_STATE_UNKNOWN;
@@ -403,7 +470,7 @@ bool InitGpu()
     D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_READBACK};
     D3D12_RESOURCE_DESC rd = {};
     rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    rd.Width = 256 * 8;
+    rd.Width = kReadbackSlot * 8;
     rd.Height = 1;
     rd.DepthOrArraySize = 1;
     rd.MipLevels = 1;
@@ -440,11 +507,11 @@ void ProcessSamples()
             S.samples[keep++] = sm;
             continue;
         }
-        D3D12_RANGE range = {(SIZE_T)sm.slot * 256, (SIZE_T)sm.slot * 256 + 4};
+        D3D12_RANGE range = {(SIZE_T)sm.slot * kReadbackSlot, (SIZE_T)sm.slot * kReadbackSlot + 4};
         BYTE* p = nullptr;
         if (FAILED(S.readback->Map(0, &range, (void**)&p))) continue;
         BYTE px[4];
-        memcpy(px, p + sm.slot * 256, 4);
+        memcpy(px, p + sm.slot * kReadbackSlot, 4);
         D3D12_RANGE none = {0, 0};
         S.readback->Unmap(0, &none);
         BYTE r = px[0], g = px[1], b = px[2];
@@ -617,7 +684,11 @@ bool CreateChain(Chain& c, uint32_t w, uint32_t h, UINT rtvOffset, UINT stagingR
     XR_CHECK(xrEnumerateSwapchainImages(c.handle, 0, &n, nullptr));
     std::vector<XrSwapchainImageD3D12KHR> imgs(n, {XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR});
     XR_CHECK(xrEnumerateSwapchainImages(c.handle, n, &n, (XrSwapchainImageBaseHeader*)imgs.data()));
-    if (n > 8) n = 8;
+    if (n > 8) {
+        // only 8 render target views per chain; an image index past them would be out of range
+        Log("OpenXR swapchain has %u images, at most 8 are supported", n);
+        return false;
+    }
     c.w = w;
     c.h = h;
     c.rtvBase = S.rtvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -636,7 +707,10 @@ bool CreateChain(Chain& c, uint32_t w, uint32_t h, UINT rtvOffset, UINT stagingR
 
 bool EnsureSwapchains(UINT w, UINT h)
 {
-    if (S.eyes[0].handle && S.eyes[0].w == w && S.eyes[0].h == h) return true;
+    if (S.eyes[0].handle && S.eyes[1].handle && S.quad.handle && S.eyes[0].w == w && S.eyes[0].h == h)
+        return true;
+    // a failed build is not retried every frame for the same size (only after a new session)
+    if (w == S.chainFailW && h == S.chainFailH) return false;
     if (S.compUsingChains) return false;  // compositor is submitting them; rebuild on a later frame
     DestroySwapchains();
     D3D12_DESCRIPTOR_HEAP_DESC hd = {};
@@ -646,8 +720,13 @@ bool EnsureSwapchains(UINT w, UINT h)
     S.rtvInc = S.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     int sets = S.async ? 2 : 0;
     if (!CreateChain(S.eyes[0], w, h, 0, 24, sets) || !CreateChain(S.eyes[1], w, h, 8, 26, sets) ||
-        !CreateChain(S.quad, w, h, 16, 28, S.async ? 1 : 0))
+        !CreateChain(S.quad, w, h, 16, 28, S.async ? 1 : 0)) {
+        Log("could not create the OpenXR swapchains %ux%u", w, h);
+        DestroySwapchains();  // no half-built set (the size check above looks at every chain)
+        S.chainFailW = w, S.chainFailH = h;
         return false;
+    }
+    S.chainFailW = S.chainFailH = 0;
     Log("OpenXR swapchains created %ux%u", w, h);
     return true;
 }
@@ -813,24 +892,16 @@ bool CopyToChain(Chain& chain, ID3D12Resource* bb, DXGI_FORMAT bbFormat, bool sa
     uint32_t idx = 0;
     if (!S.async) {
         LARGE_INTEGER a0 = Now();
-        XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-        if (XR_FAILED(xrAcquireSwapchainImage(chain.handle, &ai, &idx))) return false;
-        XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-        wi.timeout = 100000000;  // 100 ms
-        XrResult waited = xrWaitSwapchainImage(chain.handle, &wi);
+        bool writable = AcquireWritable(chain, idx);
         S.tChainWait += Seconds(a0, Now());
-        if (XR_FAILED(waited)) {
-            XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-            xrReleaseSwapchainImage(chain.handle, &ri);
-            return false;
-        }
+        if (!writable) return false;
     }
 
     int a = S.allocIndex;
     S.allocIndex = (S.allocIndex + 1) % kAllocs;
-    if (S.fence->GetCompletedValue() < S.allocFence[a]) {
-        S.fence->SetEventOnCompletion(S.allocFence[a], S.fenceEvent);
-        WaitForSingleObject(S.fenceEvent, 1000);
+    if (!WaitFence(S.fence, S.allocFence[a], S.fenceEvent)) {
+        if (!S.async) HoldImage(chain, idx);  // unwritten: never release it
+        return false;
     }
     S.alloc[a]->Reset();
     S.cl->Reset(S.alloc[a], nullptr);
@@ -851,7 +922,7 @@ bool CopyToChain(Chain& chain, ID3D12Resource* bb, DXGI_FORMAT bbFormat, bool sa
         D3D12_TEXTURE_COPY_LOCATION dst = {};
         dst.pResource = S.readback;
         dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        dst.PlacedFootprint.Offset = (UINT64)markerSlot * 256;
+        dst.PlacedFootprint.Offset = (UINT64)markerSlot * kReadbackSlot;
         dst.PlacedFootprint.Footprint = {bbFormat, 1, 1, 1, 256};
         D3D12_TEXTURE_COPY_LOCATION src = {};
         src.pResource = bb;
@@ -872,7 +943,11 @@ bool CopyToChain(Chain& chain, ID3D12Resource* bb, DXGI_FORMAT bbFormat, bool sa
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
     S.cl->ResourceBarrier(1, &b);
     RecordMirror(bb, mirror);
-    S.cl->Close();
+    if (FAILED(S.cl->Close())) {
+        // recording failed (device lost): nothing was written
+        if (!S.async) HoldImage(chain, idx);
+        return false;
+    }
     ID3D12CommandList* lists[] = {S.cl};
     S.queue->ExecuteCommandLists(1, lists);
     S.allocFence[a] = ++S.fenceValue;
@@ -945,9 +1020,9 @@ void DumpBackbuffer(ID3D12Resource* bb, int eye)
         return;
     int a = S.allocIndex;
     S.allocIndex = (S.allocIndex + 1) % kAllocs;
-    if (S.fence->GetCompletedValue() < S.allocFence[a]) {
-        S.fence->SetEventOnCompletion(S.allocFence[a], S.fenceEvent);
-        WaitForSingleObject(S.fenceEvent, 1000);
+    if (!WaitFence(S.fence, S.allocFence[a], S.fenceEvent)) {
+        buf->Release();
+        return;
     }
     S.alloc[a]->Reset();
     S.cl->Reset(S.alloc[a], nullptr);
@@ -1223,10 +1298,7 @@ int RecordStagingCopies(Chain* chains[3], const bool copy[3], const uint32_t idx
     }
     int a = S.cIndex;
     S.cIndex = (S.cIndex + 1) % 3;
-    if (S.cFence->GetCompletedValue() < S.cAllocFence[a]) {
-        S.cFence->SetEventOnCompletion(S.cAllocFence[a], S.cEvent);
-        WaitForSingleObject(S.cEvent, 1000);
-    }
+    if (!WaitFence(S.cFence, S.cAllocFence[a], S.cEvent)) return 0;
     S.cAlloc[a]->Reset();
     S.cList->Reset(S.cAlloc[a], nullptr);
     int n = 0;
@@ -1252,7 +1324,7 @@ int RecordStagingCopies(Chain* chains[3], const bool copy[3], const uint32_t idx
         S.cList->ResourceBarrier(2, b);
         n++;
     }
-    S.cList->Close();
+    if (FAILED(S.cList->Close())) return 0;  // recording failed (device lost): nothing copied
     ID3D12CommandList* lists[] = {S.cList};
     S.queue->ExecuteCommandLists(1, lists);
     S.cAllocFence[a] = ++S.cFenceValue;
@@ -1317,16 +1389,13 @@ void CompositorFrame()
     uint32_t idx[3] = {};
     for (int i = 0; i < 3; i++) {
         if (!copy[i]) continue;
-        XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-        if (XR_FAILED(xrAcquireSwapchainImage(chains[i]->handle, &ai, &idx[i]))) { copy[i] = false; continue; }
-        XrSwapchainImageWaitInfo wi2{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-        wi2.timeout = 100000000;  // 100 ms
-        if (XR_FAILED(xrWaitSwapchainImage(chains[i]->handle, &wi2))) {
-            XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-            xrReleaseSwapchainImage(chains[i]->handle, &ri);
-            copy[i] = false;
-        }
+        if (!AcquireWritable(*chains[i], idx[i])) copy[i] = false;
     }
+    // a stereo pair is copied only when both eyes are writable (no mixing of two pairs); an eye
+    // whose image is ready alone keeps it for the next frame
+    if (copy[0] != copy[1])
+        for (int e = 0; e < 2; e++)
+            if (copy[e]) HoldImage(*chains[e], idx[e]), copy[e] = false;
     LARGE_INTEGER a1 = Now();
 
     // 3. under the lock (so the game cannot overwrite a staging texture before the copy executes):
@@ -1339,14 +1408,18 @@ void CompositorFrame()
     uint32_t layerCount = 0;
     uint64_t gen;
     int copied = 0;
+    bool written[3] = {false, false, false};
     {
         std::lock_guard<std::recursive_mutex> lock(S.mtx);
         // the newest pair: the game may have published another since step 1 (into the other
         // staging textures), which is read together with its poses here under the lock
         const int set[3] = {S.readySet, S.readySet, 0};
         if (copy[0] || copy[1] || copy[2]) copied = RecordStagingCopies(chains, copy, idx, set);
+        // nothing recorded (GPU wait gave up): the images stay checked out unwritten (step 4) and
+        // the previous images and poses stay in use
+        for (int i = 0; i < 3; i++) written[i] = copy[i] && copied > 0;
         for (int e = 0; e < 2; e++)
-            if (copy[e]) {
+            if (written[e]) {
                 S.eyePose[e] = S.readyPose[e];
                 S.eyeFov[e] = S.readyFov[e];
                 S.eyeYaw[e] = S.readyYaw[e];
@@ -1354,8 +1427,8 @@ void CompositorFrame()
                 S.eyeGen[e] = S.readyGen[e];
                 S.eyeValid[e] = true;
             }
-        if (copy[0] || copy[1]) S.pairReady = false;
-        if (copy[2]) {
+        if (written[0] || written[1]) S.pairReady = false;
+        if (written[2]) {
             S.quadValid = true;
             chains[2]->staged = false;
         }
@@ -1398,9 +1471,11 @@ void CompositorFrame()
 
     // 4. hand the images back (the runtime waits on the queue for the copies) and end the frame
     for (int i = 0; i < 3; i++)
-        if (copy[i]) {
+        if (written[i]) {
             XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
             xrReleaseSwapchainImage(chains[i]->handle, &ri);
+        } else if (copy[i]) {
+            HoldImage(*chains[i], idx[i]);  // nothing recorded: keep showing the previous image
         }
     XrFrameEndInfo fe{XR_TYPE_FRAME_END_INFO};
     fe.displayTime = fs.predictedDisplayTime;
