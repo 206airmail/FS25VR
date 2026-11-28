@@ -115,6 +115,12 @@ int L_setSymmetric(lua_State* L)
     return 0;
 }
 
+int L_getSymmetric(lua_State* L)
+{
+    PushBool(L, g_config.symmetricFrustum);  // starts from symmetricFrustum in the ini
+    return 1;
+}
+
 int L_recenter(lua_State* L)
 {
     vr::RequestRecenter();
@@ -152,6 +158,7 @@ int Hook_setStereoRendering(lua_State* L)
         {"recenter", L_recenter},
         {"calibrating", L_calibrating},
         {"setSymmetric", L_setSymmetric},
+        {"getSymmetric", L_getSymmetric},
         {"setTurn", L_setTurn},
         {"status", L_status},
     };

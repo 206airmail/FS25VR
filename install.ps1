@@ -107,8 +107,28 @@ if ($Uninstall) {
         Remove-Item (Join-Path $x64 $f) -ErrorAction SilentlyContinue
     }
     Remove-Item $zip -ErrorAction SilentlyContinue
-    $bak = Join-Path $ProfileDir "game.xml.fs25vr-backup"
-    if (Test-Path $bak) { Copy-Item $bak (Join-Path $ProfileDir "game.xml") -Force; Remove-Item $bak }
+    # Put back only the settings the installer changed; the rest of game.xml may have been changed
+    # by the player since, and a whole-file restore would wipe that.
+    $gameXml = Join-Path $ProfileDir "game.xml"
+    $bak = "$gameXml.fs25vr-backup"
+    if (Test-Path $bak) {
+        if (Test-Path $gameXml) {
+            [xml]$old = Get-Content $bak
+            [xml]$cur = Get-Content $gameXml
+            $od = $old.game.graphic.display
+            $cd = $cur.game.graphic.display
+            $cd.width = $od.width; $cd.height = $od.height; $cd.fullscreenMode = $od.fullscreenMode
+            $cd.vsync.InnerText = $od.vsync.InnerText
+            $cur.game.graphic.renderer = $old.game.graphic.renderer
+            $cur.Save($gameXml)
+            Write-Host "game.xml: render size, window mode, vsync and renderer restored"
+            Remove-Item $bak
+        } else {
+            # no current game.xml (the player deleted it): the backup is the only copy left
+            Move-Item $bak $gameXml
+            Write-Host "game.xml: restored from the backup"
+        }
+    }
     Write-Host "fs25vr removed from $GameDir"
     return
 }

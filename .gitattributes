@@ -1,0 +1,6 @@
+# Shell scripts must keep LF endings (a CR breaks the shebang and every command under bash).
+*.sh text eol=lf
+# Windows scripts and their documentation use CRLF.
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+dist/release/*.txt text eol=crlf

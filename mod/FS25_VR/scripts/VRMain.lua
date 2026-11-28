@@ -72,6 +72,10 @@ function VRMod:loadMap(name)
     if ok and type(api) == "table" and api.getView ~= nil then
         self.api = api
         log("native bridge v%d connected (%s)", api.version or 0, api.status and api.status() or "?")
+        -- F6 toggles the bridge's projection mode, which starts from symmetricFrustum in its ini
+        if api.getSymmetric ~= nil then
+            VRMod.symmetric = api.getSymmetric()
+        end
     else
         self.api = nil
         log("native bridge not found - install dinput8.dll and openxr_loader.dll into the game's x64 folder")
@@ -88,8 +92,8 @@ function VRMod:loadMap(name)
         g_inputBinding:endActionEventsModification()
     end
 
-    self.eyeNode = createTransformGroup("vrEye")
-    link(getRootNode(), self.eyeNode)
+    -- Helper nodes stay linked to the root node: anything linked under a vehicle's node is deleted
+    -- with the vehicle. The eye pose is composed in Lua (applyEye) instead of linking under the anchor.
     self.worldAnchor = createTransformGroup("vrWorldAnchor")
     link(getRootNode(), self.worldAnchor)
 
@@ -123,7 +127,8 @@ function VRMod:updateHud(inVr)
     end
     if inVr and VRMod.hideHud then
         local visible = hud.getIsVisible == nil or hud:getIsVisible()
-        if not self.hudHidden and visible then
+        -- also when the game showed the HUD again behind our back (the flag alone would latch)
+        if visible then
             hud:setIsVisible(false)
             self.hudHidden = true
         end
@@ -159,13 +164,9 @@ function VRMod:deleteMap()
         self:restoreCamera(cam, true)
     end
     self.cams = {}
-    if self.eyeNode ~= nil and entityExists(self.eyeNode) then
-        delete(self.eyeNode)
-    end
     if self.worldAnchor ~= nil and entityExists(self.worldAnchor) then
         delete(self.worldAnchor)
     end
-    self.eyeNode = nil
     self.worldAnchor = nil
     if self.markerOverlay ~= nil and self.markerOverlay ~= 0 then
         delete(self.markerOverlay)
@@ -209,11 +210,13 @@ function VRMod:installHooks()
         end)
     -- Hand tool crosshairs are drawn at the screen centre. Each eye's frustum is off-centre, so
     -- move them to where that eye's straight-ahead direction lands; both eyes then agree.
-    if HandTool ~= nil and HandTool.createCrosshairOverlay ~= nil then
-        HandTool.createCrosshairOverlay = Utils.overwrittenFunction(HandTool.createCrosshairOverlay,
-            function(tool, superFunc, ...)
+    -- (createCrosshairOverlayFromFile builds its own overlay, e.g. the spray can's, so it needs the hook too)
+    for _, fn in ipairs({"createCrosshairOverlay", "createCrosshairOverlayFromFile"}) do
+        if HandTool ~= nil and HandTool[fn] ~= nil then
+            HandTool[fn] = Utils.overwrittenFunction(HandTool[fn], function(tool, superFunc, ...)
                 return VRMod:wrapCrosshair(superFunc(tool, ...))
             end)
+        end
     end
     log("camera hooks installed (PlayerCamera.%s)", playerUpdate)
 end
@@ -240,7 +243,7 @@ end
 
 -- True when the 3D view should be rendered stereoscopically this frame.
 function VRMod:isStereoAllowed()
-    if not self.enabled or self.api == nil or self.eyeNode == nil then
+    if not self.enabled or self.api == nil or self.worldAnchor == nil then
         return false
     end
     if g_gui ~= nil and g_gui:getIsGuiVisible() then
@@ -312,7 +315,7 @@ function VRMod:applyEye(cam, anchorFn)
     end
     -- the offset only changes on the first frame of a pair, so both images of a pair agree
     self.activeOffsetKey = offsetKey
-    if not second or offsetKey ~= self.pairOffsetKey then
+    if not second or offsetKey ~= self.pairOffsetKey or self.pairOx == nil then
         self.pairOffsetKey = offsetKey
         local o = offsetKey ~= nil and self.offsets[offsetKey] or nil
         if o ~= nil then
@@ -334,13 +337,13 @@ function VRMod:applyEye(cam, anchorFn)
         s.fov = fov  -- the game's own field of view
     end
 
-    if getParent(self.eyeNode) ~= anchor then
-        link(anchor, self.eyeNode)
-    end
-    setTranslation(self.eyeNode, px, py, pz)
-    setQuaternion(self.eyeNode, qx, qy, qz, qw)
-    local wx, wy, wz = getWorldTranslation(self.eyeNode)
-    local wqx, wqy, wqz, wqw = getWorldQuaternion(self.eyeNode)
+    -- eye pose in the world = anchor's world transform * (head position, head rotation)
+    local wx, wy, wz = localToWorld(anchor, px, py, pz)
+    local ax, ay, az, aw = getWorldQuaternion(anchor)
+    local wqx = aw * qx + ax * qw + ay * qz - az * qy
+    local wqy = aw * qy - ax * qz + ay * qw + az * qx
+    local wqz = aw * qz + ax * qy - ay * qx + az * qw
+    local wqw = aw * qw - ax * qx - ay * qy - az * qz
     setWorldTranslation(cam, wx, wy, wz)
     setWorldQuaternion(cam, wqx, wqy, wqz, wqw)
     setFovY(cam, fovY)
@@ -451,9 +454,19 @@ function VRMod:getSeatAnchor(vcam)
         end
         local node = createTransformGroup("vrSeatNode")
         link(parent, node)
-        local tx, ty, tz = localToLocal(posNode, parent, 0, 0, 0)
-        local dx, _, dz = localDirectionToLocal(posNode, parent, 0, 0, 1)
-        setTranslation(node, tx, ty, tz)
+        -- Built lazily, so the camera's live pose may already include look rotation or zoom
+        -- translation; use the pose the game recorded at load for a stable seat.
+        if vcam.origTransX ~= nil then
+            setTranslation(node, vcam.origTransX, vcam.origTransY, vcam.origTransZ)
+        else
+            setTranslation(node, localToLocal(posNode, parent, 0, 0, 0))
+        end
+        if vcam.rotateNode == posNode and vcam.origRotX ~= nil then
+            setRotation(node, vcam.origRotX, vcam.origRotY, vcam.origRotZ)
+        else
+            setRotation(node, getRotation(posNode))
+        end
+        local dx, _, dz = localDirectionToLocal(node, parent, 0, 0, 1)
         if math.abs(dx) + math.abs(dz) > 0.0001 then
             setDirection(node, dx, 0, dz, 0, 1, 0)
         else
@@ -711,7 +724,8 @@ function VRMod:update(dt)
     self:updateOffset(dt)
 
     -- leaving stereo (menus, toggle): give the camera its normal projection back
-    if not self:isStereoAllowed() then
+    -- (also when the headset stops: the bridge no longer renders, so the game's projection must return)
+    if not self:isStereoAllowed() or not running then
         VRMod.crosshairDX, VRMod.crosshairDY = 0, 0
         for cam, s in pairs(self.cams) do
             if s.applied or s.projApplied then
