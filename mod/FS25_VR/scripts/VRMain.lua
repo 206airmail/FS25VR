@@ -289,7 +289,9 @@ function VRMod:applyEye(cam, anchorFn)
     if not ok then
         return false
     end
-    local anchor, offsetKey = anchorFn(eye, frame, second)
+    -- liveYaw: the heading the anchor would have now if it were not held for the second eye
+    -- turnContext: 1 = on foot (first person), 2 = vehicle cab, 3 = other camera (see setTurn)
+    local anchor, offsetKey, liveYaw, turnContext = anchorFn(eye, frame, second)
     if anchor == nil then
         return false
     end
@@ -336,6 +338,14 @@ function VRMod:applyEye(cam, anchorFn)
     s.projApplied = true
     self.lastFrame = frame
     self.markerFrame = frame
+    -- The headset turns each image by the heading change since it was rendered, so turns by
+    -- mouse, stick or vehicle look smooth at the headset's refresh rate (bridge 0.1.11+).
+    if self.api.setTurn ~= nil then
+        local renderYaw = VRMod.headingOfNode(anchor)
+        if renderYaw ~= nil then
+            self.api.setTurn(renderYaw, liveYaw or renderYaw, cam, turnContext or 3)
+        end
+    end
     -- this eye's forward direction lands at (0.5 - offX, 0.5 - offY) on screen
     VRMod.crosshairDX, VRMod.crosshairDY = -offX, -offY
     if not self.didInitialRecenter then
@@ -372,12 +382,25 @@ function VRMod:setWorldAnchor(x, y, z, dirX, dirZ)
     return self.worldAnchor
 end
 
--- Anchor at the game camera's position with its heading only.
-function VRMod:getLevelAnchorForCamera(cam)
-    local x, y, z = getWorldTranslation(cam)
+-- Heading (radians about the world's up axis) of a direction in the world, in the convention of
+-- setWorldAnchor and the bridge: atan2(-x, -z) of the forward (-Z) direction.
+function VRMod.headingOf(dx, dz)
+    if math.abs(dx) + math.abs(dz) < 0.0001 then
+        return nil
+    end
+    return math.atan2(-dx, -dz)
+end
+
+function VRMod.headingOfNode(node)
+    local dx, _, dz = localDirectionToWorld(node, 0, 0, -1)
+    return VRMod.headingOf(dx, dz)
+end
+
+-- The game camera's heading direction (dx, dz): its forward direction, or its up vector when it
+-- looks straight up or down.
+function VRMod:getCameraHeadingDir(cam)
     local dx, _, dz = localDirectionToWorld(cam, 0, 0, -1)
     if math.abs(dx) + math.abs(dz) < 0.05 then
-        -- looking straight up or down: use the camera's up vector for the heading
         local ux, _, uz = localDirectionToWorld(cam, 0, 1, 0)
         local _, fy, _ = localDirectionToWorld(cam, 0, 0, -1)
         if fy < 0 then
@@ -386,6 +409,13 @@ function VRMod:getLevelAnchorForCamera(cam)
             dx, dz = -ux, -uz
         end
     end
+    return dx, dz
+end
+
+-- Anchor at the game camera's position with its heading only.
+function VRMod:getLevelAnchorForCamera(cam)
+    local x, y, z = getWorldTranslation(cam)
+    local dx, dz = self:getCameraHeadingDir(cam)
     return self:setWorldAnchor(x, y, z, dx, dz)
 end
 
@@ -430,10 +460,10 @@ function VRMod:onVehicleCameraUpdated(vcam)
     self:applyEye(cam, function(eye, frame, second)
         if vcam.isInside then
             local file = vcam.vehicle ~= nil and vcam.vehicle.configFileName or "unknown"
-            return self:getSeatAnchor(vcam), "cab:" .. file
+            return self:getSeatAnchor(vcam), "cab:" .. file, nil, 2
         end
         if self:holdWorldAnchor(cam, eye, frame, second) then
-            return self.worldAnchor
+            return self.worldAnchor, nil, VRMod.headingOf(self:getCameraHeadingDir(cam))
         end
         return self:getLevelAnchorForCamera(cam)
     end)
@@ -452,16 +482,24 @@ function VRMod:onPlayerCameraUpdated(pc)
     end
     self:applyEye(cam, function(eye, frame, second)
         local offsetKey = cam == pc.firstPersonCamera and "foot" or nil
+        local body = cam == pc.firstPersonCamera and pc.pitchNode ~= nil and pc.yawNode ~= nil
         if self:holdWorldAnchor(cam, eye, frame, second) then
-            return self.worldAnchor, offsetKey
+            local liveYaw
+            if body then
+                local dx, _, dz = localDirectionToWorld(pc.yawNode, 0, 0, 1)
+                liveYaw = VRMod.headingOf(dx, dz)
+            else
+                liveYaw = VRMod.headingOf(self:getCameraHeadingDir(cam))
+            end
+            return self.worldAnchor, offsetKey, liveYaw, body and 1 or 3
         end
-        if cam == pc.firstPersonCamera and pc.pitchNode ~= nil and pc.yawNode ~= nil then
+        if body then
             -- body anchor: head position without view bobbing, heading from the body yaw
             local x, y, z = getWorldTranslation(pc.pitchNode)
             local dx, _, dz = localDirectionToWorld(pc.yawNode, 0, 0, 1)
-            return self:setWorldAnchor(x, y, z, dx, dz), offsetKey
+            return self:setWorldAnchor(x, y, z, dx, dz), offsetKey, nil, 1
         end
-        return self:getLevelAnchorForCamera(cam), offsetKey
+        return self:getLevelAnchorForCamera(cam), offsetKey, nil, 3
     end)
 end
 

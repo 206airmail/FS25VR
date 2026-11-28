@@ -26,6 +26,11 @@ void OnResizeBuffers();
 bool IsRunning();
 bool GetView(EyeView& out);
 void RequestRecenter();
+// The camera anchor's heading in the game world (radians): the one this frame's image is rendered
+// with, and the live one (they differ while the mod holds the anchor for the second eye). 'key'
+// identifies the camera; a new key starts a new turn history. 'context': 1 = on foot (first
+// person), 2 = vehicle cab, 3 = any other camera.
+void SetTurn(double renderYaw, double liveYaw, double key, int context);
 void SetSymmetricFrustum(bool on);
 bool IsCalibrating();
 bool NextFrameIsSecondEye();  // main thread, before the frame runs  // the mod should draw the latency marker this frame

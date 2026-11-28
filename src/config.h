@@ -15,6 +15,7 @@ struct Config {
     bool  clipMouse       = true;   // keep the cursor inside the game window while it is focused
     bool  showCursor      = true;   // draw the mouse pointer into the headset image
     bool  asyncSubmit     = true;   // headset frame loop on its own thread; the game never waits for it
+    int   turnReprojection = 1;     // headset smooths turns: 0 off, 1 on foot, 2 also vehicles/other cameras
     bool  profile         = false;  // GPU timestamps + per-frame CSV
     bool  forceRender     = false;  // debug: do the full VR copy even when the headset is idle
     bool  deferPatches    = false;  // debug: skip the load-time engine scan (simulates a DRM-wrapped exe)

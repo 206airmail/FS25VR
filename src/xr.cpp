@@ -34,7 +34,18 @@ struct FrameRecord {
     int      eye = 0;
     XrPosef  pose{};   // raw LOCAL-space pose the image is rendered from
     XrFovf   fov{};    // frustum actually rendered (may be wider than the eye's)
+    float    yaw = 0;  // game heading of the camera anchor the image was rendered with (radians)
+    bool     hasYaw = false;
+    uint32_t turnGen = 0;  // turn history it belongs to (see State::turnGen)
 };
+
+// Turning by mouse, stick or vehicle (the camera anchor's heading in the game world) is invisible
+// to the OpenXR compositor, which only re-aligns images for head motion. Each eye image changes
+// at half the game's frame rate, so such turns would advance in visible steps. Instead, every
+// headset frame submits each image with its render pose rotated by the heading change since it was
+// rendered: the compositor then turns the image smoothly at the headset's rate, like head motion.
+struct TurnSample { LARGE_INTEGER t; double yaw; };  // unwrapped heading (radians)
+constexpr int kTurnSamples = 16;
 
 struct Chain {
     XrSwapchain                              handle = XR_NULL_HANDLE;
@@ -116,6 +127,19 @@ struct State {
     int            readySet = 0;         // staging textures holding it
     XrPosef        readyPose[2]{};
     XrFovf         readyFov[2]{};
+
+    // heading each submitted image was rendered with (see TurnSample)
+    float          pairYaw[2]{}, readyYaw[2]{}, eyeYaw[2]{};
+    bool           pairHasYaw[2]{}, readyHasYaw[2]{}, eyeHasYaw[2]{};
+    uint32_t       pairGen[2]{}, readyGen[2]{}, eyeGen[2]{};
+    // live heading reported by the mod every game frame, newest last
+    TurnSample     turn[kTurnSamples]{};
+    int            turnCount = 0;
+    double         turnKey = 0;          // camera the samples belong to (a change resets them)
+    double         turnLastRaw = 0;      // newest heading as reported (before unwrapping)
+    uint32_t       turnGen = 1;          // bumped when the history restarts (new camera or a cut):
+                                         // images from an older history are never turned
+    double         statTurnMax = 0;      // largest correction applied in the stats window (radians)
 
     // async submission: a compositor thread owns the OpenXR frame loop
     bool           async = true;
@@ -246,6 +270,63 @@ XrPosef YawOnly(const XrPosef& p)
     r.orientation = {0, sinf(yaw * 0.5f), 0, cosf(yaw * 0.5f)};
     r.position = p.position;
     return r;
+}
+
+double WrapAngle(double a)
+{
+    const double kPi = 3.14159265358979323846;
+    a = fmod(a + kPi, 2.0 * kPi);
+    if (a < 0) a += 2.0 * kPi;
+    return a - kPi;
+}
+
+// Heading at time 'at', from a straight-line fit through the last ~80 ms of samples. On frames
+// where the simulation is frozen a vehicle's heading repeats, so the samples advance in steps; the
+// fit follows the average turn rate instead. Extrapolates at most 50 ms past the newest sample.
+// Caller holds S.mtx.
+bool PredictYaw(LARGE_INTEGER at, double& out)
+{
+    if (S.turnCount == 0) return false;
+    const TurnSample& last = S.turn[S.turnCount - 1];
+    double age = Seconds(last.t, at);
+    if (age > 0.15) return false;  // the mod stopped reporting (menu, other camera)
+    double st = 0, sy = 0, stt = 0, sty = 0;
+    int n = 0;
+    double span = 0;
+    for (int i = S.turnCount - 1; i >= 0; i--) {
+        double t = -Seconds(S.turn[i].t, last.t);  // <= 0, relative to the newest sample
+        if (t < -0.08) break;
+        st += t, sy += S.turn[i].yaw, stt += t * t, sty += t * S.turn[i].yaw;
+        n++;
+        span = -t;
+    }
+    if (n < 2 || span < 0.01) {
+        out = last.yaw;
+        return true;
+    }
+    double tm = st / n, ym = sy / n;
+    double var = stt / n - tm * tm;
+    double rate = var > 1e-9 ? (sty / n - tm * ym) / var : 0.0;
+    out = ym + rate * (std::min(age, 0.05) - tm);
+    return true;
+}
+
+// Render pose of eye image 'e' rotated by the heading change since it was rendered, about the
+// vertical axis through the recentre point (the origin of the mod's camera anchor). The numpad
+// head offset moves that pivot slightly; the error is negligible for the small angles involved.
+// Caller holds S.mtx.
+XrPosef TurnCorrectedPose(int e, LARGE_INTEGER at)
+{
+    // Both eyes or neither: turning only one would split the eyes horizontally.
+    double live;
+    if (!g_config.turnReprojection || !S.eyeHasYaw[0] || !S.eyeHasYaw[1] || S.eyeGen[0] != S.turnGen ||
+        S.eyeGen[1] != S.turnGen || !PredictYaw(at, live))
+        return S.eyePose[e];
+    // Clamped, never dropped: a very fast turn then lags a little instead of snapping back.
+    float theta = (float)std::clamp(WrapAngle((double)S.eyeYaw[e] - live), -0.6, 0.6);
+    if (fabsf(theta) > S.statTurnMax) S.statTurnMax = fabsf(theta);
+    XrPosef rot{{0, sinf(theta * 0.5f), 0, cosf(theta * 0.5f)}, {0, 0, 0}};
+    return PoseCompose(PoseCompose(S.recenter, rot), PoseCompose(PoseInverse(S.recenter), S.eyePose[e]));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1038,6 +1119,9 @@ void CopyFrame(IDXGISwapChain* swap)
                     S.pairMask |= 1 << rec.eye;
                     S.pairPose[rec.eye] = rec.pose;
                     S.pairFov[rec.eye] = rec.fov;
+                    S.pairYaw[rec.eye] = rec.yaw;
+                    S.pairHasYaw[rec.eye] = rec.hasYaw;
+                    S.pairGen[rec.eye] = rec.turnGen;
                     if (closer) {
                         if (S.pairMask == 3) {
                             int set = S.eyes[rec.eye].writeSet;
@@ -1045,6 +1129,9 @@ void CopyFrame(IDXGISwapChain* swap)
                             for (int e = 0; e < 2; e++) {
                                 S.readyPose[e] = S.pairPose[e];
                                 S.readyFov[e] = S.pairFov[e];
+                                S.readyYaw[e] = S.pairYaw[e];
+                                S.readyHasYaw[e] = S.pairHasYaw[e];
+                                S.readyGen[e] = S.pairGen[e];
                                 S.eyes[e].writeSet = set ^ 1;  // the next pair goes into the other textures
                             }
                             S.pairReady = true;
@@ -1055,6 +1142,9 @@ void CopyFrame(IDXGISwapChain* swap)
                     S.eyeValid[rec.eye] = true;
                     S.eyePose[rec.eye] = rec.pose;
                     S.eyeFov[rec.eye] = rec.fov;
+                    S.eyeYaw[rec.eye] = rec.yaw;
+                    S.eyeHasYaw[rec.eye] = rec.hasYaw;
+                    S.eyeGen[rec.eye] = rec.turnGen;
                 }
             }
         } else if (CopyToChain(S.quad, bb, desc.Format, false, Mirror::None, &cursor)) {
@@ -1083,8 +1173,9 @@ void SubmitFrame()
     XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
     if (S.shouldRender || g_config.forceRender) {
         if (S.showStereo && S.eyeValid[0] && S.eyeValid[1]) {
+            LARGE_INTEGER now = Now();
             for (int e = 0; e < 2; e++) {
-                pv[e].pose = S.eyePose[e];
+                pv[e].pose = TurnCorrectedPose(e, now);
                 pv[e].fov = S.eyeFov[e];
                 pv[e].subImage.swapchain = S.eyes[e].handle;
                 pv[e].subImage.imageRect = {{0, 0}, {(int32_t)S.eyes[e].w, (int32_t)S.eyes[e].h}};
@@ -1258,6 +1349,9 @@ void CompositorFrame()
             if (copy[e]) {
                 S.eyePose[e] = S.readyPose[e];
                 S.eyeFov[e] = S.readyFov[e];
+                S.eyeYaw[e] = S.readyYaw[e];
+                S.eyeHasYaw[e] = S.readyHasYaw[e];
+                S.eyeGen[e] = S.readyGen[e];
                 S.eyeValid[e] = true;
             }
         if (copy[0] || copy[1]) S.pairReady = false;
@@ -1278,8 +1372,9 @@ void CompositorFrame()
         }
         if (S.shouldRender || g_config.forceRender) {
             if (S.showStereo && S.eyeValid[0] && S.eyeValid[1]) {
+                // the heading at this headset frame (xrWaitFrame returned at its start)
                 for (int e = 0; e < 2; e++) {
-                    pv[e].pose = S.eyePose[e];
+                    pv[e].pose = TurnCorrectedPose(e, w1);
                     pv[e].fov = S.eyeFov[e];
                     pv[e].subImage.swapchain = S.eyes[e].handle;
                     pv[e].subImage.imageRect = {{0, 0}, {(int32_t)S.eyes[e].w, (int32_t)S.eyes[e].h}};
@@ -1423,7 +1518,11 @@ void LogStats()
         if (S.statStereo)
             Log("  stereo pairs straddling a headset frame (both eyes from one head pose): %.0f%%",
                 100.0 * S.statPairsAligned / std::max(1.0, S.statStereo / 2.0));
+        if (S.statStereo && g_config.turnReprojection)
+            Log("  turn correction: largest %.1f deg (%s)", S.statTurnMax * 57.2958,
+                S.turnCount ? "mod reports the camera heading" : "no heading from the mod");
         S.statPairsAligned = 0;
+        S.statTurnMax = 0;
         S.compFrames = 0;
         S.cWait = S.cBegin = S.cAcquire = S.cEnd = 0;
         S.cEyeImages = 0;
@@ -1518,6 +1617,7 @@ bool GetView(EyeView& out)
     rec.frame = target;
     rec.eye = eye;
     rec.pose = views[eye].pose;
+    rec.hasYaw = false;  // set by SetTurn once the mod has placed the camera
     ComputeProjection(views[eye].fov, (float)S.bbW / (float)S.bbH, out, rec.fov);
 
     XrPosef p = PoseCompose(PoseInverse(S.recenter), views[eye].pose);
@@ -1543,6 +1643,47 @@ void SetSymmetricFrustum(bool on)
     g_config.symmetricFrustum = on;
     S.cachedFrame = ~0ull;
     Log("symmetric frustum %s", on ? "on" : "off");
+}
+
+void SetTurn(double renderYaw, double liveYaw, double key, int context)
+{
+    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    if (!S.running) return;
+    // the live heading, unwrapped against the previous sample
+    bool second = S.cachedFrame != ~0ull && IsSecondOfPair(S.cachedFrame);
+    if (S.turnCount > 0) {
+        const TurnSample& prev = S.turn[S.turnCount - 1];
+        double yaw = prev.yaw + WrapAngle(liveYaw - prev.yaw);
+        if (key != S.turnKey || fabs(yaw - prev.yaw) > 0.5) {  // new camera or a cut
+            S.turnCount = 0;
+            S.turnGen++;
+        } else if (second && liveYaw == S.turnLastRaw) {
+            // The simulation is frozen on this frame, so a vehicle's heading repeats. Leave it out:
+            // repeated values make the history a staircase and the fitted turn rate wobble.
+        } else {
+            if (S.turnCount == kTurnSamples) {
+                memmove(S.turn, S.turn + 1, sizeof(TurnSample) * (kTurnSamples - 1));
+                S.turnCount--;
+            }
+            S.turn[S.turnCount++] = {Now(), yaw};
+        }
+    }
+    if (S.turnCount == 0) S.turn[S.turnCount++] = {Now(), WrapAngle(liveYaw)};
+    S.turnKey = key;
+    S.turnLastRaw = liveYaw;
+
+    // The heading this frame's image is rendered with. The correction is exact for the world but
+    // also turns whatever moves with the camera anchor (a cab's interior, the vehicle under an
+    // orbiting camera), so by default it is applied on foot only (turnReprojection=1).
+    bool allowed = g_config.turnReprojection >= 2 || (g_config.turnReprojection == 1 && context == 1);
+    if (S.cachedFrame != ~0ull) {
+        FrameRecord& rec = S.ring[S.cachedFrame % kRing];
+        if (rec.frame == S.cachedFrame) {
+            rec.yaw = (float)WrapAngle(renderYaw);
+            rec.hasYaw = allowed;
+            rec.turnGen = S.turnGen;
+        }
+    }
 }
 
 void RequestRecenter()

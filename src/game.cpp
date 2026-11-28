@@ -65,6 +65,15 @@ bool ArgBool(lua_State* L, int idx)
     return true;
 }
 
+bool ArgNumber(lua_State* L, int idx, double& out)
+{
+    if (idx > GetTop(L)) return false;
+    const TValue& v = Base(L)[idx - 1];
+    if (v.tt != LUA_TNUMBER) return false;
+    out = v.value.n;
+    return true;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Lua-visible VR API
 
@@ -112,6 +121,17 @@ int L_recenter(lua_State* L)
     return 0;
 }
 
+// vr.setTurn(renderYaw, liveYaw, key [, context])
+int L_setTurn(lua_State* L)
+{
+    double render, live, key, context = 3;
+    if (ArgNumber(L, 1, render) && ArgNumber(L, 2, live) && ArgNumber(L, 3, key)) {
+        ArgNumber(L, 4, context);
+        vr::SetTurn(render, live, key, (int)context);
+    }
+    return 0;
+}
+
 int L_status(lua_State* L)
 {
     if (lua_pushstring) {
@@ -132,6 +152,7 @@ int Hook_setStereoRendering(lua_State* L)
         {"recenter", L_recenter},
         {"calibrating", L_calibrating},
         {"setSymmetric", L_setSymmetric},
+        {"setTurn", L_setTurn},
         {"status", L_status},
     };
     lua_createtable(L, 0, (int)std::size(funcs) + 1);
