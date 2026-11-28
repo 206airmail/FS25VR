@@ -20,6 +20,8 @@
 #include <algorithm>
 #include <cmath>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -156,6 +158,7 @@ struct State {
     bool           async = true;
     std::atomic<bool> compRun{false};
     bool           compAlive = false;
+    std::condition_variable_any compStopped;  // notified (under mtx) when compAlive turns false
     uint64_t       compFrames = 0;
 
     uint64_t       presentCount = 0;
@@ -390,11 +393,14 @@ bool AcquireWritable(Chain& c, uint32_t& idx)
     return true;
 }
 
-void DestroyChain(Chain& c)
+// 'gpuIdle' false: the GPU may still copy from the staging textures (the idle wait failed), so they
+// are dropped without Release; a leak is better than freeing memory queued work still uses.
+// Resetting the chain also clears its held / waitPending image (the swapchain is destroyed with it).
+void DestroyChain(Chain& c, bool gpuIdle)
 {
     if (c.handle) xrDestroySwapchain(c.handle);
     for (auto* t : c.staging)
-        if (t) t->Release();
+        if (t && gpuIdle) t->Release();
     c = Chain{};
 }
 
@@ -413,28 +419,37 @@ bool WaitFence(ID3D12Fence* fence, UINT64 v, HANDLE ev)
     for (int i = 0; i < 10; i++) {
         WaitForSingleObject(ev, 1000);
         if (done()) return true;
-        if (FAILED(S.device->GetDeviceRemovedReason())) break;
+        // the fence's own device, not S.device: this can run without the state lock
+        ID3D12Device* dev = nullptr;
+        bool removed = SUCCEEDED(fence->GetDevice(IID_PPV_ARGS(&dev))) && FAILED(dev->GetDeviceRemovedReason());
+        if (dev) dev->Release();
+        if (removed) break;
     }
     Log("GPU fence wait gave up (fence %llu, waiting for %llu)", fence->GetCompletedValue(), v);
     return false;
 }
 
-void WaitGpuIdle()
+// Waits until the queue has executed everything submitted so far (the compositor's copies go to
+// the same queue, so they are covered too). False if the GPU did not get there (device lost or
+// hung): the caller must not read results or free resources the queued work may still use.
+bool WaitGpuIdle()
 {
-    if (!S.fence || !S.queue) return;
+    if (!S.fence || !S.queue) return true;  // nothing was ever submitted
     UINT64 v = ++S.fenceValue;
     S.queue->Signal(S.fence, v);
-    WaitFence(S.fence, v, S.fenceEvent);
+    if (WaitFence(S.fence, v, S.fenceEvent)) return true;
+    Log("GPU did not go idle (device removed reason 0x%08lx)", (unsigned long)S.device->GetDeviceRemovedReason());
+    return false;
 }
 
 void DestroySwapchains()
 {
-    WaitGpuIdle();
+    bool idle = WaitGpuIdle();
     std::lock_guard<std::mutex> chains(S.chainMtx);  // never while the compositor submits them
     S.chainGen++;
-    DestroyChain(S.eyes[0]);
-    DestroyChain(S.eyes[1]);
-    DestroyChain(S.quad);
+    DestroyChain(S.eyes[0], idle);
+    DestroyChain(S.eyes[1], idle);
+    DestroyChain(S.quad, idle);
     if (S.rtvHeap) S.rtvHeap->Release(), S.rtvHeap = nullptr;
     S.eyeValid[0] = S.eyeValid[1] = false;
     S.pairReady = false;
@@ -482,6 +497,50 @@ bool InitGpu()
     S.lag = std::max(0, g_config.presentLag);
     S.async = g_config.asyncSubmit;
     return true;
+}
+
+// The game moved to a new D3D12 device: releases every object made on the old one, so the next
+// TryInit / RecordStagingCopies builds them on the new device. Only with the compositor thread
+// stopped, the session destroyed and the old queue drained (WaitGpuIdle succeeded): after a failed
+// drain the caller keeps (leaks) all of them instead.
+void ReleaseGpuObjects()
+{
+    auto drop = [](auto*& p) {
+        if (p) p->Release();
+        p = nullptr;
+    };
+    for (auto*& a : S.alloc) drop(a);
+    drop(S.cl);
+    drop(S.fence);
+    drop(S.readback);
+    drop(S.mirror);
+    for (auto*& a : S.cAlloc) drop(a);
+    drop(S.cList);
+    drop(S.cFence);
+    S.blit.Shutdown();
+    for (HANDLE* ev : {&S.fenceEvent, &S.cEvent}) {
+        if (*ev) CloseHandle(*ev);
+        *ev = nullptr;
+    }
+    for (auto& v : S.allocFence) v = 0;
+    for (auto& v : S.cAllocFence) v = 0;
+    S.fenceValue = S.cFenceValue = 0;
+    S.allocIndex = S.cIndex = 0;
+    S.sampleCount = 0;  // their fence values belong to the old fence
+    S.nextSlot = 0;
+    S.mirrorValid = false;
+}
+
+// Stops the compositor thread and waits until it has left CompositorFrame (it finishes the
+// headset frame it is in, which can take a few hundred ms). 'lock' holds S.mtx exactly once; it is
+// released while the thread drains, since the thread needs it to finish. False if the thread did
+// not stop in time: it may still be using the session, swapchains and GPU objects.
+bool StopCompositor(std::unique_lock<std::recursive_mutex>& lock)
+{
+    S.compRun = false;
+    if (S.compStopped.wait_for(lock, std::chrono::seconds(15), [] { return !S.compAlive; })) return true;
+    Log("compositor thread did not stop");
+    return false;
 }
 
 bool IsCalibFormat(DXGI_FORMAT f)
@@ -833,8 +892,7 @@ bool EnsureMirror(ID3D12Resource* bb)
     if (S.mirror) {
         D3D12_RESOURCE_DESC md = S.mirror->GetDesc();
         if (md.Width == bd.Width && md.Height == bd.Height && md.Format == bd.Format) return true;
-        WaitGpuIdle();
-        S.mirror->Release();
+        if (WaitGpuIdle()) S.mirror->Release();  // else leaked: queued copies may still use it
         S.mirror = nullptr;
         S.mirrorValid = false;
     }
@@ -1043,12 +1101,19 @@ void DumpBackbuffer(ID3D12Resource* bb, int eye)
     S.cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
     S.cl->ResourceBarrier(1, &b);
-    S.cl->Close();
+    if (FAILED(S.cl->Close())) {  // recording failed (device lost): nothing was submitted
+        buf->Release();
+        return;
+    }
     ID3D12CommandList* lists[] = {S.cl};
     S.queue->ExecuteCommandLists(1, lists);
     S.allocFence[a] = ++S.fenceValue;
     S.queue->Signal(S.fence, S.allocFence[a]);
-    WaitGpuIdle();
+    if (!WaitGpuIdle()) {
+        // the copy may not have run (or may still be writing): never read the buffer or free it
+        Log("dump: frame %llu eye %d skipped, GPU did not finish", (unsigned long long)S.presentCount, eye);
+        return;
+    }
 
     BYTE* p = nullptr;
     if (SUCCEEDED(buf->Map(0, nullptr, (void**)&p))) {
@@ -1107,16 +1172,46 @@ namespace vr {
 
 void OnSwapChainCreated(ID3D12CommandQueue* queue, IDXGISwapChain* swap)
 {
-    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    // called from the swap chain creation hook, never with S.mtx already held (StopCompositor
+    // must be able to release it)
+    std::unique_lock<std::recursive_mutex> lock(S.mtx);
     if (!queue) return;
-    ID3D12Device* dev = nullptr;
+    ID3D12Device* dev = nullptr;  // a new reference: S.device keeps one, any other is released
     if (FAILED(queue->GetDevice(IID_PPV_ARGS(&dev)))) return;
-    if (S.device && S.device != dev) {
-        Log("swap chain created on a new device; restarting VR");
+    const bool newDevice = S.device && S.device != dev;
+    // the session is bound to the queue it was created with, and the runtime waits on that queue
+    // for our copies: a new queue needs a new session too
+    const bool newQueue = S.queue && S.queue != queue;
+    if (newDevice || newQueue) {
+        Log(newDevice ? "swap chain created on a new device; restarting VR"
+                      : "swap chain created on a new queue; restarting the VR session");
+        // the profiler's queries, lists and fence stay bound to the old queue (and could wait on
+        // it if it hangs): it is off for the rest of the session
+        prof::Disable();
+        // The compositor uses the session, spaces, swapchains and its GPU objects outside the
+        // state lock: it must be out of CompositorFrame before any of them goes away. The old
+        // queue must then finish everything we queued on it: the allocator rings and fences are
+        // reused on the new queue (same device) or released (new device), and the blitter's
+        // descriptor heap is released by the next Init. If either fails, nothing is restarted and
+        // every old object is kept (leaked), the stuck thread or GPU may still use it.
+        if (!StopCompositor(lock) || !WaitGpuIdle()) {
+            Log("VR is off for this session: the old VR session could not be shut down safely");
+            S.fatal = true;
+            dev->Release();  // not kept: S.device stays the old device
+            return;
+        }
         DestroySession();
+        if (newDevice) ReleaseGpuObjects();  // everything made on the old device
+        S.nextInitAttempt = 0;
     }
-    S.device = dev;  // keep the reference for the lifetime of the process
+    if (S.device == dev) {
+        dev->Release();  // S.device already holds one
+    } else {
+        if (S.device) S.device->Release();  // only after the teardown above succeeded
+        S.device = dev;  // keeps the reference from GetDevice
+    }
     if (S.queue != queue) {
+        if (S.queue) S.queue->Release();
         queue->AddRef();
         S.queue = queue;
     }
@@ -1130,7 +1225,25 @@ void OnPresentImpl(IDXGISwapChain* swap, LARGE_INTEGER onPresentStart);
 void OnPresent(IDXGISwapChain* swap)
 {
     LARGE_INTEGER lockStart = Now();
-    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    std::unique_lock<std::recursive_mutex> lock(S.mtx);
+    // CopyToChain waits for the GPU to finish with the command allocator it reuses. That is
+    // normally instant, but a GPU-bound game can make it wait for most of a frame, and the
+    // compositor thread (and the Lua thread's view queries) need the state lock every frame: wait
+    // here without the lock (on a reference to the fence, which a device change may release meanwhile).
+    if (S.fence && !S.fatal) {  // fatal: never waits on a hung old queue again
+        ID3D12Fence* fence = S.fence;
+        fence->AddRef();
+        UINT64 v = S.allocFence[S.allocIndex];
+        lock.unlock();
+        if (fence->GetCompletedValue() < v) {
+            // own event (S.fenceEvent is used under the lock); WaitFence treats it only as a wakeup
+            static HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (ev) WaitFence(fence, v, ev);  // a failure is reported again by CopyToChain
+        }
+        fence->Release();
+        lockStart = Now();
+        lock.lock();
+    }
     LARGE_INTEGER onPresentStart = Now();
     S.tLockWait += Seconds(lockStart, onPresentStart);
     S.cur = prof::CpuFrame{};
@@ -1281,24 +1394,35 @@ void SubmitFrame()
     S.compFrames++;
 }
 
-// Compositor thread: copies each marked staging texture into its acquired swapchain image.
-// Called with the state lock held, so the game thread cannot draw into a staging texture until
-// the copy has been submitted (the GPU executes the queue in submission order).
-int RecordStagingCopies(Chain* chains[3], const bool copy[3], const uint32_t idx[3], const int set[3])
+// Compositor thread, WITHOUT the state lock: makes its command objects on first use and waits until
+// the GPU is done with the allocator RecordStagingCopies uses next (normally instant; a GPU-bound
+// game can make it wait, which must not block the game thread on the lock). The compositor objects
+// are only touched by this thread, or with it stopped (device change), so no lock is needed.
+bool PrepareStagingCopies(ID3D12Device* device)
 {
     if (!S.cList) {
         for (auto& a : S.cAlloc)
-            if (FAILED(S.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a)))) return 0;
-        if (FAILED(S.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, S.cAlloc[0], nullptr,
-                                               IID_PPV_ARGS(&S.cList))))
-            return 0;
+            if (!a && FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a))))
+                return false;
+        if (!S.cFence && FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&S.cFence)))) return false;
+        if (!S.cEvent) S.cEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!S.cEvent) return false;
+        if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, S.cAlloc[0], nullptr,
+                                             IID_PPV_ARGS(&S.cList))))
+            return false;
         S.cList->Close();
-        if (FAILED(S.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&S.cFence)))) return 0;
-        S.cEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     }
+    return WaitFence(S.cFence, S.cAllocFence[S.cIndex], S.cEvent);
+}
+
+// Compositor thread: copies each marked staging texture into its acquired swapchain image. Only
+// after PrepareStagingCopies succeeded. Called with the state lock held, so the game thread cannot
+// draw into a staging texture until the copy has been submitted (the GPU executes the queue in
+// submission order).
+int RecordStagingCopies(Chain* chains[3], const bool copy[3], const uint32_t idx[3], const int set[3])
+{
     int a = S.cIndex;
     S.cIndex = (S.cIndex + 1) % 3;
-    if (!WaitFence(S.cFence, S.cAllocFence[a], S.cEvent)) return 0;
     S.cAlloc[a]->Reset();
     S.cList->Reset(S.cAlloc[a], nullptr);
     int n = 0;
@@ -1377,9 +1501,11 @@ void CompositorFrame()
     //    does not rebuild them until this frame has been submitted.
     Chain* chains[3] = {&S.eyes[0], &S.eyes[1], &S.quad};
     bool copy[3] = {false, false, false};
+    ID3D12Device* device;
     {
         std::lock_guard<std::recursive_mutex> lock(S.mtx);
         S.compUsingChains = true;
+        device = S.device;  // changes only with this thread stopped
         for (int i = 0; i < 2; i++) copy[i] = S.pairReady && chains[i]->handle && chains[i]->staging[1];
         copy[2] = chains[2]->staged && chains[2]->handle && chains[2]->staging[0];
     }
@@ -1396,6 +1522,8 @@ void CompositorFrame()
     if (copy[0] != copy[1])
         for (int e = 0; e < 2; e++)
             if (copy[e]) HoldImage(*chains[e], idx[e]), copy[e] = false;
+    // the GPU wait for the copy's command allocator, before taking the lock in step 3
+    const bool canRecord = (copy[0] || copy[1] || copy[2]) && PrepareStagingCopies(device);
     LARGE_INTEGER a1 = Now();
 
     // 3. under the lock (so the game cannot overwrite a staging texture before the copy executes):
@@ -1414,7 +1542,7 @@ void CompositorFrame()
         // the newest pair: the game may have published another since step 1 (into the other
         // staging textures), which is read together with its poses here under the lock
         const int set[3] = {S.readySet, S.readySet, 0};
-        if (copy[0] || copy[1] || copy[2]) copied = RecordStagingCopies(chains, copy, idx, set);
+        if (canRecord) copied = RecordStagingCopies(chains, copy, idx, set);
         // nothing recorded (GPU wait gave up): the images stay checked out unwritten (step 4) and
         // the previous images and poses stay in use
         for (int i = 0; i < 3; i++) written[i] = copy[i] && copied > 0;
@@ -1537,6 +1665,7 @@ void CompositorLoop()
     }
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
     S.compAlive = false;
+    S.compStopped.notify_all();
     Log("compositor thread stopped");
 }
 
@@ -1550,6 +1679,9 @@ void StartCompositor()
 
 void OnPresentImpl(IDXGISwapChain* swap, LARGE_INTEGER onPresentStart)
 {
+    // e.g. a device change that could not stop the compositor: the old GPU objects must not be
+    // used with the new device's backbuffers
+    if (S.fatal) return;
     if (!S.session) {
         if (TryInit()) StartCompositor();
     }
@@ -1641,13 +1773,13 @@ void OnPostPresent()
 void OnResizeBuffers()
 {
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
-    WaitGpuIdle();
+    if (!S.fatal) WaitGpuIdle();  // after a failed device switch the old queue may be hung
 }
 
 bool IsRunning()
 {
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
-    return S.running;
+    return S.running && !S.fatal;
 }
 
 bool GetView(EyeView& out)
@@ -1781,9 +1913,16 @@ bool IsCalibrating()
     return S.running && S.calibrating && S.readback != nullptr;
 }
 
+// S.status is rewritten (under the lock) by the compositor thread's event handling: hand out a
+// copy taken under the lock, so the caller never sees a half-written string. Called only when
+// the mod asks, not per frame.
 const char* Status()
 {
-    return S.status;
+    thread_local char copy[sizeof(S.status)];
+    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    memcpy(copy, S.status, sizeof(copy));
+    copy[sizeof(copy) - 1] = 0;
+    return copy;
 }
 
 } // namespace vr
