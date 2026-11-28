@@ -58,10 +58,12 @@ With a streaming runtime such as WiVRn the headset only gets the stream's resolu
 | F10 | HUD on/off in VR (hidden by default) |
 | F6 | Projection: centred (default) / exact off-centre |
 | F7 | Ambient occlusion: game setting (default) / force SAO |
-| Numpad 4 / 6 | Move your head position left / right (hold) |
-| Numpad 8 / 2 | Move your head position forward / back (hold) |
-| Numpad 9 / 3 | Move your head position up / down (hold) |
-| Numpad 5 | Reset the head position offset |
+| Right Alt + Numpad 4 / 6 | Move your head position left / right (hold) |
+| Right Alt + Numpad 8 / 2 | Move your head position forward / back (hold) |
+| Right Alt + Numpad 9 / 3 | Move your head position up / down (hold) |
+| Right Alt + Numpad 5 | Reset the head position offset |
+
+The head position keys are game controls: change them under **Options > Controls**, in this mod's category. Right Alt is part of the default so they don't clash with the base game's numpad bindings (work lights, indicators).
 
 The head position offset is remembered separately for each vehicle's cab and for walking, in `Documents\My Games\FarmingSimulator2025\modSettings\FS25_VR.xml`. Use it to sit higher or further forward in a cab, or to fix your height on foot.
 

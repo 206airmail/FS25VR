@@ -37,17 +37,19 @@ VRMod.symmetric = true
 VRMod.SSAO_SAO = 1
 VRMod.forceSAO = false
 
--- Head position offset, moved with the numpad while held: one per vehicle (in the cab) and one on
--- foot, saved in modSettings/FS25_VR.xml. Axis 1 = right, 2 = up, 3 = back (camera space).
-VRMod.OFFSET_KEYS = {
-    [Input.KEY_KP_4 or 260] = {1, -1},  -- left
-    [Input.KEY_KP_6 or 262] = {1, 1},   -- right
-    [Input.KEY_KP_9 or 265] = {2, 1},   -- up
-    [Input.KEY_KP_3 or 259] = {2, -1},  -- down
-    [Input.KEY_KP_8 or 264] = {3, -1},  -- forward
-    [Input.KEY_KP_2 or 258] = {3, 1},   -- back
+-- Head position offset, moved while held: one per vehicle (in the cab) and one on foot, saved in
+-- modSettings/FS25_VR.xml. Axis 1 = right, 2 = up, 3 = back (camera space). These are input
+-- actions (modDesc.xml), rebindable in the game's controls menu; by default Right Alt + numpad,
+-- because the plain numpad keys drive lights and indicators in the base game.
+VRMod.OFFSET_ACTIONS = {
+    FS25VR_HEAD_LEFT = {1, -1},
+    FS25VR_HEAD_RIGHT = {1, 1},
+    FS25VR_HEAD_UP = {2, 1},
+    FS25VR_HEAD_DOWN = {2, -1},
+    FS25VR_HEAD_FORWARD = {3, -1},
+    FS25VR_HEAD_BACK = {3, 1},
 }
-VRMod.KEY_OFFSET_RESET = Input.KEY_KP_5 or 261
+VRMod.ACTION_OFFSET_RESET = "FS25VR_HEAD_RESET"
 VRMod.OFFSET_SPEED = 0.15  -- metres per second
 VRMod.OFFSET_LIMIT = 1.0   -- metres per axis
 
@@ -78,6 +80,13 @@ function VRMod:loadMap(name)
 
     self:installHooks()
     self:loadOffsets()
+    -- the player may have registered its actions before this mod's hook was in place
+    if g_localPlayer ~= nil and g_localPlayer.inputComponent ~= nil and PlayerInputComponent.INPUT_CONTEXT_NAME ~= nil then
+        -- outside the game's own registration: open and close the player context explicitly
+        g_inputBinding:beginActionEventsModification(PlayerInputComponent.INPUT_CONTEXT_NAME)
+        self:registerOffsetActions(g_localPlayer.inputComponent, PlayerInputComponent.INPUT_CONTEXT_NAME)
+        g_inputBinding:endActionEventsModification()
+    end
 
     self.eyeNode = createTransformGroup("vrEye")
     link(getRootNode(), self.eyeNode)
@@ -192,6 +201,12 @@ function VRMod:installHooks()
     PlayerCamera[playerUpdate] = Utils.appendedFunction(PlayerCamera[playerUpdate], function(pc, dt)
         VRMod:onPlayerCameraUpdated(pc)
     end)
+    -- The game registers its always-available actions (menu, map, pause...) here, both on foot and
+    -- in a vehicle's input context; the head offset actions are added alongside them.
+    PlayerInputComponent.registerGlobalPlayerActionEvents = Utils.appendedFunction(
+        PlayerInputComponent.registerGlobalPlayerActionEvents, function(component, context)
+            VRMod:registerOffsetActions(component, context)
+        end)
     -- Hand tool crosshairs are drawn at the screen centre. Each eye's frustum is off-centre, so
     -- move them to where that eye's straight-ahead direction lands; both eyes then agree.
     if HandTool ~= nil and HandTool.createCrosshairOverlay ~= nil then
@@ -577,13 +592,70 @@ function VRMod:showOffset(name, quiet)
         where, o[1], o[2], -o[3]), quiet)
 end
 
+function VRMod:registerOffsetActions(component, context)
+    if component.player == nil or not component.player.isOwner then
+        return
+    end
+    local inputBinding = g_inputBinding
+    context = context or inputBinding:getContextName()
+    local oldContext = inputBinding:getContextName()
+    if oldContext ~= context then
+        inputBinding:beginActionEventsModification(context)
+    end
+    for name, _ in pairs(VRMod.OFFSET_ACTIONS) do
+        if InputAction[name] ~= nil then
+            -- called every frame while held (down + always); there is no release event to miss
+            local _, eventId = inputBinding:registerActionEvent(InputAction[name], self, self.onOffsetAction,
+                false, true, true, true)
+            inputBinding:setActionEventTextVisibility(eventId, false)
+        end
+    end
+    if InputAction[VRMod.ACTION_OFFSET_RESET] ~= nil then
+        local _, eventId = inputBinding:registerActionEvent(InputAction[VRMod.ACTION_OFFSET_RESET], self,
+            self.onOffsetResetAction, false, true, false, true)
+        inputBinding:setActionEventTextVisibility(eventId, false)
+    end
+    if oldContext ~= context then
+        inputBinding:beginActionEventsModification(oldContext)
+    end
+end
+
+-- Called every frame while the key is held (the game dispatches input before the mission update);
+-- the offset moves in update. A key counts as released in the first frame without this call (key
+-- up, a menu, pause, a context change), so none can stay stuck down.
+function VRMod:onOffsetAction(actionName, inputValue)
+    if self.api ~= nil and VRMod.OFFSET_ACTIONS[actionName] ~= nil and (inputValue or 0) > 0 then
+        self.offsetHeld[actionName] = g_updateLoopIndex
+    end
+end
+
+function VRMod:onOffsetResetAction()
+    local name = self.activeOffsetKey
+    if self.api ~= nil and name ~= nil and self:isStereoAllowed() then
+        self.offsets[name] = nil
+        self:saveOffsets()
+        self:showOffset(name)
+    end
+end
+
 function VRMod:updateOffset(dt)
+    for action, frame in pairs(self.offsetHeld) do
+        if frame ~= g_updateLoopIndex then
+            self.offsetHeld[action] = nil
+        end
+    end
     if next(self.offsetHeld) == nil then
+        if self.offsetDirty then
+            self:saveOffsets()
+            if self.activeOffsetKey ~= nil then
+                self:showOffset(self.activeOffsetKey)
+            end
+        end
         return
     end
     local name = self.activeOffsetKey
     if name == nil or not self:isStereoAllowed() then
-        -- a menu opened (or an exterior camera): drop the keys so none stays stuck down
+        -- a menu opened (or an exterior camera): drop the keys
         self.offsetHeld = {}
         if self.offsetDirty then
             self:saveOffsets()
@@ -600,8 +672,8 @@ function VRMod:updateOffset(dt)
     end
     local step = VRMod.OFFSET_SPEED * dt / 1000
     local limit = VRMod.OFFSET_LIMIT
-    for sym, _ in pairs(self.offsetHeld) do
-        local axis = VRMod.OFFSET_KEYS[sym]
+    for action, _ in pairs(self.offsetHeld) do
+        local axis = VRMod.OFFSET_ACTIONS[action]
         o[axis[1]] = math.max(-limit, math.min(limit, o[axis[1]] + axis[2] * step))
     end
     self.offsetDirty = true
@@ -681,27 +753,10 @@ function VRMod:keyEvent(unicode, sym, modifier, isDown)
     if self.api == nil then
         return
     end
-    if VRMod.OFFSET_KEYS[sym] ~= nil then
-        self.offsetHeld[sym] = isDown or nil
-        if next(self.offsetHeld) == nil and self.offsetDirty then
-            self:saveOffsets()
-            if self.activeOffsetKey ~= nil then
-                self:showOffset(self.activeOffsetKey)
-            end
-        end
-        return
-    end
     if not isDown then
         return
     end
-    if sym == VRMod.KEY_OFFSET_RESET then
-        local name = self.activeOffsetKey
-        if name ~= nil and self:isStereoAllowed() then
-            self.offsets[name] = nil
-            self:saveOffsets()
-            self:showOffset(name)
-        end
-    elseif sym == VRMod.KEY_RECENTER then
+    if sym == VRMod.KEY_RECENTER then
         self.api.recenter()
         self:showMessage("VR view recentred")
     elseif sym == VRMod.KEY_FRUSTUM and self.api.setSymmetric ~= nil then
