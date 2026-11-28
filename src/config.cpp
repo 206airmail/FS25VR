@@ -39,12 +39,13 @@ void LoadConfig()
     g_config.turnReprojection = std::clamp(ReadInt(f, L"turnReprojection", 1), 0, 2);
     g_config.profile      = ReadInt(f, L"profile", 0) != 0;
     g_config.forceRender  = ReadInt(f, L"forceRender", 0) != 0;
+    g_config.displayPlanes = std::clamp(ReadInt(f, L"displayPlanes", 0), 0, 3);
     g_config.deferPatches = ReadInt(f, L"deferPatches", 0) != 0;
     g_config.debugLog     = ReadInt(f, L"debugLog", 0) != 0;
     if (g_config.worldScale <= 0.01f) g_config.worldScale = 1.0f;
 
-    Log("config: enabled=%d forceNoVsync=%d presentLag=%d worldScale=%.2f menu=%.1fm/%.1fm fitWindow=%d syncEyes=%d/%d eyeOrder=%d symmetric=%d async=%d turn=%d debug=%d",
+    Log("config: enabled=%d forceNoVsync=%d presentLag=%d worldScale=%.2f menu=%.1fm/%.1fm fitWindow=%d syncEyes=%d/%d eyeOrder=%d symmetric=%d async=%d turn=%d displayPlanes=%d debug=%d",
         g_config.enabled, g_config.forceNoVsync, g_config.presentLag, g_config.worldScale,
         g_config.menuDistance, g_config.menuWidth, g_config.fitWindow, g_config.syncEyes, g_config.syncPhase,
-        g_config.eyeOrder, g_config.symmetricFrustum, g_config.asyncSubmit, g_config.turnReprojection, g_config.debugLog);
+        g_config.eyeOrder, g_config.symmetricFrustum, g_config.asyncSubmit, g_config.turnReprojection, g_config.displayPlanes, g_config.debugLog);
 }

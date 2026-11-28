@@ -1,0 +1,502 @@
+// Experimental: the engine's multi-plane display path (fs25vr.ini displayPlanes).
+//
+// EngineApplication::render asks the display manager for this frame's IDisplay
+// (GetDisplay(manager, device, aspect)). With no HMD driver registered, that is the manager's
+// cached DisplayMonitor: one plane, the whole backbuffer. SceneRender then renders every plane the
+// display reports (numPlanes, planeActive), each with its own view (head pose * eye offset),
+// frustum, viewport origin and size, and its own TAA / exposure / sky history.
+//
+// We hook GetDisplay and hand the engine a wrapper instead of the monitor:
+//  - The wrapper is a copy of the monitor's 0x40-byte layout with our vtable in front: the
+//    engine's own code may read fields directly, so bytes +0x08..+0x3F are refreshed from the real
+//    monitor every frame (and we log if the engine ever writes to them). The real object follows
+//    at +0x40, beyond anything the monitor has.
+//  - The wrapper is a static object: the engine keeps the display pointer in its per-plane state
+//    between frames, so it must stay valid. The real monitor stays owned by the display manager,
+//    which deletes and recreates it when the window or aspect changes; we pick up the new one on
+//    the next GetDisplay. A destructor call on the wrapper is logged and ignored (it never owned
+//    the real monitor).
+//  - Every slot forwards to the real monitor. Slots whose signature was checked in the dump are
+//    typed and logged decoded; the rest forward six integer arguments unchanged.
+//
+// RVAs below are for the Steam build with link stamp 6ae078f7 and only document the analysis:
+// everything is found by pattern or RTTI at run time.
+#include "display.h"
+#include "config.h"
+#include "hooks.h"
+#include "log.h"
+
+#include <windows.h>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+constexpr int    kSlots = 24;          // IDisplay vtable slots (+0x00..+0xB8)
+constexpr size_t kMonitorSize = 0x40;  // operator new size in GetDisplay (rva 0xF5B40)
+constexpr int    kVerboseFrames = 3;   // frames with every call logged after activation
+constexpr float  kHalfIpd = 0.032f;    // metres, mode 2
+
+struct Wrapper {
+    void** vtbl;
+    BYTE   body[kMonitorSize - 8];  // mirror of DisplayMonitor +0x08..+0x3F
+    void*  real;                    // +0x40: the engine's DisplayMonitor
+};
+
+using PFN_GetDisplay = void* (*)(void* manager, void* device, float aspect);
+PFN_GetDisplay o_GetDisplay = nullptr;
+
+int     g_mode = 0;
+bool    g_installed = false;
+bool    g_active = false;          // at least one frame wrapped
+Wrapper g_wrap{};
+BYTE    g_lastBody[kMonitorSize - 8];
+// entry 0 is the RTTI locator (copied from the real vtable's [-1], for typeid/dynamic_cast)
+void*   g_vtblStore[kSlots + 1];
+void**  g_vtbl = g_vtblStore + 1;
+void**  g_monitorVt = nullptr;     // DisplayMonitor vtable, verified by RTTI
+void**  g_rejectedVt = nullptr;    // last vtable that was not a DisplayMonitor
+float   g_clearColor[4] = {};      // the monitor's own backbuffer clear colour (mode 2)
+DWORD   g_thread = 0;
+bool    g_threadWarned = false, g_writeWarned = false, g_dtorWarned = false;
+
+uint32_t  g_frame = 0;             // frames wrapped since activation
+uint32_t  g_counts[kSlots] = {};   // calls since the last summary
+uint32_t  g_summaryFrames = 0;
+ULONGLONG g_summaryStart = 0;
+
+BYTE* ImageBase() { return (BYTE*)GetModuleHandleW(nullptr); }
+
+unsigned long long Rva(const void* p) { return (unsigned long long)((const BYTE*)p - ImageBase()); }
+
+bool Readable(const void* p, size_t n)
+{
+    if (!p) return false;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return false;
+    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+    return (const BYTE*)p + n <= (const BYTE*)mbi.BaseAddress + mbi.RegionSize;
+}
+
+bool InImage(const void* p, size_t n)
+{
+    auto base = ImageBase();
+    auto nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    return (const BYTE*)p >= base && (const BYTE*)p + n <= base + nt->OptionalHeader.SizeOfImage && Readable(p, n);
+}
+
+BYTE* FindPattern(const char* pattern)
+{
+    auto base = ImageBase();
+    auto nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    auto sec = IMAGE_FIRST_SECTION(nt);
+    BYTE* start = nullptr;
+    size_t size = 0;
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++)
+        if (memcmp(sec->Name, ".text", 5) == 0) start = base + sec->VirtualAddress, size = sec->Misc.VirtualSize;
+    std::vector<int> bytes;
+    for (const char* c = pattern; *c;) {
+        if (*c == ' ') { c++; continue; }
+        if (*c == '?') { bytes.push_back(-1); c += (c[1] == '?') ? 2 : 1; continue; }
+        bytes.push_back((int)strtoul(c, nullptr, 16));
+        c += 2;
+    }
+    BYTE* found = nullptr;
+    for (BYTE* p = start; p && p + bytes.size() <= start + size; p++) {
+        size_t i = 0;
+        while (i < bytes.size() && (bytes[i] < 0 || p[i] == bytes[i])) i++;
+        if (i == bytes.size()) {
+            if (found) return nullptr;  // ambiguous
+            found = p;
+        }
+    }
+    return found;
+}
+
+// vtable[-1] -> complete object locator -> type descriptor name (MSVC x64 RTTI, image-relative).
+bool IsDisplayMonitorVtable(void** vt)
+{
+    if (!InImage(vt - 1, 8)) return false;
+    auto col = (const BYTE*)vt[-1];
+    if (!InImage(col, 0x18) || *(const uint32_t*)col != 1) return false;
+    auto td = ImageBase() + *(const uint32_t*)(col + 0x0C);
+    static const char kName[] = ".?AVDisplayMonitor@@";
+    return InImage(td, 0x10 + sizeof(kName)) && memcmp(td + 0x10, kName, sizeof(kName)) == 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Slots
+
+void** RealVt() { return *(void***)g_wrap.real; }
+bool   Verbose() { return g_frame <= kVerboseFrames; }
+
+void Count(int slot)
+{
+    g_counts[slot]++;
+    if (GetCurrentThreadId() != g_thread && !g_threadWarned) {
+        g_threadWarned = true;
+        Log("display: WARNING slot +0x%02X called from thread %lu (GetDisplay ran on %lu)", slot * 8,
+            GetCurrentThreadId(), g_thread);
+    }
+}
+
+// Slots whose signature is not verified: forward rcx..r9 and two stack arguments unchanged.
+// (Float arguments in xmm1-3 would not be forwarded; no DisplayMonitor implementation of these
+// slots reads any, see the slot table in InstallDisplayPlanes.)
+using GenFn = uintptr_t (*)(void*, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+template <int N>
+uintptr_t Gen(Wrapper* w, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uintptr_t e, uintptr_t f)
+{
+    // counted after the call: Count may log, which could clobber xmm1-3 before they are forwarded
+    uintptr_t r = ((GenFn)RealVt()[N])(w->real, a, b, c, d, e, f);
+    Count(N);
+    if (Verbose())
+        Log("display +0x%02X(%llx, %llx, %llx) -> %llx", N * 8, (unsigned long long)a, (unsigned long long)b,
+            (unsigned long long)c, (unsigned long long)r);
+    return r;
+}
+
+// +0x00 scalar deleting destructor (rva 0x16C040: frees 0x40 bytes when flags & 1)
+void* S_Dtor(Wrapper* w, uint32_t flags)
+{
+    Count(0);
+    if (!g_dtorWarned) {
+        g_dtorWarned = true;
+        Log("display: engine called the destructor on the wrapper (flags %u); ignored, the real monitor stays with the display manager", flags);
+    }
+    return w;
+}
+
+// +0x38 numPlanes (rva 0x144730 returns 1)
+uint32_t S_NumPlanes(Wrapper* w)
+{
+    Count(7);
+    uint32_t r = ((uint32_t (*)(void*))RealVt()[7])(w->real);
+    uint32_t out = g_mode >= 2 ? 2 : r;
+    if (Verbose()) Log("display +0x38 numPlanes() -> %u (real %u)", out, r);
+    return out;
+}
+
+// +0x40 planeActive(plane) (rva 0x91A80 returns true)
+bool S_PlaneActive(Wrapper* w, uint32_t plane)
+{
+    Count(8);
+    bool r = ((bool (*)(void*, uint32_t))RealVt()[8])(w->real, plane);
+    if (Verbose()) Log("display +0x40 planeActive(%u) -> %d", plane, r);
+    return r;
+}
+
+// +0x48 composite wanted(plane) (rva 0x16BF30: [this+0x18] == 0)
+int S_Composite(Wrapper* w, uint32_t plane)
+{
+    Count(9);
+    int r = ((int (*)(void*, uint32_t))RealVt()[9])(w->real, plane);
+    if (Verbose()) Log("display +0x48 composite(%u) -> %d", plane, r);
+    return r;
+}
+
+// +0x50 mode(plane): tail call to window->vt+0x18 (rva 0x16BF80); SceneUpdate treats 5/6/7 specially
+int S_Mode(Wrapper* w, uint32_t plane)
+{
+    Count(10);
+    int r = ((int (*)(void*, uint32_t))RealVt()[10])(w->real, plane);
+    if (Verbose()) Log("display +0x50 mode(%u) -> %d", plane, r);
+    return r;
+}
+
+// +0x58 frustum override(plane, &isOrtho, &left, &right, &bottom, &top); no-op in the monitor.
+// Argument order from the caller 0x40C240 (which pre-fills the engine's own tangents).
+void S_Frustum(Wrapper* w, uint32_t plane, bool* ortho, float* l, float* r, float* b, float* t)
+{
+    Count(11);
+    ((void (*)(void*, uint32_t, bool*, float*, float*, float*, float*))RealVt()[11])(w->real, plane, ortho, l, r, b, t);
+    if (Verbose() && ortho && l && r && b && t)
+        Log("display +0x58 frustum(%u) ortho=%d l=%.4f r=%.4f b=%.4f t=%.4f", plane, *ortho, *l, *r, *b, *t);
+}
+
+// +0x60 viewport origin(plane, &x, &y); no-op in the monitor (caller pre-fills 0,0; SceneRender).
+// SceneRender stores it as the view viewport origin (view+0x434/0x438, next to the render size at
+// +0x42C/0x430), and each plane renders into its own plane-sized targets, so a nonzero origin
+// probably moves the plane's image off its own target. Mode 2 therefore keeps (0,0) and places
+// the planes side by side only in the composite (+0xA8); mode 3 also returns (w/2, 0) here.
+void S_Origin(Wrapper* w, uint32_t plane, uint32_t* x, uint32_t* y)
+{
+    Count(12);
+    ((void (*)(void*, uint32_t, uint32_t*, uint32_t*))RealVt()[12])(w->real, plane, x, y);
+    if (g_mode == 3 && x && y) {
+        uint32_t width = ((uint32_t (*)(void*, uint32_t))RealVt()[18])(w->real, 0);
+        *x = plane == 1 ? width / 2 : 0;
+        *y = 0;
+    }
+    if (Verbose() && x && y) Log("display +0x60 origin(%u) -> %u, %u", plane, *x, *y);
+}
+
+// +0x68 aspect(plane, flag) -> float (rva 0x1EFFE0 returns [this+0x10])
+float S_Aspect(Wrapper* w, uint32_t plane, uintptr_t flag)
+{
+    Count(13);
+    float r = ((float (*)(void*, uint32_t, uintptr_t))RealVt()[13])(w->real, plane, flag);
+    float out = g_mode >= 2 ? r * 0.5f : r;
+    if (Verbose()) Log("display +0x68 aspect(%u, %u) -> %.4f (real %.4f)", plane, (unsigned)(flag & 0xFF), out, r);
+    return out;
+}
+
+// +0x70 head position(&vec3) (rva 0x1EFF80 writes 0)
+void S_HeadPos(Wrapper* w, float* out)
+{
+    Count(14);
+    ((void (*)(void*, float*))RealVt()[14])(w->real, out);
+    if (Verbose() && out) Log("display +0x70 headPos -> %.4f %.4f %.4f", out[0], out[1], out[2]);
+}
+
+// +0x78 head rotation(&mat4) (rva 0x1EFF90 writes identity)
+void S_HeadRot(Wrapper* w, float* out)
+{
+    Count(15);
+    ((void (*)(void*, float*))RealVt()[15])(w->real, out);
+    if (Verbose() && out)
+        Log("display +0x78 headRot -> diag %.3f %.3f %.3f %.3f, row3 %.3f %.3f %.3f", out[0], out[5], out[10], out[15],
+            out[12], out[13], out[14]);
+}
+
+// +0x80 eye offset(plane, &vec3) (rva 0x1EFFD0 writes 0). With identity head rotation it is in the
+// camera's local frame (0x40C240 -> 0x165180: T(headPos) R(headRot) T(eyeOffset)); +X = right.
+void S_EyeOffset(Wrapper* w, uint32_t plane, float* out)
+{
+    Count(16);
+    ((void (*)(void*, uint32_t, float*))RealVt()[16])(w->real, plane, out);
+    if (g_mode >= 2 && out && plane < 2) out[0] += plane == 0 ? -kHalfIpd : kHalfIpd;
+    if (Verbose() && out) Log("display +0x80 eyeOffset(%u) -> %.4f %.4f %.4f", plane, out[0], out[1], out[2]);
+}
+
+// +0x90 width(plane) (rva 0x16BF40 returns [this+8]); +0x98 height(plane) (rva 0x16BF50, [this+0xC])
+uint32_t S_Width(Wrapper* w, uint32_t plane)
+{
+    Count(18);
+    uint32_t r = ((uint32_t (*)(void*, uint32_t))RealVt()[18])(w->real, plane);
+    uint32_t out = g_mode >= 2 ? r / 2 : r;
+    if (Verbose()) Log("display +0x90 width(%u) -> %u (real %u)", plane, out, r);
+    return out;
+}
+
+uint32_t S_Height(Wrapper* w, uint32_t plane)
+{
+    Count(19);
+    uint32_t r = ((uint32_t (*)(void*, uint32_t))RealVt()[19])(w->real, plane);
+    if (Verbose()) Log("display +0x98 height(%u) -> %u", plane, r);
+    return r;
+}
+
+// +0xA8 bind plane target(device, plane, clear) (rva 0x16C070):
+//   cmd = device->vt+0x148(); cmd->vt+0x20(cmd, clear, &clearColor, 0, 1, x=0, y=0, w, h)
+// cmd->vt+0x20 is D3D12CommandBuffer rva 0x235280: binds the backbuffer, clears it with the colour
+// only when clear == 1, sets viewport and scissor to (x, y, w, h). Engine callers pass clear = 0.
+using PFN_BeginPass = uintptr_t (*)(void* cmd, uint32_t clear, const float* color, uintptr_t, uintptr_t,
+                                    uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+uintptr_t S_Bind(Wrapper* w, void* device, uint32_t plane, uint32_t clear)
+{
+    Count(21);
+    if (g_mode >= 2 && device && *(void***)device) {
+        auto getCmd = (void* (*)(void*))(*(void***)device)[0x148 / 8];
+        void* cmd = getCmd ? getCmd(device) : nullptr;
+        if (cmd && *(void***)cmd) {
+            uint32_t width = ((uint32_t (*)(void*, uint32_t))RealVt()[18])(w->real, 0);
+            uint32_t height = ((uint32_t (*)(void*, uint32_t))RealVt()[19])(w->real, 0);
+            uint32_t half = width / 2, x = plane == 1 ? half : 0;
+            uint32_t c = plane == 0 ? clear : 0;  // the second plane must not clear the first
+            uintptr_t r = ((PFN_BeginPass)(*(void***)cmd)[0x20 / 8])(cmd, c, g_clearColor, 0, 1, x, 0, half, height);
+            if (Verbose()) Log("display +0xA8 bind(%u, clear %u) -> viewport %u,0 %ux%u (cmd %p)", plane, c, x, half, height, cmd);
+            return r;
+        }
+        static int noCmdLogs = 0;
+        if (noCmdLogs < 5) noCmdLogs++, Log("display: +0xA8 no command buffer (device %p); forwarding", device);
+    }
+    uintptr_t r = ((uintptr_t (*)(void*, void*, uint32_t, uint32_t))RealVt()[21])(w->real, device, plane, clear);
+    if (Verbose()) Log("display +0xA8 bind(device %p, plane %u, clear %u) -> %llx", device, plane, clear, (unsigned long long)r);
+    return r;
+}
+
+void BuildVtable()
+{
+    g_vtbl[0] = (void*)S_Dtor;
+    g_vtbl[1] = (void*)Gen<1>;    // +0x08 returns false
+    g_vtbl[2] = (void*)Gen<2>;    // +0x10 returns false
+    g_vtbl[3] = (void*)Gen<3>;    // +0x18 returns true
+    g_vtbl[4] = (void*)Gen<4>;    // +0x20 begin frame(device), no-op
+    g_vtbl[5] = (void*)Gen<5>;    // +0x28 end frame(device), no-op
+    g_vtbl[6] = (void*)Gen<6>;    // +0x30 hidden-return-pointer call to window->vt+0x28
+    g_vtbl[7] = (void*)S_NumPlanes;
+    g_vtbl[8] = (void*)S_PlaneActive;
+    g_vtbl[9] = (void*)S_Composite;
+    g_vtbl[10] = (void*)S_Mode;
+    g_vtbl[11] = (void*)S_Frustum;
+    g_vtbl[12] = (void*)S_Origin;
+    g_vtbl[13] = (void*)S_Aspect;
+    g_vtbl[14] = (void*)S_HeadPos;
+    g_vtbl[15] = (void*)S_HeadRot;
+    g_vtbl[16] = (void*)S_EyeOffset;
+    g_vtbl[17] = (void*)Gen<17>;  // +0x88 no-op
+    g_vtbl[18] = (void*)S_Width;
+    g_vtbl[19] = (void*)S_Height;
+    g_vtbl[20] = (void*)Gen<20>;  // +0xA0 no-op
+    g_vtbl[21] = (void*)S_Bind;
+    g_vtbl[22] = (void*)Gen<22>;  // +0xB0 end pass(device, plane): cmd->vt+0x28
+    g_vtbl[23] = (void*)Gen<23>;  // +0xB8 returns 0 (compared with a per-view target in 0x60F110)
+    g_wrap.vtbl = g_vtbl;
+}
+
+// ---------------------------------------------------------------------------------------------
+
+void LogSummary(ULONGLONG now)
+{
+    char buf[1024];
+    int n = snprintf(buf, sizeof(buf), "display: %u frames in %.1fs, calls/frame:", g_summaryFrames,
+                     (now - g_summaryStart) / 1000.0);
+    for (int i = 0; i < kSlots && n > 0 && n < (int)sizeof(buf) - 24; i++)
+        if (g_counts[i]) n += snprintf(buf + n, sizeof(buf) - n, " +0x%02X=%.2f", i * 8, (double)g_counts[i] / g_summaryFrames);
+    Log("%s", buf);
+    memset(g_counts, 0, sizeof(g_counts));
+    g_summaryFrames = 0;
+    g_summaryStart = now;
+}
+
+void LogUpscalerModules()
+{
+    static const wchar_t* kModules[] = {L"nvngx_dlss.dll", L"sl.dlss.dll", L"sl.dlss_g.dll", L"nvngx_dlssg.dll",
+                                        L"libxess.dll", L"amd_fidelityfx_dx12.dll", L"ffx_fsr3upscaler_x64.dll"};
+    char buf[512];
+    int n = snprintf(buf, sizeof(buf), "display: upscaler libraries loaded:");
+    bool any = false;
+    for (auto m : kModules)
+        if (GetModuleHandleW(m)) {
+            n += snprintf(buf + n, sizeof(buf) - n, " %ls", m);
+            any = true;
+        }
+    Log("%s%s (loaded is not the same as active; the engine's upscaler is plane-0-only, set DLSS/FSR/XeSS off for mode 2)",
+        buf, any ? "" : " none");
+}
+
+void* Hook_GetDisplay(void* manager, void* device, float aspect)
+{
+    void* d = o_GetDisplay(manager, device, aspect);
+    if (!d) {
+        static bool logged = false;
+        if (!logged) Log("display: GetDisplay returned null; not wrapping");
+        logged = true;
+        return d;
+    }
+    void** vt = *(void***)d;
+    if (vt != g_monitorVt) {
+        if (vt == g_rejectedVt) return d;
+        if (!IsDisplayMonitorVtable(vt)) {
+            g_rejectedVt = vt;
+            Log("display: frame display %p (vtable exe+%llx) is not a DisplayMonitor (HMD driver active?); passing it through unwrapped",
+                d, Rva(vt));
+            return d;
+        }
+        if (g_monitorVt) Log("display: DisplayMonitor vtable changed to exe+%llx", Rva(vt));
+        g_monitorVt = vt;
+        g_vtblStore[0] = vt[-1];
+        Log("display: DisplayMonitor vtable exe+%llx (RTTI)", Rva(vt));
+        if (g_mode >= 2) {
+            // the monitor's clear colour: movdqa xmm0, [rip+disp32] at +0x19 of its +0xA8 slot
+            auto bind = (const BYTE*)vt[21];
+            if (InImage(bind, 0x21) && memcmp(bind + 0x19, "\x66\x0F\x6F\x05", 4) == 0) {
+                auto color = bind + 0x21 + *(const int32_t*)(bind + 0x1D);
+                if (InImage(color, 16)) memcpy(g_clearColor, color, 16);
+            } else {
+                Log("display: clear colour not found in +0xA8 (exe+%llx); using black", Rva(bind));
+            }
+            Log("display: clear colour %.3f %.3f %.3f %.3f", g_clearColor[0], g_clearColor[1], g_clearColor[2], g_clearColor[3]);
+        }
+    }
+
+    if (!g_active) {
+        g_active = true;
+        g_thread = GetCurrentThreadId();
+        g_summaryStart = GetTickCount64();
+        LogUpscalerModules();
+    }
+    if (g_wrap.real && !g_writeWarned && memcmp(g_wrap.body, g_lastBody, sizeof(g_lastBody)) != 0) {
+        g_writeWarned = true;
+        for (size_t i = 0; i < sizeof(g_lastBody); i++)
+            if (g_wrap.body[i] != g_lastBody[i]) {
+                Log("display: WARNING the engine wrote into the wrapper (first change at +0x%02zX: %02X -> %02X); such writes do not reach the real monitor",
+                    i + 8, g_lastBody[i], g_wrap.body[i]);
+                break;
+            }
+    }
+    if (d != g_wrap.real) {
+        auto m = (const BYTE*)d;
+        Log("display: wrapping DisplayMonitor %p (mode %d): %ux%u aspect %.4f, window %p, +0x18=%u",
+            d, g_mode, *(const uint32_t*)(m + 8), *(const uint32_t*)(m + 0xC), *(const float*)(m + 0x10),
+            *(void* const*)(m + 0x38), m[0x18]);
+    }
+    memcpy(g_wrap.body, (const BYTE*)d + 8, sizeof(g_wrap.body));
+    memcpy(g_lastBody, g_wrap.body, sizeof(g_lastBody));
+    g_wrap.real = d;
+
+    g_frame++;
+    g_summaryFrames++;
+    if (Verbose()) Log("display: --- frame %u: GetDisplay(manager %p, device %p, aspect %.4f) -> %p", g_frame, manager, device, aspect, d);
+    ULONGLONG now = GetTickCount64();
+    if (now - g_summaryStart >= 10000) LogSummary(now);
+    return &g_wrap;
+}
+
+} // namespace
+
+int DisplayPlanesActive() { return g_active ? g_mode : 0; }
+
+bool InstallDisplayPlanes(bool final)
+{
+    static bool disabledLogged = false;
+    if (g_installed) return true;
+    if (!final && g_config.deferPatches) return false;
+    if (g_config.displayPlanes <= 0) {
+        if (!disabledLogged) Log("display planes: off (displayPlanes=0)");
+        disabledLogged = true;
+        return false;
+    }
+    // GetDisplay(manager, device, aspect) (rva 0xF5B40): body from "cmp qword [rcx+20h], 0" on:
+    //   if (mgr->driver) { delete mgr->monitor; mgr->monitor = 0; return driver->vt+0x28(device); }
+    BYTE* anchor = FindPattern(
+        "48 83 79 20 00 74 ?? 48 8B 49 28 48 85 C9 74 ?? 48 8B 01 BA 01 00 00 00 FF 10 48 C7 43 28 00 00 00 00 "
+        "48 8B 4B 20 48 8B 01 48 8B D7");
+    if (!anchor) {
+        if (final) Log("display planes: GetDisplay not found (game version changed?); engine untouched");
+        return false;
+    }
+    // mov [rsp+10h],rbx; push rdi; sub rsp,30h; movaps [rsp+20h],xmm6 (15 bytes, no rip-relative
+    // operands, relocated as is), then movaps xmm6,xmm2; mov rdi,rdx; mov rbx,rcx
+    static const BYTE kPrologue[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x0F, 0x29,
+                                     0x74, 0x24, 0x20, 0x0F, 0x28, 0xF2, 0x48, 0x8B, 0xFA, 0x48, 0x8B, 0xD9};
+    constexpr size_t kRelocated = 15;
+    BYTE* fn = anchor - sizeof(kPrologue);
+    if (memcmp(fn, kPrologue, sizeof(kPrologue)) != 0 || fn[-1] != 0xCC) {
+        char hex[3 * 24 + 1] = {};
+        for (int i = 0; i < 24; i++) sprintf(hex + i * 3, "%02X ", fn[i]);
+        Log("display planes: unknown GetDisplay prologue at exe+%llx (%s); engine untouched", Rva(fn), hex);
+        return false;
+    }
+    BYTE* tramp = (BYTE*)VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!tramp) return false;
+    memcpy(tramp, fn, kRelocated);
+    BYTE jmp[14] = {0xFF, 0x25, 0, 0, 0, 0};  // jmp [rip+0] ; dq target
+    BYTE* back = fn + kRelocated;
+    memcpy(jmp + 6, &back, 8);
+    memcpy(tramp + kRelocated, jmp, sizeof(jmp));
+    DWORD old;
+    if (!VirtualProtect(tramp, 64, PAGE_EXECUTE_READ, &old)) return false;
+    FlushInstructionCache(GetCurrentProcess(), tramp, 64);
+    o_GetDisplay = (PFN_GetDisplay)tramp;
+    g_mode = g_config.displayPlanes;
+    BuildVtable();
+    bool ok = WriteJump(fn, (void*)Hook_GetDisplay);
+    Log("display planes: GetDisplay at exe+%llx hooked %s (mode %d: %s)", Rva(fn), ok ? "ok" : "FAILED", g_mode,
+        g_mode >= 2 ? "two planes side by side" : "pass-through probe");
+    g_installed = ok;
+    return ok;
+}

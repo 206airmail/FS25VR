@@ -18,6 +18,7 @@ struct Config {
     int   turnReprojection = 1;     // headset smooths turns: 0 off, 1 on foot, 2 also vehicles/other cameras
     bool  profile         = false;  // GPU timestamps + per-frame CSV
     bool  forceRender     = false;  // debug: do the full VR copy even when the headset is idle
+    int   displayPlanes   = 0;      // experimental: 1 = IDisplay pass-through probe, 2 = two planes side by side, 3 = 2 + plane origin offset
     bool  deferPatches    = false;  // debug: skip the load-time engine scan (simulates a DRM-wrapped exe)
     bool  debugLog        = false;  // verbose per-frame logging
 };

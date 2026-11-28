@@ -4,6 +4,7 @@
 #include "xr.h"
 #include "window.h"
 #include "game.h"
+#include "display.h"
 #include "sync.h"
 
 #include <windows.h>
@@ -154,6 +155,7 @@ void LateGameInit()
     done = true;
     InstallGamePatches(true);
     InstallEyeSync(true);
+    InstallDisplayPlanes(true);
     InstallWindowHooks();  // re-applies import hooks a wrapper may have overwritten
 }
 

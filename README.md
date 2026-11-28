@@ -79,6 +79,7 @@ The head position offset is remembered separately for each vehicle's cab and for
 | `menuDistance`, `menuWidth` | Placement of the flat menu screen (metres) |
 | `fitWindow`, `clipMouse`, `showCursor` | Desktop window fitting, keeping the mouse in the window, pointer in the headset |
 | `presentLag` | Starting guess for frame latency; measured automatically at VR start |
+| `displayPlanes` | Experimental, default 0 (off: nothing is hooked). Uses the engine's leftover multi-plane display path. 1 = probe: logs every call the engine makes to its display object, no visible change. 2 = renders two views (eyes 64 mm apart) side by side in one frame on the desktop window; turn the mod's VR camera off (F9) and DLSS/FSR/XeSS off. 3 = as 2, with the second view's render origin also moved (try only if 2 shows the right half empty or wrong). No headset output yet. |
 | `profile`, `debugLog` | Diagnostics: GPU timing, a per-frame CSV, verbose logging |
 
 ## How it works

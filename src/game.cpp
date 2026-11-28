@@ -1,5 +1,6 @@
 #include "game.h"
 #include "config.h"
+#include "display.h"
 #include "hooks.h"
 #include "log.h"
 #include "xr.h"
@@ -138,6 +139,14 @@ int L_setTurn(lua_State* L)
     return 0;
 }
 
+// Experimental: the displayPlanes mode the engine is rendering with (0 = off, 2 = both eyes in
+// one frame as two display planes; the mod should then not move the camera per eye).
+int L_displayPlanes(lua_State* L)
+{
+    PushNumber(L, DisplayPlanesActive());
+    return 1;
+}
+
 int L_status(lua_State* L)
 {
     if (lua_pushstring) {
@@ -161,6 +170,7 @@ int Hook_setStereoRendering(lua_State* L)
         {"getSymmetric", L_getSymmetric},
         {"setTurn", L_setTurn},
         {"status", L_status},
+        {"displayPlanes", L_displayPlanes},
     };
     lua_createtable(L, 0, (int)std::size(funcs) + 1);
     for (auto& f : funcs) {
