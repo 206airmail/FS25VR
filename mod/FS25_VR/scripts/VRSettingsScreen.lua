@@ -2,7 +2,9 @@
 -- FS25_VR - in-game settings screen (Left Alt + S, rebindable: FS25VR_SETTINGS)
 --
 -- Shows the bridge's player settings from modSettings/FS25_VR/settings.xml and writes them back.
--- The bridge reads that file only when the game starts, so changes apply at the next start.
+-- The bridge reads that file when the game starts. Save also applies the changed settings the bridge
+-- can change while the game runs (api.liveSettings / api.applySetting); the others are marked
+-- "(restart)" and apply at the next start. With an older bridge (no applySetting) all need a restart.
 -- The file format is the bridge's (src/config.cpp WriteSettings):
 --   <fs25vr version="1"> <setting key="worldScale" value="1.0" /> ... </fs25vr>
 -- Keys, kinds and limits mirror kKeys in src/config.cpp (player = true), defaults src/config.h.
@@ -28,12 +30,12 @@ VRSettingsScreen.DEFAULT_FILE = (g_modSettingsDirectory or (getUserProfileAppPat
 VRSettingsScreen.SETTINGS = {
     {key = "worldScale", kind = "float", def = 1.0, lo = 0.02, hi = 100, from = 0.5, to = 2.0, step = 0.05, dec = 2, unit = ""},
     {key = "menuDistance", kind = "float", def = 2.0, lo = 0.2, hi = 20, from = 0.5, to = 5.0, step = 0.1, dec = 1, unit = " m"},
-    {key = "menuWidth", kind = "float", def = 2.6, lo = 0.1, hi = 40, from = 0.5, to = 6.0, step = 0.1, dec = 1, unit = " m"},
+    {key = "menuSize", kind = "float", def = 66, lo = 20, hi = 150, from = 30, to = 120, step = 5, dec = 0, unit = "°"},
     {key = "hudLayer", kind = "bool", def = 1},
     {key = "hudFollow", kind = "int", def = 0, lo = 0, hi = 2, values = {0, 1, 2}, names = {"follow0", "follow1", "follow2"}},
     {key = "hudFollowAngle", kind = "float", def = 40, lo = 5, hi = 170, from = 10, to = 120, step = 5, dec = 0, unit = "°"},
     {key = "hudDistance", kind = "float", def = 1.2, lo = 0.2, hi = 20, from = 0.3, to = 5.0, step = 0.1, dec = 1, unit = " m"},
-    {key = "hudWidth", kind = "float", def = 1.4, lo = 0.1, hi = 40, from = 0.3, to = 5.0, step = 0.1, dec = 1, unit = " m"},
+    {key = "hudSize", kind = "float", def = 60.5, lo = 10, hi = 120, from = 20, to = 100, step = 5, dec = 0, unit = "°"},
     {key = "hudHeight", kind = "float", def = -0.1, lo = -10, hi = 10, from = -1.0, to = 1.0, step = 0.05, dec = 2, unit = " m"},
     {key = "fitWindow", kind = "bool", def = 1},
     {key = "syncEyes", kind = "bool", def = 1},
@@ -49,6 +51,9 @@ VRSettingsScreen.SETTINGS = {
     {key = "frameLock", kind = "lock", def = -1, lo = 0, hi = 6, values = {-1, 0, 1, 2, 3, 4, 5, 6},
         names = {"lockAuto", "lockOff", "lock1", "lock2", "lock3", "lock4", "lock5", "lock6"}},
 }
+-- Old keys the bridge still reads to migrate (the width in metres, now derived from the size and the
+-- distance): dropped from the file on Save, so it never holds a size and a width that disagree.
+VRSettingsScreen.OLD_KEYS = {menuwidth = true, hudwidth = true}
 VRSettingsScreen.BY_KEY = {}
 for _, s in ipairs(VRSettingsScreen.SETTINGS) do
     VRSettingsScreen.BY_KEY[s.key] = s
@@ -62,6 +67,11 @@ VRSettingsScreen.TEXTS = {
         noteNew = "settings.xml does not exist yet: the defaults are shown, and saving creates the file. Until then the bridge uses fs25vr.ini.",
         save = "Save", reset = "Reset to defaults", back = "Back",
         saved = "Saved: restart the game to apply",
+        noteLive = "These are the VR bridge's player settings (settings.xml in modSettings/FS25_VR). Saving applies them at once, except the ones marked (restart): those apply after a restart of the game.",
+        savedLive = "Saved and applied",
+        savedRestart = "Saved. Applied now; restart needed for: %s",
+        restartSuffix = " (restart)",
+        tipRestart = "Needs a restart of the game.",
         unsaved = "Unsaved changes",
         resetDone = "Defaults filled in (not saved yet)",
         saveFailed = "Could not save settings.xml (see log)",
@@ -86,8 +96,8 @@ VRSettingsScreen.TEXTS = {
         tip_symmetricFrustum = "On (default): each eye renders a centred view enclosing its field of view; the game's ambient occlusion needs this. Off: the exact off-centre view. Left Alt + J switches while playing.",
         label_menuDistance = "Menu screen distance",
         tip_menuDistance = "How far the flat screen for menus, the map and loading screens is in front of you. Default 2.0 m.",
-        label_menuWidth = "Menu screen width",
-        tip_menuWidth = "Width of the flat menu screen. Default 2.6 m.",
+        label_menuSize = "Menu screen size",
+        tip_menuSize = "How big the flat menu screen looks: the angle it spans across your view. Its distance only changes how far away it sits. Default 66°.",
         label_hudLayer = "HUD on its own panel",
         tip_hudLayer = "With both eyes in one frame: the game HUD is shown on its own panel in front of you instead of inside each eye's image. Default on.",
         label_hudFollow = "HUD panel placement",
@@ -96,8 +106,8 @@ VRSettingsScreen.TEXTS = {
         tip_hudFollowAngle = "Lazy follow: how far you can look away before the HUD panel turns after you. Default 40°.",
         label_hudDistance = "HUD distance",
         tip_hudDistance = "Distance of the HUD panel in front of the recentred head position. Default 1.2 m.",
-        label_hudWidth = "HUD width",
-        tip_hudWidth = "Width of the HUD panel; its height follows the game window's aspect. Default 1.4 m.",
+        label_hudSize = "HUD size",
+        tip_hudSize = "How big the HUD panel looks: the angle it spans across your view (its height follows the game window's aspect). Its distance only changes how far away it sits. Default 60.5°.",
         label_hudHeight = "HUD height",
         tip_hudHeight = "Height of the HUD panel; negative is below eye level. Default -0.10 m.",
         label_displayPlanes = "Display mode",
@@ -127,6 +137,11 @@ VRSettingsScreen.TEXTS = {
         noteNew = "settings.xml gibt es noch nicht: angezeigt werden die Standardwerte, Speichern legt die Datei an. Bis dahin nutzt die Bridge fs25vr.ini.",
         save = "Speichern", reset = "Standardwerte", back = "Zurück",
         saved = "Gespeichert: Spiel neu starten, um sie anzuwenden",
+        noteLive = "Die Spielereinstellungen der VR-Bridge (settings.xml in modSettings/FS25_VR). Speichern wendet sie sofort an, außer den mit (Neustart) markierten: diese gelten nach einem Neustart des Spiels.",
+        savedLive = "Gespeichert und angewendet",
+        savedRestart = "Gespeichert. Sofort angewendet; Neustart nötig für: %s",
+        restartSuffix = " (Neustart)",
+        tipRestart = "Gilt erst nach einem Neustart des Spiels.",
         unsaved = "Ungespeicherte Änderungen",
         resetDone = "Standardwerte eingetragen (noch nicht gespeichert)",
         saveFailed = "settings.xml konnte nicht gespeichert werden (siehe Log)",
@@ -146,12 +161,14 @@ VRSettingsScreen.TEXTS = {
         label_worldScale = "Weltmaßstab",
         label_symmetricFrustum = "Zentrierte Projektion",
         label_menuDistance = "Abstand Menübildschirm",
-        label_menuWidth = "Breite Menübildschirm",
+        label_menuSize = "Größe Menübildschirm",
+        tip_menuSize = "Wie groß der Menübildschirm wirkt: der Winkel, den er in deinem Blickfeld einnimmt. Der Abstand ändert nur, wie weit weg er steht. Standard 66°.",
         label_hudLayer = "HUD auf eigener Fläche",
         label_hudFollow = "Position der HUD-Fläche",
         label_hudFollowAngle = "HUD-Folgewinkel",
         label_hudDistance = "HUD-Abstand",
-        label_hudWidth = "HUD-Breite",
+        label_hudSize = "HUD-Größe",
+        tip_hudSize = "Wie groß die HUD-Fläche wirkt: der Winkel, den sie in deinem Blickfeld einnimmt (die Höhe folgt dem Seitenverhältnis des Spielfensters). Der Abstand ändert nur, wie weit weg sie steht. Standard 60,5°.",
         label_hudHeight = "HUD-Höhe",
         label_displayPlanes = "Darstellungsmodus",
         label_dlssStereo = "DLSS mit beiden Augen",
@@ -235,6 +252,14 @@ end
 -- api: the bridge's Lua API table (optional settingsPath, startSettings)
 function VRSettingsScreen.register(modDirectory, api)
     local controller = VRSettingsScreen.new()
+    controller.api = api
+    if api ~= nil and api.settingIds ~= nil and api.liveSettings ~= nil and api.applySetting ~= nil then
+        local ids, live = api.settingIds(), api.liveSettings()
+        if type(ids) == "table" and type(live) == "table" then
+            controller.settingIds = ids
+            controller.liveKeys = live
+        end
+    end
     if api ~= nil and api.settingsPath ~= nil then
         local path = api.settingsPath()
         if type(path) == "string" and path ~= "" then
@@ -275,7 +300,15 @@ function VRSettingsScreen.new(target, custom_mt)
     self.optionValues = {} -- key -> the values behind the option's texts
     self.fileExists = false
     self.readFailed = false
+    self.api = nil
+    self.settingIds = nil  -- key -> id for api.applySetting; nil: older bridge, everything needs a restart
+    self.liveKeys = nil    -- key -> true: applied at once on Save
     return self
+end
+
+-- The key needs a restart of the game to apply (always, with an older bridge).
+function VRSettingsScreen:needsRestart(key)
+    return self.liveKeys == nil or self.liveKeys[key] ~= true
 end
 
 function VRSettingsScreen:onGuiSetupFinished()
@@ -295,11 +328,13 @@ function VRSettingsScreen:applyTexts()
     end
     for _, s in ipairs(VRSettingsScreen.SETTINGS) do
         local label, tip = self["label_" .. s.key], self["tip_" .. s.key]
+        -- with a bridge that applies settings live, mark the ones that still need a restart
+        local marked = self.liveKeys ~= nil and self:needsRestart(s.key)
         if label ~= nil then
-            label:setText(text("label_" .. s.key))
+            label:setText(text("label_" .. s.key) .. (marked and text("restartSuffix") or ""))
         end
         if tip ~= nil then
-            tip:setText(text("tip_" .. s.key))
+            tip:setText(text("tip_" .. s.key) .. (marked and (" " .. text("tipRestart")) or ""))
         end
     end
     if self.buttonSave ~= nil then
@@ -325,7 +360,7 @@ function VRSettingsScreen:onOpen()
     end
     self:refreshOptions()
     if self.noteText ~= nil then
-        self.noteText:setText(text("note") .. (self.fileExists and "" or (" " .. text("noteNew"))))
+        self.noteText:setText(self:noteString() .. (self.fileExists and "" or (" " .. text("noteNew"))))
     end
     self:setStatus(self.readFailed and text("readFailed") or "")
     if self.boxLayout ~= nil then
@@ -342,6 +377,52 @@ function VRSettingsScreen:onOpen()
         end
         self.boxLayout:invalidateLayout()
     end
+end
+
+function VRSettingsScreen:noteString()
+    return text(self.liveKeys ~= nil and "noteLive" or "note")
+end
+
+-- After a save: applies every live key in the bridge, changed or not: the bridge may run another
+-- value than the file (the projection key, Left Alt + J, or an earlier apply that failed); it only
+-- acts on and logs real changes. Returns the status text, listing the keys still waiting for a
+-- restart: restart-only keys whose saved value differs from the one the bridge started with (also
+-- from an earlier save), and live keys the bridge did not take.
+function VRSettingsScreen:applyChanges(changed)
+    if self.settingIds == nil then
+        return text("saved")
+    end
+    local restart = {}
+    for _, s in ipairs(VRSettingsScreen.SETTINGS) do
+        local v = self.values[s.key]
+        local pending
+        if not self:needsRestart(s.key) then
+            pending = false
+            local id = self.settingIds[s.key]
+            local ok, applied = false, false
+            if id ~= nil then
+                ok, applied = pcall(self.api.applySetting, id, v)
+            end
+            pending = not ok or applied ~= true
+            if not pending and s.key == "symmetricFrustum" and VRMod ~= nil and self.api.getSymmetric ~= nil then
+                VRMod.symmetric = self.api.getSymmetric()  -- the projection key (Left Alt + J) toggles from here
+            end
+        else
+            local start = parseValue(s, self.startSettings[s.key])
+            if start ~= nil then
+                pending = v ~= start
+            else
+                pending = changed[s.key] == true
+            end
+        end
+        if pending then
+            table.insert(restart, text("label_" .. s.key))
+        end
+    end
+    if #restart == 0 then
+        return text("savedLive")
+    end
+    return string.format(text("savedRestart"), table.concat(restart, ", "))
 end
 
 function VRSettingsScreen:setStatus(str)
@@ -410,6 +491,8 @@ function VRSettingsScreen:readEntries()
                     else
                         log("settings.xml: %s=\"%s\" is not a valid value (the bridge keeps its start value)", name, tostring(raw))
                     end
+                elseif VRSettingsScreen.OLD_KEYS[string.lower(name)] then
+                    -- an old key (OLD_KEYS): not kept, Save drops it
                 else
                     local lower = string.lower(name)
                     if extraIndex[lower] == nil then
@@ -563,16 +646,19 @@ function VRSettingsScreen:onClickSave()
         return
     end
     if self:writeFile() then
+        local changed = {}
         for _, s in ipairs(VRSettingsScreen.SETTINGS) do
+            changed[s.key] = self.values[s.key] ~= self.savedValues[s.key]
             self.rawTexts[s.key] = self:valueText(s)
             self.savedValues[s.key] = self.values[s.key]
         end
         self.resetKeys = {}
         self.fileExists = true
-        log("player settings saved to %s (apply at the next game start)", self.settingsFile)
-        self:setStatus(text("saved"))
+        local status = self:applyChanges(changed)
+        log("player settings saved to %s: %s", self.settingsFile, status)
+        self:setStatus(status)
         if self.noteText ~= nil then
-            self.noteText:setText(text("note"))
+            self.noteText:setText(self:noteString())
         end
     else
         self:setStatus(text("saveFailed"))

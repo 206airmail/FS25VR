@@ -2,6 +2,7 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <cstdint>
+#include <functional>
 
 // What the Lua camera code needs to render one eye.
 struct EyeView {
@@ -72,6 +73,10 @@ void RequestRecenter();
 // person), 2 = vehicle cab, 3 = any other camera.
 void SetTurn(double renderYaw, double liveYaw, double key, int context);
 void SetSymmetricFrustum(bool on);
+// A live settings change (config.cpp ApplySetting): runs 'store' (writes g_config, returns whether
+// the value changed) under the state lock, then, if it changed, resets the state that depends on it.
+enum LiveEffect { kLiveView = 2, kLiveHud = 4, kLiveLock = 8 };  // view: cached view; HUD: lazy-follow heading; lock: frame lock controller
+void ApplyLiveConfig(const std::function<bool()>& store, int effects);
 bool IsCalibrating();
 bool NextFrameIsSecondEye();  // main thread, before the frame runs  // the mod should draw the latency marker this frame
 const char* Status();
