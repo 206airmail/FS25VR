@@ -17,6 +17,7 @@
 
 #include "upscaler.h"
 #include "config.h"
+#include "depth.h"
 #include "display.h"
 #include "hooks.h"
 #include "log.h"
@@ -66,6 +67,7 @@ std::atomic<uint32_t> g_errorsLogged{0};
 std::atomic<uint32_t> g_gaps{0};
 std::atomic<bool> g_vp1Used{false};
 thread_local int t_viewport = -1;  // viewport set by our dispatch hook while the original runs (-1: none)
+thread_local int t_plane = -1;     // display plane being upscaled while the original runs (-1: none), for depth.cpp
 
 uint32_t Bucket(uint32_t v) { return v < 2 ? v : 2; }
 
@@ -98,6 +100,8 @@ PFN_slDLSSSetOptions o_slDLSSSetOptions = nullptr;
 
 int W_slEvaluateFeature(uint32_t feature, const void* frame, const void** inputs, uint32_t n, void* cmd)
 {
+    // the scene depth for the headset runtime is copied before DLSS runs (in the state its tag gives)
+    if (feature == kFeatureDLSS) depth::OnEvaluate(t_plane, inputs, n, cmd);
     int r = o_slEvaluateFeature(feature, frame, inputs, n, cmd);
     // the engine passes its viewport as an input; the value is ours while our dispatch runs
     if (feature == kFeatureDLSS) Record(kEval, t_viewport >= 0 ? (uint32_t)t_viewport : 2, r);
@@ -106,6 +110,7 @@ int W_slEvaluateFeature(uint32_t feature, const void* frame, const void** inputs
 
 int W_slSetConstants(const void* values, const void* frame, const void* viewport)
 {
+    depth::OnConstants(t_plane, values);
     int r = o_slSetConstants(values, frame, viewport);
     Record(kConst, HandleValue(viewport), r);
     return r;
@@ -113,6 +118,7 @@ int W_slSetConstants(const void* values, const void* frame, const void* viewport
 
 int W_slSetTagForFrame(const void* frame, const void* viewport, const void* tags, uint32_t n, void* cmd)
 {
+    depth::OnTags(t_plane, tags, n, cmd);
     int r = o_slSetTagForFrame(frame, viewport, tags, n, cmd);
     Record(kTag, HandleValue(viewport), r);
     return r;
@@ -288,8 +294,10 @@ uintptr_t Hook_Dispatch(BYTE* mgr, void* cmd, BYTE* chain, void* color, uintptr_
         g_vp1Used = true;
     }
     t_viewport = (int)vp;
+    t_plane = plane < 2 ? (int)plane : -1;
     uintptr_t r = o_Dispatch(mgr, cmd, chain, color, a5, a6, a7, a8, a9, a10, a11);
     t_viewport = -1;
+    t_plane = -1;
     *viewport = saved;
     return r;
 }
