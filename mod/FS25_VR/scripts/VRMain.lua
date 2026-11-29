@@ -184,6 +184,7 @@ end
 -- centre panel).
 
 local hudParts = {
+    frame = 0,          -- update counter (a part's boxes belong to one frame)
     depth = 0,          -- > 0 while an attributed draw runs (nested draws belong to the outer part)
     wrapped = setmetatable({}, {__mode = "k"}),  -- object -> its part (draw wrapped)
     keyCount = {},      -- key -> instances seen (a second instance of a class gets "#2")
@@ -202,27 +203,84 @@ local measureW, measureH, measureCount = {}, {}, 0
 local maskOn, mx0, my0, mx1, my1 = false, 0, 0, 0, 0
 -- A mod part's separate groups (a mod may draw in several places, e.g. next to the speed meter and
 -- under the clock): render calls further than kBoxGap from every group start a new one, up to
--- kMaxBoxes; each group is its own part ("<key>", "<key>#2", ...), in the order they first draw.
+-- kMaxBoxes; each group is its own part ("<key>", "<key>#2", ...), numbered by where it was last frame.
 local kBoxGap, kMaxBoxes = 0.05, 3
-local multi, nbox = false, 0
-local boxes = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}}
+local multi, curPart = false, nil
+
+-- The distance between two rectangles (0 when they touch or overlap)
+local function gap(x0, y0, x1, y1, bx0_, by0_, bx1_, by1_)
+    return math.max(bx0_ - x1, x0 - bx1_, by0_ - y1, y0 - by1_, 0)
+end
+
+-- A part's boxes live on the part (part.cur[1..part.n], each {x0, y0, x1, y1, slot}) with the frame they
+-- belong to, so several draw calls in one frame add to them. A group's slot (its number) is the one
+-- whose box in an earlier frame (part.prev[slot]) is nearest to it, not its draw order, so a group keeps
+-- its number when another is hidden.
+local function startFrame(part)
+    local frame = hudParts.frame
+    if part.frame == frame then
+        return
+    end
+    part.frame = frame
+    if part.cur == nil then
+        part.cur, part.prev, part.ids = {}, {}, part.ids or {}
+        for i = 1, kMaxBoxes do
+            part.cur[i] = {0, 0, 0, 0, 0}
+            part.prev[i] = {0, 0, 0, 0, false}
+        end
+    end
+    for i = 1, part.n or 0 do
+        local b, p = part.cur[i], part.prev[part.cur[i][5]]
+        p[1], p[2], p[3], p[4], p[5] = b[1], b[2], b[3], b[4], true
+    end
+    part.n = 0
+end
+
+local function newBox(part, x0, y0, x1, y1)
+    local n = part.n + 1
+    local slot, slotD = nil, huge
+    for s = 1, kMaxBoxes do
+        local taken = false
+        for i = 1, part.n do
+            if part.cur[i][5] == s then
+                taken = true
+            end
+        end
+        if not taken then
+            local p = part.prev[s]
+            -- (near an earlier box: that slot; else a never used slot; else a stale one)
+            local d = 1e9
+            if p[5] then
+                d = gap(x0, y0, x1, y1, p[1], p[2], p[3], p[4])
+                if d > 2 * kBoxGap then
+                    d = 1e8
+                end
+            end
+            if slot == nil or d < slotD then
+                slot, slotD = s, d
+            end
+        end
+    end
+    part.n = n
+    local b = part.cur[n]
+    b[1], b[2], b[3], b[4], b[5] = x0, y0, x1, y1, slot
+end
 
 local function addBox(x0, y0, x1, y1)
+    local part = curPart
     local best, bestD = nil, huge
-    for i = 1, nbox do
-        local b = boxes[i]
-        local d = math.max(b[1] - x1, x0 - b[3], b[2] - y1, y0 - b[4], 0)
+    for i = 1, part.n do
+        local b = part.cur[i]
+        local d = gap(x0, y0, x1, y1, b[1], b[2], b[3], b[4])
         if d < bestD then
             best, bestD = i, d
         end
     end
-    if best == nil or (bestD > kBoxGap and nbox < kMaxBoxes) then
-        nbox = nbox + 1
-        local b = boxes[nbox]
-        b[1], b[2], b[3], b[4] = x0, y0, x1, y1
+    if best == nil or (bestD > kBoxGap and part.n < kMaxBoxes) then
+        newBox(part, x0, y0, x1, y1)
         return
     end
-    local b = boxes[best]
+    local b = part.cur[best]
     if x0 < b[1] then b[1] = x0 end
     if y0 < b[2] then b[2] = y0 end
     if x1 > b[3] then b[3] = x1 end
@@ -459,12 +517,13 @@ local function finishPart(part, ...)
     hudParts.depth = 0
     if part.multi then
         multi = false
-        for i = 1, nbox do
-            local b = boxes[i]
-            local id = part.ids[i]
+        for i = 1, part.n or 0 do
+            local b = part.cur[i]
+            local slot = b[5]
+            local id = part.ids[slot]
             if id == nil then
-                id = VRMod:getHudPartId(i == 1 and part.key or (part.key .. "#" .. i)) or false
-                part.ids[i] = id
+                id = VRMod:getHudPartId(slot == 1 and part.key or (part.key .. "#" .. slot)) or false
+                part.ids[slot] = id
             end
             if id and b[3] > b[1] and b[4] > b[2] then
                 VRMod.api.setHudRect(id, b[1], b[2], b[3] - b[1], b[4] - b[2])
@@ -485,25 +544,21 @@ local function finishPart(part, ...)
     return ...
 end
 
--- pcall's results: an error leaves attribution (depth 0) and is rethrown unchanged
-local function drawDone(ok, ...)
-    if not ok then
-        hudParts.depth = 0
-        maskOn, multi = false, false  -- (a draw that failed between setting and clearing its mask)
-        error((...), 0)
-    end
-    return ...
-end
-
--- draw(...) as part 'part' (the arguments and results pass through unchanged)
+-- draw(...) as part 'part' (the arguments and results pass through unchanged). No pcall: a mod's error
+-- is raised from its own stack; the next update resets the attribution (updateHudParts), and that
+-- frame's draw loses its bounds.
 local function attributed(part, draw, ...)
     if not VRMod.hudRectsActive or hudParts.depth > 0 then
         return draw(...)
     end
     hudParts.depth = 1
     bx0, by0, bx1, by1, hits = huge, huge, -huge, -huge, 0
-    maskOn, multi, nbox = false, part.multi == true, 0
-    return finishPart(part, drawDone(pcall(draw, ...)))
+    maskOn, multi = false, part.multi == true
+    if multi then
+        startFrame(part)
+        curPart = part
+    end
+    return finishPart(part, draw(...))
 end
 
 -- One part per mod, for all of its drawing (key "<mod name>.draw"; its separate groups "#2", "#3")
@@ -699,7 +754,11 @@ if type(Utils) == "table" and g_dedicatedServer == nil then
     if type(overwritten) == "function" then
         Utils.overwrittenFunction = function(oldFunc, newFunc, ...)
             local result = overwritten(oldFunc, newFunc, ...)
-            local t = hudParts.hookTargets
+            local t = nil
+            if type(oldFunc) == "function" and (VRMod.api ~= nil or VRMod.enabled == nil) then
+                local ok, targets = pcall(hookTargets)
+                t = ok and targets or hudParts.hookTargets
+            end
             if t ~= nil and type(result) == "function" and oldFunc ~= nil and t[oldFunc] ~= nil then
                 t[result] = t[oldFunc]
             end
@@ -838,7 +897,8 @@ end
 -- Each update: whether parts are collected this frame (also resets a draw that errored)
 function VRMod:updateHudParts(active)
     hudParts.depth = 0
-    maskOn = false  -- (the game turns its mask off after each masked draw)
+    hudParts.frame = (hudParts.frame or 0) + 1
+    maskOn, multi, curPart = false, false, nil  -- (the game turns its mask off after each masked draw)
     VRMod.hudRectsActive = active
     if active then
         self:hookHudParts()

@@ -61,6 +61,7 @@ struct HudPart {
     bool     shown = false;     // has a panel: 'rect', grown at once, shrunk to 'acc' once per window
     bool     tooLarge = false;  // on the centre panel for its size (until it is under kHudLeaveArea)
     LARGE_INTEGER tooLargeLogged{};
+    bool     groupLarge = false; // its merged group was left on the centre panel for its size (kHudLeaveArea to leave)
     float    rect[4] = {};
     bool     accValid = false;  // the union of the reports since accStart
     float    acc[4] = {};
@@ -3270,7 +3271,7 @@ HudRects UpdateHudParts()
     // (and the saved centre placement applies with the split off too)
     LoadHudRegistry();
     out.split = g_config.hudSplit && !((S.hudFailMask & 2) && S.hudFailW == S.hudWantW && S.hudFailH == S.hudWantH);
-    struct Group { int id; float r[4]; };
+    struct Group { int id; float r[4]; uint64_t members; };
     Group g[vr::kMaxHudPartKeys];
     int ng = 0;
     for (int id = 1; id < (int)S.hudParts.size() && id < vr::kMaxHudPartKeys; id++) {
@@ -3319,6 +3320,7 @@ HudRects UpdateHudParts()
             p.accValid = false;  // the next report starts the next window
         }
         g[ng].id = id;
+        g[ng].members = 1ull << id;
         std::copy(p.rect, p.rect + 4, g[ng].r);
         ng++;
     }
@@ -3330,15 +3332,25 @@ HudRects UpdateHudParts()
                 if (RectsOverlap(g[a].r, g[b].r)) {
                     RectUnion(g[a].r, g[b].r);
                     g[a].id = std::min(g[a].id, g[b].id);
+                    g[a].members |= g[b].members;
                     g[b] = g[--ng];
                     merged = true;
                 }
     }
     auto area = [](const Group& x) { return (x.r[2] - x.r[0]) * (x.r[3] - x.r[1]); };
     // merged (or held) into a large part of the screen: on the centre panel too
-    for (int i = 0; i < ng;)
-        if (area(g[i]) > kHudMaxArea) g[i] = g[--ng];
+    // (a group left there for its size comes back under kHudLeaveArea, as a single part does: no flipping)
+    const int nparts = std::min((int)S.hudParts.size(), vr::kMaxHudPartKeys);
+    for (int i = 0; i < ng;) {
+        bool wasLarge = false;
+        for (int id = 1; id < nparts; id++)
+            wasLarge = wasLarge || (((g[i].members >> id) & 1) && S.hudParts[id].groupLarge);
+        const bool large = area(g[i]) > (wasLarge ? kHudLeaveArea : kHudMaxArea);
+        for (int id = 1; id < nparts; id++)
+            if ((g[i].members >> id) & 1) S.hudParts[id].groupLarge = large;
+        if (large) g[i] = g[--ng];
         else i++;
+    }
     // the layer limit: the projection layer, the centre panel, the parts (largest first) and the
     // controllers' layer
     const int limit = std::clamp((int)S.maxLayers - 2 - ctl::LayersReserved(S.maxLayers), 0, kMaxHudParts);
