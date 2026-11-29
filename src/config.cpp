@@ -46,7 +46,7 @@ void LoadConfig()
     g_config.profile      = ReadInt(f, L"profile", 0) != 0;
     g_config.forceRender  = ReadInt(f, L"forceRender", 0) != 0;
     g_config.displayPlanes = std::clamp(ReadInt(f, L"displayPlanes", 0), 0, 4);
-    g_config.dlssStereo   = std::clamp(ReadInt(f, L"dlssStereo", 0), 0, 2);
+    g_config.dlssStereo   = std::clamp(ReadInt(f, L"dlssStereo", 2), 0, 2);
     {
         wchar_t lockBuf[16];
         GetPrivateProfileStringW(L"vr", L"frameLock", L"auto", lockBuf, 16, f);

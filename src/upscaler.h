@@ -8,7 +8,7 @@
 // DLSS history. dlssStereo:
 //   0 = off: the Lua mod keeps blocking two-plane mode while DLSS/DLAA is on (eyes alternate);
 //   1 = test: two-plane mode allowed with DLSS, engine unchanged (shared viewport), calls logged;
-//   2 = per-eye: plane 1 runs DLSS on Streamline viewport 1 (own feature and history), logged.
+//   2 = per-eye (default): plane 1 runs DLSS on Streamline viewport 1 (own feature and history), logged.
 // Same two-phase install as InstallDisplayPlanes. Safe to call repeatedly.
 bool InstallUpscalerHooks(bool final);
 
