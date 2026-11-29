@@ -2086,6 +2086,9 @@ void OnPresentImpl(IDXGISwapChain* swap, LARGE_INTEGER onPresentStart);
 
 void OnPresent(IDXGISwapChain* swap)
 {
+    // before the state lock (SaveHudLayout takes its save mutex first, then the state lock)
+    FlushHudSave();   // a controller let go of a HUD part: saved here, not inside a headset frame
+    ctl::Watchdog();  // a mouse button a controller holds while the frame loop is stuck
     LARGE_INTEGER lockStart = Now();
     std::unique_lock<std::recursive_mutex> lock(S.mtx);
     // CopyToChain waits for the GPU to finish with the command allocator it reuses. That is
@@ -2560,6 +2563,7 @@ void CompositorFrame()
     LARGE_INTEGER w1 = Now();
     if (XR_FAILED(r)) {
         Log("xrWaitFrame failed %d", r);
+        ctl::CancelInput();  // (no Interact this frame: let go of what a controller holds)
         Sleep(5);
         return;
     }
@@ -2567,6 +2571,7 @@ void CompositorFrame()
     r = xrBeginFrame(session, &bi);
     if (XR_FAILED(r)) {
         Log("xrBeginFrame failed %d", r);
+        ctl::CancelInput();
         return;
     }
     LARGE_INTEGER b1 = Now();
@@ -3503,20 +3508,36 @@ bool SetHudPlacement(int id, float yaw, float pitch, float scale)
     return true;
 }
 
+// Lock order: g_hudSaveMtx first, then S.mtx; never the other way round (nothing calls SaveHudLayout
+// with S.mtx held; the compositor asks for a save with RequestHudSave and the game thread does it).
+static std::mutex g_hudSaveMtx;
+static std::atomic<bool> g_hudSavePending{false};
+
 bool SaveHudLayout()
 {
-    // Snapshot and write under the one lock: saves from the main thread (settings screen, reset) and
-    // the compositor (a controller letting go of a HUD part) never overlap or land out of order.
-    // A small file, written rarely.
-    std::lock_guard<std::recursive_mutex> lock(S.mtx);
-    LoadHudRegistry();
-    const std::vector<HudLayoutEntry> entries = S.hudLayout;
+    // Saves from the main thread (settings screen, reset) and the deferred controller save never
+    // overlap or land out of order (g_hudSaveMtx); the state lock is held only for the snapshot, so
+    // the file write never stalls the compositor.
+    std::lock_guard<std::mutex> save(g_hudSaveMtx);
+    std::vector<HudLayoutEntry> entries;
+    {
+        std::lock_guard<std::recursive_mutex> lock(S.mtx);
+        LoadHudRegistry();
+        entries = S.hudLayout;
+    }
     const bool ok = WriteHudLayout(entries);
     if (ok)
         Log("HUD layout saved (%zu panel placement%s)", entries.size(), entries.size() == 1 ? "" : "s");
     else
         Log("HUD layout: could not save hudLayout.xml (error %lu)", GetLastError());
     return ok;
+}
+
+void RequestHudSave() { g_hudSavePending = true; }
+
+void FlushHudSave()
+{
+    if (g_hudSavePending.exchange(false)) SaveHudLayout();
 }
 
 bool ResetHudLayout()

@@ -3,6 +3,7 @@
 #include "log.h"
 #include <windowsx.h>
 #include <algorithm>
+#include <atomic>
 
 namespace {
 
@@ -214,8 +215,11 @@ POINT VirtualScreenToReal(POINT p)
     return {o.x + (LONG)((p.x - o.x) * g_scale + 0.5), o.y + (LONG)((p.y - o.y) * g_scale + 0.5)};
 }
 
+std::atomic<unsigned> g_gameWarps{0};
+
 BOOL WINAPI Hook_SetCursorPos(int x, int y)
 {
+    g_gameWarps++;
     if (Active(g_hwnd)) {
         POINT r = VirtualScreenToReal({x, y});
         x = r.x;
@@ -460,6 +464,8 @@ bool CursorInBackbuffer(UINT bbW, UINT bbH, float& x, float& y)
     y = (float)p.y * bbH / cr.bottom;
     return true;
 }
+
+unsigned GameCursorWarps() { return g_gameWarps; }
 
 bool PointerUsable(bool cursor)
 {

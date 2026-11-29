@@ -7,6 +7,11 @@
 // HUD panels) and drives the game's mouse cursor there, and the controllers and rays drawn on a
 // projection layer of their own above every panel.
 //
+// THREADING RULE: the compositor thread (the one that runs the OpenXR frame loop) makes every call to
+// Sync, BeginPanels/AddPanel/SetHudFrame, Interact, Acquire, Render and Release, and owns all the
+// state behind them (no lock; debug builds assert it). InitSession/ShutdownSession/CancelInput/
+// ReleaseGpu run with the compositor stopped (or on it). Only Watchdog may be called from the game
+// thread, and it touches nothing but two atomics and SendInput.
 // Threads: async mode only (asyncSubmit=1). The compositor thread owns the OpenXR frame loop and
 // makes every per-frame call here. Init/Shutdown run under the state lock with the compositor not
 // inside a frame (session creation and teardown). Any OpenXR input failure is logged once and turns
@@ -20,6 +25,9 @@ void ShutdownSession();
 // The session stops running frames (XR_SESSION_STATE_STOPPING): lets go of any mouse button a
 // controller holds down and ends a HUD part grab (saved). Under the state lock.
 void CancelInput();
+// Game thread, each Present: lets go of a mouse button a controller holds if the frame loop has not
+// run Interact for about 0.5 s (a failing or stuck xrWaitFrame / xrBeginFrame).
+void Watchdog();
 // Device change (compositor stopped, GPU drained): the GPU objects made on the old device.
 void ReleaseGpu();
 // XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED: logs the profile now bound to each hand.

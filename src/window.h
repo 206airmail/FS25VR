@@ -29,3 +29,6 @@ bool PointerMove(float fx, float fy, POINT& screen);
 // from the system (SendInput): the game sees them as from the mouse and keyboard.
 bool PointerButton(int button, bool down);  // false: not sent
 void PointerKey(WORD scanCode);
+// How many times the game itself called SetCursorPos (through the hook; the controller's own moves
+// do not count): lets the pointer tell the game warping the cursor from the mouse moving it.
+unsigned GameCursorWarps();

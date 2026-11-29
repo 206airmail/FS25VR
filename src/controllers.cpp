@@ -18,6 +18,8 @@
 #include <d3dcompiler.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cassert>
 #include <cmath>
 #include <cstring>
 #include <iterator>
@@ -69,6 +71,12 @@ struct Hand {
     XrPosef  aim{}, grip{};
     bool     select = false, squeeze = false, menu = false;      // held now
     bool     selectDown = false, squeezeDown = false, menuDown = false;  // pressed this frame
+    // a button held while its action was inactive (no focus, the SteamVR dashboard) is not a press
+    // when the action comes back: it must be seen released first
+    bool     selectLock = true, squeezeLock = true, menuLock = true;
+    bool     armed = false;    // the squeeze began on a HUD panel that can be grabbed
+    float    holdT = 0;        // seconds the squeeze has been held while armed
+    int      armPart = -1;     // the HUD part it began on
     XrVector2f stick{};
     // this frame's hit (Interact): the panel (index into the panels), the point, the window spot
     int      hit = -1;
@@ -112,7 +120,17 @@ struct Input {
     float       gYaw = 0, gPitch = 0, gAz = 0, gEl = 0, gR = 1;  // at the grab: placement, spot (radians), distance
     float       yaw = 0, pitch = 0, scale = 1;                 // the placement now
     bool        grabMoved = false;
+    bool        grabBroke = false;  // the ray left the dead zone around the grab spot
+    unsigned    warps = 0;          // GameCursorWarps() last frame
 } I;
+
+// (atomics: the game thread's Watchdog reads them)
+std::atomic<unsigned>  g_buttons{0};   // bit 0 left, bit 1 right: a mouse button a controller holds
+std::atomic<ULONGLONG> g_tick{0};      // when Interact last ran
+std::atomic<bool>      g_forceRelease{false};
+#ifndef NDEBUG
+DWORD g_owner = 0;                     // the thread that runs Sync (the compositor)
+#endif
 
 // pointer layer: its swapchain (both eyes side by side) and the GPU objects that draw into it
 struct Gpu {
@@ -148,6 +166,16 @@ void ReleaseButtons()
     if (I.leftHand >= 0) PointerButton(0, false);
     if (I.rightHand >= 0) PointerButton(1, false);
     I.leftHand = I.rightHand = -1;
+    g_buttons = 0;
+}
+
+// ends a HUD part grab; saved (on the game thread, later) if it moved the part
+void EndGrab()
+{
+    if (I.grabHand >= 0) I.hand[I.grabHand].armed = false;  // (a new squeeze to grab again)
+    if (I.grabHand >= 0 && I.grabMoved) vr::RequestHudSave();
+    I.grabHand = I.grabPart = -1;
+    I.grabMoved = I.grabBroke = false;
 }
 
 // any OpenXR input failure: logged once, no controllers for the rest of the session
@@ -158,6 +186,7 @@ void Fail(const char* what, XrResult r)
     Log("controllers: %s failed (%s); controllers off for this session, mouse and keyboard as before", what, b);
     I.enabled = false;
     ReleaseButtons();
+    EndGrab();
     for (Hand& h : I.hand) h.aimValid = h.gripValid = false;
 }
 
@@ -315,21 +344,41 @@ bool HudSphere(XrVector3f o, XrVector3f d, float r, XrVector3f& out)
     return true;
 }
 
+// Can a squeeze on this panel grab a HUD part? Not the split HUD's centre panel, and not the menu screen.
+bool Grabbable(int hit) { return hit >= 0 && I.panels[hit].part >= 0 && !I.panels[hit].centre; }
+
 void UpdateGrab(float dt)
 {
-    // a grab: squeeze on a HUD panel (any hand not already holding one)
+    constexpr float kHoldSecs = 0.3f;  // the lone panel (hudSplit=0) is the whole HUD: grabbed only after this
+    // a grab: squeeze on a HUD part's panel (any hand not already holding one). Accidental squeezes
+    // (not begun on a panel, or the lone panel not held long enough) grab nothing.
+    for (int h = 0; h < 2; h++) {
+        Hand& hd = I.hand[h];
+        if (!hd.squeeze) {
+            hd.armed = false;
+            hd.holdT = 0;
+        } else if (hd.squeezeDown) {
+            hd.armed = Grabbable(hd.hit);
+            hd.armPart = hd.armed ? I.panels[hd.hit].part : -1;
+            hd.holdT = 0;
+        } else if (hd.armed) {
+            hd.holdT += dt;
+        }
+    }
     if (I.grabHand < 0 && I.hud)
         for (int h = 0; h < 2; h++) {
             Hand& hd = I.hand[h];
-            if (!hd.squeezeDown || hd.hit < 0 || I.panels[hd.hit].part < 0) continue;
+            if (!hd.armed || !hd.squeeze || !Grabbable(hd.hit)) continue;
             const int part = I.panels[hd.hit].part;
+            if (part != hd.armPart) continue;  // (a squeeze that slid onto another panel grabs nothing)
+            if (part == 0 && hd.holdT < kHoldSecs) continue;
             float s = 1;
             if (!vr::HudPlacement(part, I.gYaw, I.gPitch, s)) continue;
             HudAngles(hd.hitPoint, I.gAz, I.gEl, I.gR);
             if (I.gR < 0.05f) continue;
             I.grabHand = h;
             I.grabPart = part;
-            I.grabMoved = false;
+            I.grabMoved = I.grabBroke = false;
             I.yaw = I.gYaw, I.pitch = I.gPitch, I.scale = s;
             Log("controllers: %s hand holds HUD part %d (yaw %.1f pitch %.1f scale %.2f)", h ? "right" : "left", part,
                 I.gYaw, I.gPitch, s);
@@ -338,11 +387,9 @@ void UpdateGrab(float dt)
     if (I.grabHand < 0) return;
     Hand& hd = I.hand[I.grabHand];
     if (!hd.squeeze || !hd.aimValid || !I.hud) {
-        if (I.grabMoved) {
+        if (I.grabMoved)
             Log("controllers: HUD part %d placed at yaw %.1f pitch %.1f scale %.2f", I.grabPart, I.yaw, I.pitch, I.scale);
-            vr::SaveHudLayout();
-        }
-        I.grabHand = I.grabPart = -1;
+        EndGrab();  // (saved later on the game thread, only if it moved)
         return;
     }
     // the drag: the panel turns around the pivot by as much as the ray's spot on the sphere through
@@ -352,9 +399,16 @@ void UpdateGrab(float dt)
     if (HudSphere(hd.aim.position, AimDir(hd), I.gR, p)) {
         float az, el, r;
         HudAngles(p, az, el, r);
-        yaw = I.gYaw + WrapPi(az - I.gAz) / kDeg;
-        yaw = WrapPi(yaw * kDeg) / kDeg;
-        pitch = std::clamp(I.gPitch + (el - I.gEl) / kDeg, -90.0f, 90.0f);
+        // a dead zone of 2 degrees around the grab spot: hand jitter moves (and saves) nothing
+        if (!I.grabBroke && hypotf(WrapPi(az - I.gAz), el - I.gEl) < 2.0f * kDeg) {
+            yaw = I.gYaw;
+            pitch = I.gPitch;
+        } else {
+            I.grabBroke = true;
+            yaw = I.gYaw + WrapPi(az - I.gAz) / kDeg;
+            yaw = WrapPi(yaw * kDeg) / kDeg;
+            pitch = std::clamp(I.gPitch + (el - I.gEl) / kDeg, -90.0f, 90.0f);
+        }
         hd.end = p;
         hd.endHit = true;
     }
@@ -682,8 +736,8 @@ void InitSession(XrInstance instance, XrSession session, bool async)
 void CancelInput()
 {
     ReleaseButtons();
-    if (I.grabHand >= 0 && I.grabMoved) vr::SaveHudLayout();
-    I.grabHand = I.grabPart = -1;
+    EndGrab();
+    for (Hand& h : I.hand) h.selectLock = h.squeezeLock = h.menuLock = true;  // (a release must be seen first)
     // (the buttons' held states stay: one still held when frames resume is not a new press)
     for (Hand& h : I.hand) h.aimValid = h.gripValid = false;
 }
@@ -727,6 +781,9 @@ int LayersReserved(uint32_t maxLayers) { return g_config.controllers && g_config
 
 void Sync(XrSession session, XrSpace local, XrSpace view, XrTime t)
 {
+#ifndef NDEBUG
+    g_owner = GetCurrentThreadId();
+#endif
     I.headValid = view && LocateValid(view, local, t, I.head);
     if (!I.enabled || session != I.session) return;
     XrActiveActionSet as{I.set, XR_NULL_PATH};
@@ -739,7 +796,7 @@ void Sync(XrSession session, XrSpace local, XrSpace view, XrTime t)
     for (Hand& h : I.hand) {
         XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
         gi.subactionPath = h.path;
-        auto boolean = [&](XrAction a, bool& held, bool& down) {
+        auto boolean = [&](XrAction a, bool& held, bool& down, bool& lock) {
             gi.action = a;
             XrActionStateBoolean st{XR_TYPE_ACTION_STATE_BOOLEAN};
             XrResult br = xrGetActionStateBoolean(session, &gi, &st);
@@ -748,12 +805,14 @@ void Sync(XrSession session, XrSpace local, XrSpace view, XrTime t)
                 return false;
             }
             const bool now = st.isActive && st.currentState;
-            down = now && !held;
+            if (!st.isActive) lock = true;  // (no focus, dashboard...)
+            else if (!now) lock = false;
+            down = now && !held && !lock;
             held = now;
             return true;
         };
-        if (!boolean(I.select, h.select, h.selectDown) || !boolean(I.squeeze, h.squeeze, h.squeezeDown) ||
-            !boolean(I.menu, h.menu, h.menuDown))
+        if (!boolean(I.select, h.select, h.selectDown, h.selectLock) ||
+            !boolean(I.squeeze, h.squeeze, h.squeezeDown, h.squeezeLock) || !boolean(I.menu, h.menu, h.menuDown, h.menuLock))
             return;
         gi.action = I.stick;
         XrActionStateVector2f sv{XR_TYPE_ACTION_STATE_VECTOR2F};
@@ -814,6 +873,11 @@ void SetHudFrame(bool hud, const XrPosef& base, float pivotHeight)
 
 void Interact(float dt)
 {
+#ifndef NDEBUG
+    assert(g_owner == GetCurrentThreadId());  // see the threading rule in controllers.h
+#endif
+    g_tick = GetTickCount64();
+    if (g_forceRelease.exchange(false)) I.leftHand = I.rightHand = -1;  // (the watchdog let them go)
     if (!I.enabled) return;
     for (int h = 0; h < 2; h++) {
         Hand& hd = I.hand[h];
@@ -841,7 +905,15 @@ void Interact(float dt)
     if (GetCursorPos(&cur)) {
         const POINT expect = I.weSet ? I.lastSet : I.lastSeen;
         // (we put it on exact pixels inside the client area: any other spot is not ours)
-        if (I.seen && (labs(cur.x - expect.x) > 1 || labs(cur.y - expect.y) > 1)) {
+        const unsigned warps = GameCursorWarps();
+        const bool warped = warps != I.warps;  // the game itself called SetCursorPos since last frame
+        I.warps = warps;
+        if (I.seen && warped && (labs(cur.x - expect.x) > 1 || labs(cur.y - expect.y) > 1)) {
+            // the game moved the cursor (not the mouse): keep the pointer, put the cursor back next frame
+            I.weSet = false;
+            I.lastFx = I.lastFy = -1;
+            if (g_config.debugLog) Log("controllers: the game moved the cursor (SetCursorPos)");
+        } else if (I.seen && (labs(cur.x - expect.x) > 1 || labs(cur.y - expect.y) > 1)) {
             if (I.owned && g_config.debugLog) Log("controllers: the mouse moved the cursor, pointer paused");
             I.owned = false;
             I.weSet = false;
@@ -896,6 +968,22 @@ void Interact(float dt)
     // menu button: Esc (back in menus, the pause menu in the game)
     for (const Hand& hd : I.hand)
         if (hd.menuDown && PointerUsable(false)) PointerKey(0x01);
+    g_buttons = (I.leftHand >= 0 ? 1u : 0u) | (I.rightHand >= 0 ? 2u : 0u);
+}
+
+void Watchdog()
+{
+    unsigned m = g_buttons;
+    if (!m || GetTickCount64() - g_tick < 500) return;
+    if (!g_buttons.compare_exchange_strong(m, 0u)) return;
+    unsigned failed = 0;
+    if ((m & 1) && !PointerButton(0, false)) failed |= 1;
+    if ((m & 2) && !PointerButton(1, false)) failed |= 2;
+    if (failed) g_buttons |= failed;  // (tried again at the next Present)
+    m &= ~failed;
+    if (!m) return;
+    g_forceRelease = true;
+    Log("controllers: the headset frame loop stopped for 0.5 s with a mouse button held: let go");
 }
 
 void Acquire(ID3D12Device* device, XrSession session, DXGI_FORMAT format, uint32_t recW, uint32_t recH)
@@ -919,6 +1007,9 @@ void Acquire(ID3D12Device* device, XrSession session, DXGI_FORMAT format, uint32
 
 XrCompositionLayerBaseHeader* Render(ID3D12CommandQueue* queue, XrSpace local)
 {
+#ifndef NDEBUG
+    assert(g_owner == GetCurrentThreadId());
+#endif
     if (!G.acquired || !queue || !AnythingToDraw()) return nullptr;
     const int a = G.allocIndex;
     if (G.fence->GetCompletedValue() < G.allocFence[a]) return nullptr;  // (normally long done)
