@@ -1,5 +1,6 @@
 #include "config.h"
 #include "log.h"
+#include "xr.h"
 #include <windows.h>
 #include <algorithm>
 #include <cmath>
@@ -14,7 +15,8 @@ Config g_config;
 //    folder, where the mod's own settings screen will write too). Created on the first start from
 //    fs25vr.ini (or the defaults); from then on it wins over fs25vr.ini for these keys.
 //  - Debug / expert keys, and the profile folder override: x64\fs25vr.ini only.
-// The bridge reads both once, at load time, before the game's Lua runs.
+// The bridge reads both once, at load time, before the game's Lua runs. The settings screen's Save
+// then applies the live player keys (Key::live) at once through ApplySetting; the others need a restart.
 
 namespace {
 
@@ -26,31 +28,34 @@ struct Key {
     void* ptr;
     float lo, hi;
     bool player;  // in settings.xml (else fs25vr.ini only)
+    int live = 0; // player keys: kLive = ApplySetting may change it while the game runs, plus vr::kLive* effects
 };
+
+constexpr int kLive = 1;  // the vr::kLive* bits are higher
 
 Config& C = g_config;
 const Key kKeys[] = {
     // player settings
-    {L"worldScale", kFloat, &C.worldScale, 0.02f, 100.0f, true},
-    {L"menuDistance", kFloat, &C.menuDistance, 0.2f, 20.0f, true},
-    {L"menuWidth", kFloat, &C.menuWidth, 0.1f, 40.0f, true},
+    {L"worldScale", kFloat, &C.worldScale, 0.02f, 100.0f, true, kLive | vr::kLiveView},
+    {L"menuDistance", kFloat, &C.menuDistance, 0.2f, 20.0f, true, kLive},
+    {L"menuWidth", kFloat, &C.menuWidth, 0.1f, 40.0f, true, kLive},
     {L"hudLayer", kBool, &C.hudLayer, 0, 1, true},
-    {L"hudFollow", kInt, &C.hudFollow, 0, 2, true},
-    {L"hudFollowAngle", kFloat, &C.hudFollowAngle, 5.0f, 170.0f, true},
-    {L"hudDistance", kFloat, &C.hudDistance, 0.2f, 20.0f, true},
-    {L"hudWidth", kFloat, &C.hudWidth, 0.1f, 40.0f, true},
-    {L"hudHeight", kFloat, &C.hudHeight, -10.0f, 10.0f, true},
+    {L"hudFollow", kInt, &C.hudFollow, 0, 2, true, kLive | vr::kLiveHud},
+    {L"hudFollowAngle", kFloat, &C.hudFollowAngle, 5.0f, 170.0f, true, kLive},
+    {L"hudDistance", kFloat, &C.hudDistance, 0.2f, 20.0f, true, kLive},
+    {L"hudWidth", kFloat, &C.hudWidth, 0.1f, 40.0f, true, kLive},
+    {L"hudHeight", kFloat, &C.hudHeight, -10.0f, 10.0f, true, kLive},
     {L"fitWindow", kBool, &C.fitWindow, 0, 1, true},
     {L"syncEyes", kBool, &C.syncEyes, 0, 1, true},
-    {L"syncPhase", kParity, &C.syncPhase, 0, 1, true},
-    {L"eyeOrder", kParity, &C.eyeOrder, 0, 1, true},
-    {L"symmetricFrustum", kBool, &C.symmetricFrustum, 0, 1, true},
-    {L"clipMouse", kBool, &C.clipMouse, 0, 1, true},
-    {L"showCursor", kBool, &C.showCursor, 0, 1, true},
-    {L"turnReprojection", kInt, &C.turnReprojection, 0, 2, true},
+    {L"syncPhase", kParity, &C.syncPhase, 0, 1, true, kLive | vr::kLiveView},
+    {L"eyeOrder", kParity, &C.eyeOrder, 0, 1, true, kLive | vr::kLiveView},
+    {L"symmetricFrustum", kBool, &C.symmetricFrustum, 0, 1, true, kLive | vr::kLiveView},
+    {L"clipMouse", kBool, &C.clipMouse, 0, 1, true, kLive},
+    {L"showCursor", kBool, &C.showCursor, 0, 1, true, kLive},
+    {L"turnReprojection", kInt, &C.turnReprojection, 0, 2, true, kLive},
     {L"displayPlanes", kInt, &C.displayPlanes, 0, 4, true},
     {L"dlssStereo", kInt, &C.dlssStereo, 0, 2, true},
-    {L"frameLock", kLock, &C.frameLock, 0, 6, true},
+    {L"frameLock", kLock, &C.frameLock, 0, 6, true, kLive | vr::kLiveLock},
     // debug / expert (fs25vr.ini)
     {L"enabled", kBool, &C.enabled, 0, 1, false},
     {L"forceNoVsync", kBool, &C.forceNoVsync, 0, 1, false},
@@ -67,6 +72,18 @@ std::wstring Trim(std::wstring s)
 {
     size_t a = s.find_first_not_of(L" \t\r\n"), b = s.find_last_not_of(L" \t\r\n");
     return a == std::wstring::npos ? std::wstring() : s.substr(a, b - a + 1);
+}
+
+// Stores a finite number into dst (the key's type) as the key's kind converts it.
+void Store(const Key& k, void* dst, double v)
+{
+    switch (k.kind) {
+    case kBool: *(bool*)dst = v != 0; break;
+    case kParity: *(int*)dst = (int)(std::fmod(std::trunc(std::fabs(v)), 2.0)); break;  // as the old '& 1'
+    case kInt:
+    case kLock: *(int*)dst = (int)std::clamp(std::trunc(v), (double)k.lo, (double)k.hi); break;  // clamp, then convert
+    case kFloat: *(float*)dst = (float)std::clamp(v, (double)k.lo, (double)k.hi); break;
+    }
 }
 
 // Sets the key from text; false (value unchanged) if the text is not a value of its kind.
@@ -88,13 +105,7 @@ bool Parse(const Key& k, const std::wstring& raw)
     wchar_t* end = nullptr;
     double v = wcstod(t.c_str(), &end);
     if (end == t.c_str() || Trim(end).size() || !std::isfinite(v)) return false;
-    switch (k.kind) {
-    case kBool: *(bool*)k.ptr = v != 0; break;
-    case kParity: *(int*)k.ptr = (int)(std::fmod(std::trunc(std::fabs(v)), 2.0)); break;  // as the old '& 1'
-    case kInt:
-    case kLock: *(int*)k.ptr = (int)std::clamp(std::trunc(v), (double)k.lo, (double)k.hi); break;  // clamp, then convert
-    case kFloat: *(float*)k.ptr = (float)std::clamp(v, (double)k.lo, (double)k.hi); break;
-    }
+    Store(k, k.ptr, v);
     return true;
 }
 
@@ -348,6 +359,48 @@ void LoadConfig()
         C.enabled, C.forceNoVsync, C.presentLag, C.worldScale, C.menuDistance, C.menuWidth, C.fitWindow, C.syncEyes,
         C.syncPhase, C.eyeOrder, C.symmetricFrustum, C.asyncSubmit, C.turnReprojection, C.displayPlanes, C.dlssStereo,
         C.frameLock, C.debugEyeCant, C.debugLog);
+}
+
+int SettingIdCount()
+{
+    return (int)std::size(kKeys);
+}
+
+const char* PlayerKeyName(int id)
+{
+    static std::vector<std::string> names;  // main thread (Lua) only
+    if (names.empty())
+        for (const Key& k : kKeys) names.push_back(Utf8(k.name));
+    return id >= 0 && id < (int)std::size(kKeys) && kKeys[id].player ? names[id].c_str() : nullptr;
+}
+
+bool PlayerKeyLive(int id)
+{
+    return id >= 0 && id < (int)std::size(kKeys) && kKeys[id].player && (kKeys[id].live & kLive);
+}
+
+bool ApplySetting(int id, double value)
+{
+    if (!PlayerKeyLive(id) || !std::isfinite(value)) return false;
+    const Key& k = kKeys[id];
+    union { bool b; int i; float f; } v{};
+    if (k.kind == kLock && value == -1)
+        v.i = -1;  // auto (other negatives clamp to 0, as in settings.xml)
+    else
+        Store(k, &v, value);
+    // under the state lock (the headset thread and the game thread read these under it; the few
+    // lock-free readers on the render thread read one aligned scalar: old or new, never torn)
+    bool changed = false;
+    vr::ApplyLiveConfig([&] {
+        switch (k.kind) {
+        case kBool: changed = *(bool*)k.ptr != v.b; *(bool*)k.ptr = v.b; break;
+        case kFloat: changed = *(float*)k.ptr != v.f; *(float*)k.ptr = v.f; break;
+        default: changed = *(int*)k.ptr != v.i; *(int*)k.ptr = v.i; break;
+        }
+        return changed;
+    }, k.live);
+    if (changed) Log("config: live %ls=%ls", k.name, Format(k).c_str());
+    return true;
 }
 
 const std::string& SettingsPath()

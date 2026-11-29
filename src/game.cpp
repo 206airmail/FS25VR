@@ -216,6 +216,41 @@ int L_startSettings(lua_State* L)
     return 1;
 }
 
+// vr.settingIds() -> {key = id} for every player key (ids for applySetting, fixed for this run: the
+// bridge cannot read a Lua string argument). vr.liveSettings() -> {key = true} for the player keys
+// applySetting can change while the game runs; the others need a restart.
+int L_settingIds(lua_State* L)
+{
+    lua_createtable(L, 0, SettingIdCount());
+    for (int id = 0; id < SettingIdCount(); id++)
+        if (const char* name = PlayerKeyName(id)) {
+            PushNumber(L, id);
+            lua_setfield(L, -2, name);
+        }
+    return 1;
+}
+
+int L_liveSettings(lua_State* L)
+{
+    lua_createtable(L, 0, SettingIdCount());
+    for (int id = 0; id < SettingIdCount(); id++)
+        if (PlayerKeyLive(id)) {
+            PushBool(L, true);
+            lua_setfield(L, -2, PlayerKeyName(id));
+        }
+    return 1;
+}
+
+// vr.applySetting(id, value) -> true if applied now (value: a number; bools 1/0, frameLock -1 =
+// auto), false if the key needs a restart (or the id is unknown or not a whole number).
+int L_applySetting(lua_State* L)
+{
+    double id, value;
+    PushBool(L, ArgNumber(L, 1, id) && ArgNumber(L, 2, value) && id >= 0 && id < SettingIdCount() &&
+                    id == (double)(int)id && ApplySetting((int)id, value));
+    return 1;
+}
+
 // Replaces the engine's empty setStereoRendering binding.
 // setStereoRendering(true) returns the VR API table; any other call is a no-op as before.
 int Hook_setStereoRendering(lua_State* L)
@@ -237,6 +272,9 @@ int Hook_setStereoRendering(lua_State* L)
         {"hudLayer", L_hudLayer},
         {"settingsPath", L_settingsPath},
         {"startSettings", L_startSettings},
+        {"settingIds", L_settingIds},
+        {"liveSettings", L_liveSettings},
+        {"applySetting", L_applySetting},
     };
     lua_createtable(L, 0, (int)std::size(funcs) + 1);
     for (auto& f : funcs) {

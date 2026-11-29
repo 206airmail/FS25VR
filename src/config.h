@@ -49,5 +49,14 @@ const std::string& SettingsPath();
 // Every player key with its value after LoadConfig (fs25vr.ini, then settings.xml), formatted as in
 // settings.xml; in settings.xml order. Fixed at load: runtime changes (projection key) do not show.
 const std::vector<std::pair<std::string, std::string>>& StartSettings();
+// Live apply (the settings screen's Save; main thread). Ids index the config keys, fixed for the run;
+// only player keys have a name. PlayerKeyLive: ApplySetting can change the key while the game runs
+// (else it needs a restart). ApplySetting(id, value): value as the settings screen holds it (bools
+// 1/0, frameLock exactly -1 = auto), converted and clamped as in settings.xml; false if the key needs a
+// restart or the id is not a player key.
+int SettingIdCount();
+const char* PlayerKeyName(int id);  // nullptr: not a player key
+bool PlayerKeyLive(int id);
+bool ApplySetting(int id, double value);
 // Outside DllMain, once: logs whether the shell agrees with the profile folder LoadConfig used.
 void CheckProfileDir();

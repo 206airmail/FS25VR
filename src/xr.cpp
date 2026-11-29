@@ -51,6 +51,10 @@ struct FrameRecord {
     bool     committed = false;  // the mod placed the camera for it (CommitView)
     bool     latched = false;    // the engine renders it with two planes (BeginStereoFrame)
     bool     rejected = false;   // a render of it was mono after all: never shown as a pair
+    // Alternating eyes: decided when GetView handed it out (a live syncPhase change must not move an
+    // already rendered frame to the other half of its pair), and the live view settings it used.
+    bool     second = false;     // second frame of its pair
+    uint32_t liveGen = 0;        // S.liveGen at GetView
     XrPosef  eyePose[2]{};
     XrFovf   eyeFov[2]{};
     StereoFrame planes{};        // what the display planes were given (backbuffer rectangles)
@@ -204,6 +208,8 @@ struct State {
     // Latching each eye on its own lets one eye's updates land irregularly on the refreshes
     // whenever the game runs close to the headset's rate: that eye stutters while the other doesn't.
     int            pairMask = 0;         // eyes of the pair being drawn (bit per eye)
+    uint32_t       pairLiveGen = 0;      // liveGen of the pair's first frame
+    uint32_t       liveGen = 0;          // bumped by a live change of a view setting (ApplyLiveConfig)
     XrPosef        pairPose[2]{};
     XrFovf         pairFov[2]{};
     XrView         pairViews[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};  // the pair's view query
@@ -2086,8 +2092,11 @@ void CopyFrame(IDXGISwapChain* swap)
                 if (S.async) S.eyeValid[rec.eye] = false;  // replaced only when a whole pair is ready
                 S.pairMask = 0;
             }
-            const bool closer = IsSecondOfPair(rec.frame);  // completes a pair
-            if (S.async && !closer) S.pairMask = 0;  // a new pair starts
+            const bool closer = rec.second;  // completes a pair (as decided when its view was made)
+            if (S.async && !closer) {  // a new pair starts
+                S.pairMask = 0;
+                S.pairLiveGen = rec.liveGen;
+            }
             if (S.async) InvalidateSet(S.eyes[rec.eye].writeSet);  // drawn over now
             if (CopyToChain(S.eyes[rec.eye], bb, desc.Format, S.calibrating, m, &cursor)) {
                 if (S.async) {  // the compositor submits complete pairs (and sets eyeValid/eyePose)
@@ -2098,7 +2107,9 @@ void CopyFrame(IDXGISwapChain* swap)
                     S.pairHasYaw[rec.eye] = rec.hasYaw;
                     S.pairGen[rec.eye] = rec.turnGen;
                     if (closer) {
-                        if (S.pairMask == 3) {
+                        // not a pair whose eyes were rendered with different live settings (dropped:
+                        // the previous pair stays up one frame longer)
+                        if (S.pairMask == 3 && S.pairLiveGen == rec.liveGen) {
                             int set = S.eyes[rec.eye].writeSet;
                             PublishPair(set, S.pairPose, S.pairFov, S.pairYaw, S.pairHasYaw, S.pairGen, -1, -1, false);
                             for (int e = 0; e < 2; e++) S.eyes[e].writeSet = (set + 1) % kSets;  // the next pair goes into the next textures
@@ -2255,6 +2266,7 @@ void CompositorFrame()
     XrSession session;
     XrSpace local, view;
     bool wantRecenter;
+    int hudFollow;  // one value for the whole frame (the settings screen can change it live)
     {
         std::lock_guard<std::recursive_mutex> lock(S.mtx);
         if (!S.running) return;
@@ -2262,6 +2274,7 @@ void CompositorFrame()
         local = S.local;
         view = S.view;
         wantRecenter = S.recenterPending;
+        hudFollow = g_config.hudFollow;
     }
 
     XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};
@@ -2287,7 +2300,7 @@ void CompositorFrame()
                      (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT);
     // the head's heading for a HUD panel that turns after it (hudFollow=2)
     XrSpaceLocation head{XR_TYPE_SPACE_LOCATION};
-    const bool headOk = g_config.hudLayer && g_config.hudFollow == 2 &&
+    const bool headOk = g_config.hudLayer && hudFollow == 2 &&  // hudLayer: restart only
                         XR_SUCCEEDED(xrLocateSpace(view, local, fs.predictedDisplayTime, &head)) &&
                         (head.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT);
 
@@ -2409,12 +2422,12 @@ void CompositorFrame()
                     // not one eye image's. hudFollow: on the head (view space), else fixed in front
                     // of the recentred position like the menu screen; 2: that, turned after the head.
                     XrPosef offset{{0, 0, 0, 1}, {0, g_config.hudHeight, -g_config.hudDistance}};
-                    const bool follow = g_config.hudFollow == 1 && view != XR_NULL_HANDLE;
+                    const bool follow = hudFollow == 1 && view != XR_NULL_HANDLE;
                     XrPosef base = S.recenter;
                     // (a frame without a valid head pose keeps the panel where it is)
-                    if (g_config.hudFollow == 2 && S.hudYawSet && !headOk)
+                    if (hudFollow == 2 && S.hudYawSet && !headOk)
                         base.orientation = {0, sinf(S.hudYaw * 0.5f), 0, cosf(S.hudYaw * 0.5f)};
-                    if (g_config.hudFollow == 2 && headOk) {
+                    if (hudFollow == 2 && headOk) {
                         const XrVector3f f = QRot(head.pose.orientation, {0, 0, -1});
                         const float headYaw = atan2f(-f.x, -f.z);
                         if (!S.hudYawSet) {
@@ -2792,6 +2805,8 @@ bool GetView(EyeView& out)
     rec.pose = views[eye].pose;
     rec.hasYaw = false;  // set by SetTurn once the mod has placed the camera
     rec.both = rec.committed = rec.latched = false;
+    rec.second = IsSecondOfPair(target);
+    rec.liveGen = S.liveGen;
     ComputeProjection(views[eye].fov, (float)S.bbW / (float)S.bbH, out, rec.fov);
 
     XrPosef p = PoseCompose(PoseInverse(S.recenter), views[eye].pose);
@@ -2805,7 +2820,7 @@ bool GetView(EyeView& out)
     out.quat[2] = p.orientation.z;
     out.quat[3] = p.orientation.w;
     out.frame = target;
-    out.second = IsSecondOfPair(target);
+    out.second = rec.second;
     S.cached = out;
     S.cachedFrame = target;
     return true;
@@ -2934,12 +2949,25 @@ void SetSymmetricFrustum(bool on)
     Log("symmetric frustum %s", on ? "on" : "off");
 }
 
+void ApplyLiveConfig(const std::function<bool()>& store, int effects)
+{
+    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    if (!store()) return;
+    if (effects & kLiveView) {  // worldScale, eye pairing, projection: the next view is built anew,
+        S.cachedFrame = ~0ull;  // and a pair half rendered with the old values is not published
+        S.liveGen++;
+    }
+    if (effects & kLiveHud) S.hudYawSet = false;     // hudFollow: the panel starts again in front
+    if (effects & kLiveLock) LockReset();            // frameLock: the controller starts from the new N
+}
+
 void SetTurn(double renderYaw, double liveYaw, double key, int context)
 {
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
     if (!S.running) return;
     // the live heading, unwrapped against the previous sample
-    bool second = !PlanesMode() && S.cachedFrame != ~0ull && IsSecondOfPair(S.cachedFrame);
+    bool second = !PlanesMode() && S.cachedFrame != ~0ull && S.ring[S.cachedFrame % kRing].frame == S.cachedFrame &&
+                  S.ring[S.cachedFrame % kRing].second;
     if (S.turnCount > 0) {
         const TurnSample& prev = S.turn[S.turnCount - 1];
         double yaw = prev.yaw + WrapAngle(liveYaw - prev.yaw);

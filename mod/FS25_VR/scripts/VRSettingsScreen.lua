@@ -2,7 +2,9 @@
 -- FS25_VR - in-game settings screen (Left Alt + S, rebindable: FS25VR_SETTINGS)
 --
 -- Shows the bridge's player settings from modSettings/FS25_VR/settings.xml and writes them back.
--- The bridge reads that file only when the game starts, so changes apply at the next start.
+-- The bridge reads that file when the game starts. Save also applies the changed settings the bridge
+-- can change while the game runs (api.liveSettings / api.applySetting); the others are marked
+-- "(restart)" and apply at the next start. With an older bridge (no applySetting) all need a restart.
 -- The file format is the bridge's (src/config.cpp WriteSettings):
 --   <fs25vr version="1"> <setting key="worldScale" value="1.0" /> ... </fs25vr>
 -- Keys, kinds and limits mirror kKeys in src/config.cpp (player = true), defaults src/config.h.
@@ -62,6 +64,11 @@ VRSettingsScreen.TEXTS = {
         noteNew = "settings.xml does not exist yet: the defaults are shown, and saving creates the file. Until then the bridge uses fs25vr.ini.",
         save = "Save", reset = "Reset to defaults", back = "Back",
         saved = "Saved: restart the game to apply",
+        noteLive = "These are the VR bridge's player settings (settings.xml in modSettings/FS25_VR). Saving applies them at once, except the ones marked (restart): those apply after a restart of the game.",
+        savedLive = "Saved and applied",
+        savedRestart = "Saved. Applied now; restart needed for: %s",
+        restartSuffix = " (restart)",
+        tipRestart = "Needs a restart of the game.",
         unsaved = "Unsaved changes",
         resetDone = "Defaults filled in (not saved yet)",
         saveFailed = "Could not save settings.xml (see log)",
@@ -127,6 +134,11 @@ VRSettingsScreen.TEXTS = {
         noteNew = "settings.xml gibt es noch nicht: angezeigt werden die Standardwerte, Speichern legt die Datei an. Bis dahin nutzt die Bridge fs25vr.ini.",
         save = "Speichern", reset = "Standardwerte", back = "Zurück",
         saved = "Gespeichert: Spiel neu starten, um sie anzuwenden",
+        noteLive = "Die Spielereinstellungen der VR-Bridge (settings.xml in modSettings/FS25_VR). Speichern wendet sie sofort an, außer den mit (Neustart) markierten: diese gelten nach einem Neustart des Spiels.",
+        savedLive = "Gespeichert und angewendet",
+        savedRestart = "Gespeichert. Sofort angewendet; Neustart nötig für: %s",
+        restartSuffix = " (Neustart)",
+        tipRestart = "Gilt erst nach einem Neustart des Spiels.",
         unsaved = "Ungespeicherte Änderungen",
         resetDone = "Standardwerte eingetragen (noch nicht gespeichert)",
         saveFailed = "settings.xml konnte nicht gespeichert werden (siehe Log)",
@@ -235,6 +247,14 @@ end
 -- api: the bridge's Lua API table (optional settingsPath, startSettings)
 function VRSettingsScreen.register(modDirectory, api)
     local controller = VRSettingsScreen.new()
+    controller.api = api
+    if api ~= nil and api.settingIds ~= nil and api.liveSettings ~= nil and api.applySetting ~= nil then
+        local ids, live = api.settingIds(), api.liveSettings()
+        if type(ids) == "table" and type(live) == "table" then
+            controller.settingIds = ids
+            controller.liveKeys = live
+        end
+    end
     if api ~= nil and api.settingsPath ~= nil then
         local path = api.settingsPath()
         if type(path) == "string" and path ~= "" then
@@ -275,7 +295,15 @@ function VRSettingsScreen.new(target, custom_mt)
     self.optionValues = {} -- key -> the values behind the option's texts
     self.fileExists = false
     self.readFailed = false
+    self.api = nil
+    self.settingIds = nil  -- key -> id for api.applySetting; nil: older bridge, everything needs a restart
+    self.liveKeys = nil    -- key -> true: applied at once on Save
     return self
+end
+
+-- The key needs a restart of the game to apply (always, with an older bridge).
+function VRSettingsScreen:needsRestart(key)
+    return self.liveKeys == nil or self.liveKeys[key] ~= true
 end
 
 function VRSettingsScreen:onGuiSetupFinished()
@@ -295,11 +323,13 @@ function VRSettingsScreen:applyTexts()
     end
     for _, s in ipairs(VRSettingsScreen.SETTINGS) do
         local label, tip = self["label_" .. s.key], self["tip_" .. s.key]
+        -- with a bridge that applies settings live, mark the ones that still need a restart
+        local marked = self.liveKeys ~= nil and self:needsRestart(s.key)
         if label ~= nil then
-            label:setText(text("label_" .. s.key))
+            label:setText(text("label_" .. s.key) .. (marked and text("restartSuffix") or ""))
         end
         if tip ~= nil then
-            tip:setText(text("tip_" .. s.key))
+            tip:setText(text("tip_" .. s.key) .. (marked and (" " .. text("tipRestart")) or ""))
         end
     end
     if self.buttonSave ~= nil then
@@ -325,7 +355,7 @@ function VRSettingsScreen:onOpen()
     end
     self:refreshOptions()
     if self.noteText ~= nil then
-        self.noteText:setText(text("note") .. (self.fileExists and "" or (" " .. text("noteNew"))))
+        self.noteText:setText(self:noteString() .. (self.fileExists and "" or (" " .. text("noteNew"))))
     end
     self:setStatus(self.readFailed and text("readFailed") or "")
     if self.boxLayout ~= nil then
@@ -342,6 +372,52 @@ function VRSettingsScreen:onOpen()
         end
         self.boxLayout:invalidateLayout()
     end
+end
+
+function VRSettingsScreen:noteString()
+    return text(self.liveKeys ~= nil and "noteLive" or "note")
+end
+
+-- After a save: applies every live key in the bridge, changed or not: the bridge may run another
+-- value than the file (the projection key, Left Alt + J, or an earlier apply that failed); it only
+-- acts on and logs real changes. Returns the status text, listing the keys still waiting for a
+-- restart: restart-only keys whose saved value differs from the one the bridge started with (also
+-- from an earlier save), and live keys the bridge did not take.
+function VRSettingsScreen:applyChanges(changed)
+    if self.settingIds == nil then
+        return text("saved")
+    end
+    local restart = {}
+    for _, s in ipairs(VRSettingsScreen.SETTINGS) do
+        local v = self.values[s.key]
+        local pending
+        if not self:needsRestart(s.key) then
+            pending = false
+            local id = self.settingIds[s.key]
+            local ok, applied = false, false
+            if id ~= nil then
+                ok, applied = pcall(self.api.applySetting, id, v)
+            end
+            pending = not ok or applied ~= true
+            if not pending and s.key == "symmetricFrustum" and VRMod ~= nil and self.api.getSymmetric ~= nil then
+                VRMod.symmetric = self.api.getSymmetric()  -- the projection key (Left Alt + J) toggles from here
+            end
+        else
+            local start = parseValue(s, self.startSettings[s.key])
+            if start ~= nil then
+                pending = v ~= start
+            else
+                pending = changed[s.key] == true
+            end
+        end
+        if pending then
+            table.insert(restart, text("label_" .. s.key))
+        end
+    end
+    if #restart == 0 then
+        return text("savedLive")
+    end
+    return string.format(text("savedRestart"), table.concat(restart, ", "))
 end
 
 function VRSettingsScreen:setStatus(str)
@@ -563,16 +639,19 @@ function VRSettingsScreen:onClickSave()
         return
     end
     if self:writeFile() then
+        local changed = {}
         for _, s in ipairs(VRSettingsScreen.SETTINGS) do
+            changed[s.key] = self.values[s.key] ~= self.savedValues[s.key]
             self.rawTexts[s.key] = self:valueText(s)
             self.savedValues[s.key] = self.values[s.key]
         end
         self.resetKeys = {}
         self.fileExists = true
-        log("player settings saved to %s (apply at the next game start)", self.settingsFile)
-        self:setStatus(text("saved"))
+        local status = self:applyChanges(changed)
+        log("player settings saved to %s: %s", self.settingsFile, status)
+        self:setStatus(status)
         if self.noteText ~= nil then
-            self.noteText:setText(text("note"))
+            self.noteText:setText(self:noteString())
         end
     else
         self:setStatus(text("saveFailed"))

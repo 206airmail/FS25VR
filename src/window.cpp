@@ -462,7 +462,15 @@ bool CursorInBackbuffer(UINT bbW, UINT bbH, float& x, float& y)
 
 void UpdateMouseClip()
 {
-    if (!g_config.clipMouse || !g_gameHwnd) return;
+    // clipMouse can be turned off while the game runs (settings screen): let go of our clip then.
+    // Read without a lock: one aligned bool, set on the main thread. Only our own clip is released,
+    // never the game's (mouse look: g_gameClip, which replaced ours).
+    if (!g_config.clipMouse) {
+        if (g_weClipped && !g_gameClip) ClipCursor(nullptr);
+        g_weClipped = false;
+        return;
+    }
+    if (!g_gameHwnd) return;
     bool focused = GetForegroundWindow() == g_gameHwnd && !IsIconic(g_gameHwnd);
     if (!focused) {
         if (g_weClipped) ClipCursor(nullptr);
