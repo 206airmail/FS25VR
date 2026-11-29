@@ -2,65 +2,362 @@
 #include "log.h"
 #include <windows.h>
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <string>
+#include <vector>
 
 Config g_config;
 
-static float ReadFloat(const wchar_t* file, const wchar_t* key, float def)
+// Settings come from two files:
+//  - Player settings: <game profile>\modSettings\FS25_VR\settings.xml (the game's per-mod settings
+//    folder, where the mod's own settings screen will write too). Created on the first start from
+//    fs25vr.ini (or the defaults); from then on it wins over fs25vr.ini for these keys.
+//  - Debug / expert keys, and the profile folder override: x64\fs25vr.ini only.
+// The bridge reads both once, at load time, before the game's Lua runs.
+
+namespace {
+
+enum Kind { kBool, kInt, kParity, kFloat, kLock };  // kParity: 0/1 from any integer's odd/even
+
+struct Key {
+    const wchar_t* name;
+    Kind kind;
+    void* ptr;
+    float lo, hi;
+    bool player;  // in settings.xml (else fs25vr.ini only)
+};
+
+Config& C = g_config;
+const Key kKeys[] = {
+    // player settings
+    {L"worldScale", kFloat, &C.worldScale, 0.02f, 100.0f, true},
+    {L"menuDistance", kFloat, &C.menuDistance, 0.2f, 20.0f, true},
+    {L"menuWidth", kFloat, &C.menuWidth, 0.1f, 40.0f, true},
+    {L"hudLayer", kBool, &C.hudLayer, 0, 1, true},
+    {L"hudFollow", kInt, &C.hudFollow, 0, 2, true},
+    {L"hudFollowAngle", kFloat, &C.hudFollowAngle, 5.0f, 170.0f, true},
+    {L"hudDistance", kFloat, &C.hudDistance, 0.2f, 20.0f, true},
+    {L"hudWidth", kFloat, &C.hudWidth, 0.1f, 40.0f, true},
+    {L"hudHeight", kFloat, &C.hudHeight, -10.0f, 10.0f, true},
+    {L"fitWindow", kBool, &C.fitWindow, 0, 1, true},
+    {L"syncEyes", kBool, &C.syncEyes, 0, 1, true},
+    {L"syncPhase", kParity, &C.syncPhase, 0, 1, true},
+    {L"eyeOrder", kParity, &C.eyeOrder, 0, 1, true},
+    {L"symmetricFrustum", kBool, &C.symmetricFrustum, 0, 1, true},
+    {L"clipMouse", kBool, &C.clipMouse, 0, 1, true},
+    {L"showCursor", kBool, &C.showCursor, 0, 1, true},
+    {L"turnReprojection", kInt, &C.turnReprojection, 0, 2, true},
+    {L"displayPlanes", kInt, &C.displayPlanes, 0, 4, true},
+    {L"dlssStereo", kInt, &C.dlssStereo, 0, 2, true},
+    {L"frameLock", kLock, &C.frameLock, 0, 6, true},
+    // debug / expert (fs25vr.ini)
+    {L"enabled", kBool, &C.enabled, 0, 1, false},
+    {L"forceNoVsync", kBool, &C.forceNoVsync, 0, 1, false},
+    {L"presentLag", kInt, &C.presentLag, 0, 64, false},  // xr.cpp clamps to its ring
+    {L"asyncSubmit", kBool, &C.asyncSubmit, 0, 1, false},
+    {L"profile", kBool, &C.profile, 0, 1, false},
+    {L"forceRender", kBool, &C.forceRender, 0, 1, false},
+    {L"debugEyeCant", kFloat, &C.debugEyeCant, -30.0f, 30.0f, false},
+    {L"deferPatches", kBool, &C.deferPatches, 0, 1, false},
+    {L"debugLog", kBool, &C.debugLog, 0, 1, false},
+};
+
+std::wstring Trim(std::wstring s)
 {
-    wchar_t buf[64];
-    GetPrivateProfileStringW(L"vr", key, L"", buf, 64, file);
-    return buf[0] ? (float)_wtof(buf) : def;
+    size_t a = s.find_first_not_of(L" \t\r\n"), b = s.find_last_not_of(L" \t\r\n");
+    return a == std::wstring::npos ? std::wstring() : s.substr(a, b - a + 1);
 }
 
-static int ReadInt(const wchar_t* file, const wchar_t* key, int def)
+// Sets the key from text; false (value unchanged) if the text is not a value of its kind.
+bool Parse(const Key& k, const std::wstring& raw)
 {
-    return (int)GetPrivateProfileIntW(L"vr", key, def, file);
+    std::wstring t = raw;
+    size_t comment = t.find_first_of(L";#");  // "1 ; note"
+    if (comment != std::wstring::npos) t.resize(comment);
+    t = Trim(t);
+    if (t.empty()) return false;
+    if (k.kind == kLock && _wcsicmp(t.c_str(), L"auto") == 0) {
+        *(int*)k.ptr = -1;
+        return true;
+    }
+    if (k.kind == kBool && (_wcsicmp(t.c_str(), L"true") == 0 || _wcsicmp(t.c_str(), L"false") == 0)) {
+        *(bool*)k.ptr = _wcsicmp(t.c_str(), L"true") == 0;
+        return true;
+    }
+    wchar_t* end = nullptr;
+    double v = wcstod(t.c_str(), &end);
+    if (end == t.c_str() || Trim(end).size() || !std::isfinite(v)) return false;
+    switch (k.kind) {
+    case kBool: *(bool*)k.ptr = v != 0; break;
+    case kParity: *(int*)k.ptr = (int)(std::fmod(std::trunc(std::fabs(v)), 2.0)); break;  // as the old '& 1'
+    case kInt:
+    case kLock: *(int*)k.ptr = (int)std::clamp(std::trunc(v), (double)k.lo, (double)k.hi); break;  // clamp, then convert
+    case kFloat: *(float*)k.ptr = (float)std::clamp(v, (double)k.lo, (double)k.hi); break;
+    }
+    return true;
 }
+
+std::wstring Format(const Key& k)
+{
+    wchar_t buf[32];
+    switch (k.kind) {
+    case kBool: return *(bool*)k.ptr ? L"1" : L"0";
+    case kInt:
+    case kParity: swprintf(buf, 32, L"%d", *(int*)k.ptr); return buf;
+    case kLock: if (*(int*)k.ptr < 0) return L"auto"; swprintf(buf, 32, L"%d", *(int*)k.ptr); return buf;
+    case kFloat: {
+        // the shortest decimal that reads back as the same float (1.2 not 1.20000005, 40.0 not 4e+01)
+        float f = *(float*)k.ptr;
+        bool exact = false;
+        for (int digits = 1; digits <= 7 && !exact; digits++) {
+            swprintf(buf, 32, L"%.*f", digits, f);
+            exact = wcstof(buf, nullptr) == f;
+        }
+        if (!exact) swprintf(buf, 32, L"%.9g", f);
+        break;
+    }
+    }
+    std::wstring s = buf;
+    if (s.find_first_of(L".eEn") == std::wstring::npos) s += L".0";  // 2 -> 2.0
+    return s;
+}
+
+std::wstring Widen(const std::string& s)
+{
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    std::wstring w(n, L'\0');
+    if (n) MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
+    return w;
+}
+
+// Registry string value, environment variables expanded ("%USERPROFILE%\Documents"); empty if missing.
+// Runs inside DllMain: the proxy imports advapi32 statically, so the loader has initialized it before
+// our DllMain (the documented hazard is calling it before advapi32 is initialized); on Windows 8+
+// the registry functions live in kernelbase, which is always initialized first.
+std::wstring RegString(const wchar_t* subkey, const wchar_t* name)
+{
+    wchar_t raw[MAX_PATH];
+    DWORD size = sizeof(raw);
+    if (RegGetValueW(HKEY_CURRENT_USER, subkey, name, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, nullptr, raw,
+                     &size) != ERROR_SUCCESS)
+        return L"";
+    wchar_t expanded[MAX_PATH];
+    DWORD n = ExpandEnvironmentStringsW(raw, expanded, MAX_PATH);
+    return n && n <= MAX_PATH ? Trim(expanded) : L"";
+}
+
+bool IsDir(const std::wstring& p)
+{
+    DWORD a = GetFileAttributesW(p.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+std::wstring g_profileDir;     // the folder in use (with trailing backslash)
+bool g_profileOverride = false;
+
+// The game's profile folder (getUserProfileAppPath): <Documents>\My Games\FarmingSimulator2025\.
+// Documents comes from the registry, where Windows records where the folder is (moved with
+// Properties > Location, OneDrive backup, folder redirection); the shell API is not used here
+// because this runs inside DllMain (CheckProfileDir compares with it later). Candidates in order:
+// User Shell Folders, the legacy Shell Folders, %USERPROFILE%\Documents; the first one that has
+// the game's folder wins, else the first one. fs25vr.ini profileDir=... overrides all of them.
+std::wstring ProfileDir(const wchar_t* ini)
+{
+    wchar_t buf[MAX_PATH];
+    GetPrivateProfileStringW(L"vr", L"profileDir", L"", buf, MAX_PATH, ini);
+    std::wstring dir = Trim(buf);
+    g_profileOverride = !dir.empty();
+    if (dir.empty()) {
+        const wchar_t* kExplorer = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\";
+        std::vector<std::wstring> docs = {RegString((std::wstring(kExplorer) + L"User Shell Folders").c_str(), L"Personal"),
+                                          RegString((std::wstring(kExplorer) + L"Shell Folders").c_str(), L"Personal")};
+        wchar_t home[MAX_PATH];
+        DWORD homeLen = GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);
+        if (homeLen && homeLen < MAX_PATH) docs.push_back(std::wstring(home) + L"\\Documents");
+        for (const std::wstring& d : docs) {
+            if (d.empty()) continue;
+            std::wstring candidate = d + L"\\My Games\\FarmingSimulator2025";
+            if (dir.empty()) dir = candidate;  // first candidate, in case none exists yet
+            if (IsDir(candidate)) {
+                dir = candidate;
+                break;
+            }
+        }
+        if (dir.empty()) return L"";
+    }
+    if (dir.back() != L'\\' && dir.back() != L'/') dir += L'\\';
+    g_profileDir = dir;
+    return dir;
+}
+
+// Attribute 'name' of one XML tag (single or double quotes, spaces around '=' allowed); empty if missing.
+std::string Attr(const std::string& tag, const char* name)
+{
+    std::string n = std::string(" ") + name;
+    for (size_t p = 0; (p = tag.find(n, p)) != std::string::npos; p += n.size()) {
+        size_t q = p + n.size();
+        while (q < tag.size() && tag[q] == ' ') q++;
+        if (q >= tag.size() || tag[q] != '=') continue;  // e.g. " keyboard=" for " key"
+        q++;
+        while (q < tag.size() && tag[q] == ' ') q++;
+        if (q < tag.size() && (tag[q] == '"' || tag[q] == '\'')) {
+            size_t e = tag.find(tag[q], q + 1);
+            if (e != std::string::npos) return tag.substr(q + 1, e - q - 1);
+        }
+    }
+    return "";
+}
+
+// Reads <setting key="..." value="..."/> entries. False if the file does not exist.
+bool ReadSettings(const std::wstring& path, std::vector<std::pair<std::wstring, std::wstring>>& out)
+{
+    FILE* f = _wfopen(path.c_str(), L"rb");
+    if (!f) return false;
+    std::string text;
+    char chunk[4096];
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) text.append(chunk, n);
+    fclose(f);
+    for (size_t c; (c = text.find("<!--")) != std::string::npos;) {  // drop comments (and commented-out settings)
+        size_t e = text.find("-->", c + 4);
+        text.erase(c, e == std::string::npos ? std::string::npos : e + 3 - c);
+    }
+    for (size_t p = 0; (p = text.find("<setting", p)) != std::string::npos;) {
+        size_t e = text.find('>', p);
+        if (e == std::string::npos) break;
+        char next = p + 8 < text.size() ? text[p + 8] : '>';
+        if (next != ' ' && next != '\t' && next != '\r' && next != '\n' && next != '/') {  // <settingBackup ...>
+            p = e;
+            continue;
+        }
+        std::string tag = text.substr(p, e - p);
+        for (char& c : tag)
+            if (c == '\t' || c == '\r' || c == '\n') c = ' ';
+        std::string key = Attr(tag, "key");
+        if (!key.empty()) out.emplace_back(Widen(key), Widen(Attr(tag, "value")));
+        p = e;
+    }
+    return true;
+}
+
+bool WriteSettings(const std::wstring& dir, const std::wstring& path)
+{
+    CreateDirectoryW(dir.substr(0, dir.size() - 1 - wcslen(L"FS25_VR")).c_str(), nullptr);  // modSettings
+    CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring tmp = path + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+    FILE* f = _wfopen(tmp.c_str(), L"wb");
+    if (!f) return false;
+    bool ok = fputs("<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"no\" ?>\r\n"
+                    "<!-- fs25vr player settings, read by the bridge when the game starts (restart to apply).\r\n"
+                    "     Keys as in the README's fs25vr.ini table. Created from fs25vr.ini on the first start. -->\r\n"
+                    "<fs25vr version=\"1\">\r\n", f) >= 0;
+    for (const Key& k : kKeys)
+        if (k.player) ok = ok && fprintf(f, "    <setting key=\"%ls\" value=\"%ls\" />\r\n", k.name, Format(k).c_str()) > 0;
+    ok = ok && fputs("</fs25vr>\r\n", f) >= 0 && fflush(f) == 0 && !ferror(f);
+    ok = (fclose(f) == 0) && ok;  // a half-written file is deleted below, never renamed into place
+    // never replaces a settings.xml that appeared meanwhile (no MOVEFILE_REPLACE_EXISTING)
+    ok = ok && MoveFileExW(tmp.c_str(), path.c_str(), 0);
+    if (!ok) {
+        DWORD err = GetLastError();
+        DeleteFileW(tmp.c_str());
+        SetLastError(err);
+    }
+    return ok;
+}
+
+const Key* Find(const std::wstring& name)
+{
+    for (const Key& k : kKeys)
+        if (_wcsicmp(k.name, name.c_str()) == 0) return &k;
+    return nullptr;
+}
+
+} // namespace
 
 void LoadConfig()
 {
-    std::wstring path = ModuleDir() + L"fs25vr.ini";
-    const wchar_t* f = path.c_str();
-    g_config.enabled      = ReadInt(f, L"enabled", 1) != 0;
-    g_config.forceNoVsync = ReadInt(f, L"forceNoVsync", 1) != 0;
-    g_config.presentLag   = ReadInt(f, L"presentLag", 0);
-    g_config.worldScale   = ReadFloat(f, L"worldScale", 1.0f);
-    g_config.menuDistance = ReadFloat(f, L"menuDistance", 2.0f);
-    g_config.menuWidth    = ReadFloat(f, L"menuWidth", 2.6f);
-    g_config.hudLayer     = ReadInt(f, L"hudLayer", 1) != 0;
-    g_config.hudFollow    = std::clamp(ReadInt(f, L"hudFollow", 0), 0, 2);
-    g_config.hudFollowAngle = std::clamp(ReadFloat(f, L"hudFollowAngle", 40.0f), 5.0f, 170.0f);
-    g_config.hudDistance  = std::clamp(ReadFloat(f, L"hudDistance", 1.2f), 0.2f, 20.0f);
-    g_config.hudWidth     = std::clamp(ReadFloat(f, L"hudWidth", 1.4f), 0.1f, 40.0f);
-    g_config.hudHeight    = std::clamp(ReadFloat(f, L"hudHeight", -0.1f), -10.0f, 10.0f);
-    g_config.fitWindow    = ReadInt(f, L"fitWindow", 1) != 0;
-    g_config.syncEyes     = ReadInt(f, L"syncEyes", 1) != 0;
-    g_config.syncPhase    = ReadInt(f, L"syncPhase", 0);
-    g_config.eyeOrder     = ReadInt(f, L"eyeOrder", 0) & 1;
-    g_config.symmetricFrustum = ReadInt(f, L"symmetricFrustum", 1) != 0;
-    g_config.clipMouse    = ReadInt(f, L"clipMouse", 1) != 0;
-    g_config.showCursor   = ReadInt(f, L"showCursor", 1) != 0;
-    g_config.asyncSubmit  = ReadInt(f, L"asyncSubmit", 1) != 0;
-    g_config.turnReprojection = std::clamp(ReadInt(f, L"turnReprojection", 1), 0, 2);
-    g_config.profile      = ReadInt(f, L"profile", 0) != 0;
-    g_config.forceRender  = ReadInt(f, L"forceRender", 0) != 0;
-    g_config.displayPlanes = std::clamp(ReadInt(f, L"displayPlanes", 0), 0, 4);
-    g_config.dlssStereo   = std::clamp(ReadInt(f, L"dlssStereo", 2), 0, 2);
-    {
-        wchar_t lockBuf[16];
-        GetPrivateProfileStringW(L"vr", L"frameLock", L"auto", lockBuf, 16, f);
-        g_config.frameLock = _wcsicmp(lockBuf, L"auto") == 0 ? -1 : std::clamp(_wtoi(lockBuf), 0, 6);
+    std::wstring iniPath = ModuleDir() + L"fs25vr.ini";
+    const wchar_t* ini = iniPath.c_str();
+    // fs25vr.ini first (all keys: the expert ones, and the starting values for a new settings.xml)
+    for (const Key& k : kKeys) {
+        wchar_t buf[64];
+        GetPrivateProfileStringW(L"vr", k.name, L"", buf, 64, ini);
+        if (buf[0] && !Parse(k, buf)) Log("config: fs25vr.ini %ls=%ls is not a valid value; kept %ls", k.name, buf, Format(k).c_str());
     }
-    g_config.debugEyeCant =std::clamp(ReadFloat(f, L"debugEyeCant", 0.0f), -30.0f, 30.0f);
-    g_config.deferPatches = ReadInt(f, L"deferPatches", 0) != 0;
-    g_config.debugLog     = ReadInt(f, L"debugLog", 0) != 0;
-    if (g_config.worldScale <= 0.01f) g_config.worldScale = 1.0f;
-    Log("config: hudLayer=%d hudFollow=%d (%.0f deg) hud=%.2fm away, %.2fm wide, %.2fm up", g_config.hudLayer,
-        g_config.hudFollow, g_config.hudFollowAngle, g_config.hudDistance, g_config.hudWidth, g_config.hudHeight);
 
+    std::wstring profile = ProfileDir(ini);
+    if (profile.empty()) {
+        Log("config: game profile folder not found; player settings from fs25vr.ini only");
+    } else {
+        std::wstring dir = profile + L"modSettings\\FS25_VR\\";
+        std::wstring path = dir + L"settings.xml";
+        std::vector<std::pair<std::wstring, std::wstring>> entries;
+        if (ReadSettings(path, entries)) {
+            int applied = 0;
+            for (auto& [name, value] : entries) {
+                const Key* k = Find(name);
+                if (!k || !k->player) {
+                    Log("config: settings.xml: %ls '%ls' ignored", k ? L"not a player setting (set it in fs25vr.ini):" : L"unknown key", name.c_str());
+                    continue;
+                }
+                std::wstring before = Format(*k);
+                if (!Parse(*k, value)) {
+                    Log("config: settings.xml %ls=\"%ls\" is not a valid value; kept %ls", name.c_str(), value.c_str(), before.c_str());
+                    continue;
+                }
+                wchar_t iniValue[64];
+                GetPrivateProfileStringW(L"vr", k->name, L"", iniValue, 64, ini);
+                if (iniValue[0] && Format(*k) != before)
+                    Log("config: %ls=%ls from settings.xml (fs25vr.ini's %ls is ignored: player settings live in settings.xml)",
+                        k->name, Format(*k).c_str(), iniValue);
+                applied++;
+            }
+            Log("config: player settings from %ls (%d keys)", path.c_str(), applied);
+        } else if (DWORD err = GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0;
+                   err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+            // it exists (or cannot be checked) but could not be read: never overwrite it
+            Log("config: could not read %ls (error %lu); player settings from fs25vr.ini this time", path.c_str(), err);
+        } else if (WriteSettings(dir, path)) {
+            Log("config: created %ls from fs25vr.ini (player settings live there from now on)", path.c_str());
+        } else {
+            Log("config: could not create %ls (error %lu); player settings from fs25vr.ini", path.c_str(), GetLastError());
+        }
+    }
+
+    Log("config: hudLayer=%d hudFollow=%d (%.0f deg) hud=%.2fm away, %.2fm wide, %.2fm up", C.hudLayer, C.hudFollow,
+        C.hudFollowAngle, C.hudDistance, C.hudWidth, C.hudHeight);
     Log("config: enabled=%d forceNoVsync=%d presentLag=%d worldScale=%.2f menu=%.1fm/%.1fm fitWindow=%d syncEyes=%d/%d eyeOrder=%d symmetric=%d async=%d turn=%d displayPlanes=%d dlssStereo=%d frameLock=%d eyeCant=%.1f debug=%d",
-        g_config.enabled, g_config.forceNoVsync, g_config.presentLag, g_config.worldScale,
-        g_config.menuDistance, g_config.menuWidth, g_config.fitWindow, g_config.syncEyes, g_config.syncPhase,
-        g_config.eyeOrder, g_config.symmetricFrustum, g_config.asyncSubmit, g_config.turnReprojection, g_config.displayPlanes, g_config.dlssStereo, g_config.frameLock, g_config.debugEyeCant, g_config.debugLog);
+        C.enabled, C.forceNoVsync, C.presentLag, C.worldScale, C.menuDistance, C.menuWidth, C.fitWindow, C.syncEyes,
+        C.syncPhase, C.eyeOrder, C.symmetricFrustum, C.asyncSubmit, C.turnReprojection, C.displayPlanes, C.dlssStereo,
+        C.frameLock, C.debugEyeCant, C.debugLog);
+}
+
+// After DllMain (the game's swap chain exists): asks the shell for the Documents folder and warns if
+// the bridge's guess from the registry differs. Loaded dynamically: no shell32 import in the proxy.
+void CheckProfileDir()
+{
+    static bool done = false;
+    if (done || g_profileOverride || g_profileDir.empty()) return;
+    done = true;
+    HMODULE shell = LoadLibraryW(L"shell32.dll");
+    HMODULE ole = LoadLibraryW(L"ole32.dll");
+    using PFN_Get = HRESULT(WINAPI*)(REFGUID, DWORD, HANDLE, PWSTR*);
+    using PFN_Free = void(WINAPI*)(LPVOID);
+    auto get = shell ? (PFN_Get)GetProcAddress(shell, "SHGetKnownFolderPath") : nullptr;
+    auto release = ole ? (PFN_Free)GetProcAddress(ole, "CoTaskMemFree") : nullptr;
+    static const GUID kDocuments = {0xFDD39AD0, 0x238F, 0x46AF, {0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7}};
+    PWSTR path = nullptr;
+    if (get && release && SUCCEEDED(get(kDocuments, 0, nullptr, &path)) && path) {
+        std::wstring shellDir = std::wstring(path) + L"\\My Games\\FarmingSimulator2025\\";
+        release(path);
+        if (_wcsicmp(shellDir.c_str(), g_profileDir.c_str()) != 0)
+            Log("config: WARNING the game profile folder may be %ls, not %ls (the bridge's settings.xml is in the "
+                "latter). If the mod's settings do not apply, set profileDir=<folder> in fs25vr.ini",
+                shellDir.c_str(), g_profileDir.c_str());
+        else
+            Log("config: game profile folder confirmed: %ls", g_profileDir.c_str());
+    }
+    if (ole) FreeLibrary(ole);
+    if (shell) FreeLibrary(shell);
 }

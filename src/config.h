@@ -39,3 +39,5 @@ struct Config {
 
 extern Config g_config;
 void LoadConfig();
+// Outside DllMain, once: logs whether the shell agrees with the profile folder LoadConfig used.
+void CheckProfileDir();
