@@ -40,13 +40,18 @@ void LoadConfig()
     g_config.profile      = ReadInt(f, L"profile", 0) != 0;
     g_config.forceRender  = ReadInt(f, L"forceRender", 0) != 0;
     g_config.displayPlanes = std::clamp(ReadInt(f, L"displayPlanes", 0), 0, 4);
-    g_config.debugEyeCant = std::clamp(ReadFloat(f, L"debugEyeCant", 0.0f), -30.0f, 30.0f);
+    {
+        wchar_t lockBuf[16];
+        GetPrivateProfileStringW(L"vr", L"frameLock", L"auto", lockBuf, 16, f);
+        g_config.frameLock = _wcsicmp(lockBuf, L"auto") == 0 ? -1 : std::clamp(_wtoi(lockBuf), 0, 6);
+    }
+    g_config.debugEyeCant =std::clamp(ReadFloat(f, L"debugEyeCant", 0.0f), -30.0f, 30.0f);
     g_config.deferPatches = ReadInt(f, L"deferPatches", 0) != 0;
     g_config.debugLog     = ReadInt(f, L"debugLog", 0) != 0;
     if (g_config.worldScale <= 0.01f) g_config.worldScale = 1.0f;
 
-    Log("config: enabled=%d forceNoVsync=%d presentLag=%d worldScale=%.2f menu=%.1fm/%.1fm fitWindow=%d syncEyes=%d/%d eyeOrder=%d symmetric=%d async=%d turn=%d displayPlanes=%d eyeCant=%.1f debug=%d",
+    Log("config: enabled=%d forceNoVsync=%d presentLag=%d worldScale=%.2f menu=%.1fm/%.1fm fitWindow=%d syncEyes=%d/%d eyeOrder=%d symmetric=%d async=%d turn=%d displayPlanes=%d frameLock=%d eyeCant=%.1f debug=%d",
         g_config.enabled, g_config.forceNoVsync, g_config.presentLag, g_config.worldScale,
         g_config.menuDistance, g_config.menuWidth, g_config.fitWindow, g_config.syncEyes, g_config.syncPhase,
-        g_config.eyeOrder, g_config.symmetricFrustum, g_config.asyncSubmit, g_config.turnReprojection, g_config.displayPlanes, g_config.debugEyeCant, g_config.debugLog);
+        g_config.eyeOrder, g_config.symmetricFrustum, g_config.asyncSubmit, g_config.turnReprojection, g_config.displayPlanes, g_config.frameLock, g_config.debugEyeCant, g_config.debugLog);
 }

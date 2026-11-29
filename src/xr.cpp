@@ -55,7 +55,26 @@ struct FrameRecord {
     XrFovf   eyeFov[2]{};
     StereoFrame planes{};        // what the display planes were given (backbuffer rectangles)
     EyeView  headView{};         // what GetView handed out for it
+    int64_t  slot = -1;          // frame lock: headset frame the game frame placing its camera started at
+    int64_t  target = -1;        // frame lock: headset frame its display time was predicted for
 };
+
+// Async mode: a stereo pair published to the compositor, one per staging set (the staging textures
+// both its eye images are in). The game invalidates a set before it draws into it again, so the
+// compositor can hold a pair back (frame lock) without ever copying a half-overwritten one.
+struct Published {
+    bool     valid = false;
+    uint64_t seq = 0;            // publication order (S.pubSeq)
+    int64_t  slot = -1;          // frame lock: headset frame its game frame started at (-1: not paced)
+    int64_t  target = -1;        // frame lock: headset frame it is shown at (its camera was predicted for)
+    int64_t  firstDone = -1;     // frame lock: first headset frame that found its GPU work complete
+    XrPosef  pose[2]{};
+    XrFovf   fov[2]{};
+    float    yaw[2]{};
+    bool     hasYaw[2]{};
+    uint32_t gen[2]{};
+};
+constexpr int kMaxAge = 64;      // frame lock: largest image age tracked (headset frames)
 
 // Turning by mouse, stick or vehicle (the camera anchor's heading in the game world) is invisible
 // to the OpenXR compositor, which only re-aligns images for head motion. Each eye image changes
@@ -159,18 +178,37 @@ struct State {
     int            pairMask = 0;         // eyes of the pair being drawn (bit per eye)
     XrPosef        pairPose[2]{};
     XrFovf         pairFov[2]{};
-    bool           pairReady = false;    // a complete pair waits for the compositor
     XrView         pairViews[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};  // the pair's view query
     XrTime         pairTime = 0;         // display time it was made for
     uint64_t       pairViewFrame = ~0ull;
-    int            readySet = 0;         // staging textures holding it
-    XrPosef        readyPose[2]{};
-    XrFovf         readyFov[2]{};
+    Published      pub[2];               // complete pairs waiting for the compositor, by staging set
+    uint64_t       pubSeq = 0;           // pairs published so far
+    uint64_t       shownSeq = 0;         // newest pair the compositor has taken (older ones are obsolete)
 
     // heading each submitted image was rendered with (see TurnSample)
-    float          pairYaw[2]{}, readyYaw[2]{}, eyeYaw[2]{};
-    bool           pairHasYaw[2]{}, readyHasYaw[2]{}, eyeHasYaw[2]{};
-    uint32_t       pairGen[2]{}, readyGen[2]{}, eyeGen[2]{};
+    float          pairYaw[2]{}, eyeYaw[2]{};
+    bool           pairHasYaw[2]{}, eyeHasYaw[2]{};
+    uint32_t       pairGen[2]{}, eyeGen[2]{};
+
+    // Frame lock (displayPlanes=4, see OnPostPresent): the game starts a frame just after every Nth
+    // headset frame begins, and each pair is shown exactly D headset frames after its game frame
+    // started, so every image has the same age and the predicted display time is the real one.
+    int64_t        tick = -1;            // headset frames so far (skipped refreshes counted), compositor
+    LARGE_INTEGER  tickQpc{};            // when the newest one's xrWaitFrame returned
+    XrTime         tickPdt = 0;          // its predicted display time
+    double         tickPeriod = 0;       // measured headset frame interval (ns, smoothed)
+    int            periodOdd = 0;        // consecutive intervals far from it (a new rate after enough)
+    bool           lockOn = false;       // the current game frame is paced
+    int64_t        slot = -1;            // headset frame the current game frame started at
+    int            lockN = 1;            // a game frame every N headset frames
+    int            lockD = 2;            // image age: shown D headset frames after its frame started
+    int64_t        winStart = -1;        // controller window (headset frames)
+    int            winAge[kMaxAge + 1]{};  // pairs by the earliest age they could have been shown at
+    int            winPairs = 0, winDropped = 0, winFrames = 0, winOverruns = 0;
+    int            nDownStreak = 0, dDownStreak = 0;
+    int64_t        nDecreasedAt = -1, nHoldUntil = -1;
+    uint64_t       statOnTime = 0, statLate = 0, statDropped = 0, statOverrun = 0, statLockFrames = 0;
+    double         tLockSleep = 0;       // game thread time paced away (seconds, stats window)
     // live heading reported by the mod every game frame, newest last
     TurnSample     turn[kTurnSamples]{};
     int            turnCount = 0;
@@ -280,6 +318,196 @@ LARGE_INTEGER Now()
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
     return t;
+}
+
+// ---------------------------------------------------------------------------------------------
+// frame lock and pair publication (callers hold S.mtx)
+
+double QpcPerNs()
+{
+    static LARGE_INTEGER f{};
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    return (double)f.QuadPart / 1e9;
+}
+
+// expected QPC time at which headset frame t's xrWaitFrame returns, and its predicted display time
+LONGLONG TickQpc(int64_t t) { return S.tickQpc.QuadPart + (LONGLONG)((double)(t - S.tick) * S.tickPeriod * QpcPerNs()); }
+XrTime   TickPdt(int64_t t) { return S.tickPdt + (XrTime)((double)(t - S.tick) * S.tickPeriod); }
+
+bool FrameLockWanted(bool stereo)
+{
+    return g_config.frameLock != 0 && stereo && PlanesMode() && S.tick >= 0 && S.tickPeriod > 0 &&
+           Seconds(S.tickQpc, Now()) < 0.25;  // the compositor is ticking
+}
+
+// the pair's eye images (both chains' staging textures of this set) are complete on the GPU
+bool PairDone(int set)
+{
+    if (!S.fence) return false;
+    UINT64 c = S.fence->GetCompletedValue();  // UINT64_MAX: device lost, not completion
+    return c != UINT64_MAX && c >= std::max(S.eyes[0].stagingWritten[set], S.eyes[1].stagingWritten[set]);
+}
+
+// the game draws into a staging set again: a paced pair still in it that was never shown is dropped
+void InvalidateSet(int set)
+{
+    Published& p = S.pub[set];
+    if (p.valid && p.slot >= 0 && p.seq > S.shownSeq) {
+        S.winDropped++;
+        S.statDropped++;
+    }
+    p.valid = false;
+}
+
+void PublishPair(int set, const XrPosef pose[2], const XrFovf fov[2], const float yaw[2], const bool hasYaw[2],
+                 const uint32_t gen[2], int64_t slot, int64_t target)
+{
+    Published& p = S.pub[set];
+    p.valid = true;
+    p.seq = ++S.pubSeq;
+    p.slot = slot;
+    p.target = target;
+    p.firstDone = -1;
+    for (int e = 0; e < 2; e++) {
+        p.pose[e] = pose[e];
+        p.fov[e] = fov[e];
+        p.yaw[e] = yaw[e];
+        p.hasYaw[e] = hasYaw[e];
+        p.gen[e] = gen[e];
+    }
+}
+
+// The pair the compositor shows at headset frame 'tick' (-1: keep the current one): the newest not
+// yet shown. A paced pair waits until it is complete on the GPU (the copy never waits for the
+// game's GPU work, so the headset frame is never late) and until its target headset frame.
+int PickPair(int64_t tick)
+{
+    int best = -1;
+    for (int s = 0; s < 2; s++) {
+        Published& p = S.pub[s];
+        if (!p.valid || p.seq <= S.shownSeq) continue;
+        if (p.slot >= 0 && (p.target > tick + kMaxAge || p.target < p.slot)) p.slot = p.target = -1;  // clock restarted
+        if (p.slot >= 0) {
+            if (p.firstDone < 0 && PairDone(s)) p.firstDone = tick;
+            if (p.firstDone < 0 || tick < p.target) continue;
+        }
+        if (best < 0 || p.seq > S.pub[best].seq) best = s;
+    }
+    return best;
+}
+
+// A paced pair was shown at headset frame 'tick' (skipped: pairs published since the last shown one)
+void LockSample(const Published& p, int64_t tick)
+{
+    int age = (int)std::clamp<int64_t>(p.firstDone - p.slot, 0, kMaxAge);
+    S.winAge[age]++;
+    S.winPairs++;
+    if (tick == p.target) S.statOnTime++;
+    else S.statLate++;
+}
+
+// Every ~2 s: the image age D that ~97% of pairs were ready for, and (frameLock=auto) the frame
+// interval N: up when the game overruns its slots or its pairs need more than two frames in flight
+// (two staging sets), down when pairs were complete within N-1 headset frames for ~10 s.
+void LockControl(int64_t tick)
+{
+    if (S.winStart < 0) S.winStart = tick;
+    if ((double)(tick - S.winStart) * S.tickPeriod < 2e9) return;
+    const int n = S.winPairs + S.winDropped;
+    const int cap = std::min(kMaxAge, (2 + S.lag) * S.lockN);  // the pair after next overwrites its set
+    if (n >= 10 || S.winFrames >= 10) {
+        int need = n >= 10 ? kMaxAge + 1 : 0, sum = 0;  // dropped pairs count as never ready
+        for (int a = 0; a <= kMaxAge; a++) {
+            sum += S.winAge[a];
+            if (n < 10) break;  // too few pairs: game overruns alone decide
+            if (sum >= 0.97 * n) {
+                need = a;
+                break;
+            }
+        }
+        const double overrun = (double)S.winOverruns / std::max(1, S.winFrames);
+        const double hz = 1e9 / S.tickPeriod;
+        if (g_config.frameLock < 0) {
+            if ((overrun > 0.05 || need > cap) && S.lockN < 6) {
+                S.lockN++;
+                if (S.nDecreasedAt >= 0 && (double)(tick - S.nDecreasedAt) * S.tickPeriod < 30e9)
+                    S.nHoldUntil = tick + (int64_t)(120e9 / S.tickPeriod);  // it bounced: stay longer
+                S.nDownStreak = 0;
+                Log("frame lock: %.1f fps (every %d headset frames at %.1f Hz): game overran %.0f%% of its slots, "
+                    "%.0f%% of pairs needed more than %d headset frames",
+                    hz / S.lockN, S.lockN, hz, overrun * 100, n ? 100.0 * (n - std::min(sum, n)) / n : 0.0, cap);
+            } else if (n >= 10 && S.lockN > 1 && S.winOverruns == 0 && need <= S.lockN - 1 && tick >= S.nHoldUntil) {
+                if (++S.nDownStreak >= 5) {
+                    S.lockN--;
+                    S.nDecreasedAt = tick;
+                    S.nDownStreak = 0;
+                    Log("frame lock: %.1f fps (every %d headset frames at %.1f Hz): pairs were ready within %d",
+                        hz / S.lockN, S.lockN, hz, need);
+                }
+            } else {
+                S.nDownStreak = 0;
+            }
+        }
+        const int capNow = std::min(kMaxAge, (2 + S.lag) * S.lockN);
+        need = n >= 10 ? std::clamp(need, 1, capNow) : S.lockD;
+        if (need > S.lockD) {
+            S.lockD = need;
+            S.dDownStreak = 0;
+            Log("frame lock: image age %d headset frames (%.1f ms)", S.lockD, S.lockD * S.tickPeriod / 1e6);
+        } else if (need < S.lockD && ++S.dDownStreak >= 5) {
+            S.lockD = need;
+            S.dDownStreak = 0;
+            Log("frame lock: image age %d headset frames (%.1f ms)", S.lockD, S.lockD * S.tickPeriod / 1e6);
+        } else if (need >= S.lockD) {
+            S.dDownStreak = 0;
+        }
+        S.lockD = std::min(S.lockD, capNow);
+    }
+    S.winStart = tick;
+    std::fill(std::begin(S.winAge), std::end(S.winAge), 0);
+    S.winPairs = S.winDropped = S.winFrames = S.winOverruns = 0;
+}
+
+// a new headset rate (SteamVR throttling on or off): the controller starts over
+void LockReset()
+{
+    S.lockN = g_config.frameLock > 0 ? g_config.frameLock : 1;
+    S.lockD = 2 * S.lockN;
+    S.winStart = -1;
+    std::fill(std::begin(S.winAge), std::end(S.winAge), 0);
+    S.winPairs = S.winDropped = S.winFrames = S.winOverruns = 0;
+    S.nDownStreak = S.dDownStreak = 0;
+    S.nDecreasedAt = S.nHoldUntil = -1;
+}
+
+// Compositor, right after xrWaitFrame: advance the headset frame clock (refreshes the runtime
+// skipped count too, so tick numbers stay proportional to time). Returns the new tick.
+int64_t AdvanceTick(XrTime pdt, LARGE_INTEGER woke)
+{
+    if (S.tick < 0) {
+        S.tick = 0;
+        LockReset();
+    } else {
+        double d = (double)(pdt - S.tickPdt);
+        if (S.tickPeriod <= 0) {
+            if (d > 0) S.tickPeriod = d;
+        } else if (std::fabs(d - S.tickPeriod) < 0.25 * S.tickPeriod) {
+            S.tickPeriod += 0.05 * (d - S.tickPeriod);
+            S.periodOdd = 0;
+        } else {
+            S.periodOdd++;  // refreshes skipped (or a new rate, if it keeps up)
+        }
+        if (S.periodOdd >= 45 && d > 0) {
+            Log("headset frame interval now %.2f ms (was %.2f)", d / 1e6, S.tickPeriod / 1e6);
+            S.tickPeriod = d;
+            S.periodOdd = 0;
+            LockReset();
+        }
+        S.tick += S.tickPeriod > 0 ? std::max<int64_t>(1, std::llround(d / S.tickPeriod)) : 1;
+    }
+    S.tickQpc = woke;
+    S.tickPdt = pdt;
+    return S.tick;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -505,7 +733,8 @@ void DestroyChains(bool eyes, bool quad, bool drained = false)
         DestroyChain(S.eyes[0], idle);
         DestroyChain(S.eyes[1], idle);
         S.eyeValid[0] = S.eyeValid[1] = false;
-        S.pairReady = false;
+        S.pub[0].valid = S.pub[1].valid = false;
+        S.shownSeq = S.pubSeq;  // nothing published so far is ever shown (or counted as dropped)
         S.pairMask = 0;
     }
     if (quad) {
@@ -529,6 +758,11 @@ void DestroySession()
     S.chainFailW = S.chainFailH = 0;
     S.running = false;
     S.frameBegun = false;
+    S.tick = -1;  // the frame lock's headset clock restarts with the next session
+    S.slot = -1;
+    S.lockOn = false;
+    S.tickPeriod = 0;
+    S.periodOdd = 0;
     S.sessionState = XR_SESSION_STATE_UNKNOWN;
 }
 
@@ -1292,6 +1526,11 @@ bool GetHeadView(uint64_t target, EyeView& out)
     XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
     li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
     li.displayTime = S.predictedTime + (XrTime)(S.lag + (S.async ? 1 : 0)) * S.predictedPeriod;
+    // frame lock: the pair is shown exactly lockD headset frames after this frame's slot (the age
+    // is measured from here, so it includes presentLag)
+    const bool paced = S.lockOn && S.slot >= 0;
+    const int64_t lockTarget = paced ? S.slot + S.lockD : -1;
+    if (paced) li.displayTime = TickPdt(lockTarget);
     li.space = S.local;
     XrViewState vs{XR_TYPE_VIEW_STATE};
     XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
@@ -1312,6 +1551,8 @@ bool GetHeadView(uint64_t target, EyeView& out)
     rec = FrameRecord{};
     rec.frame = target;
     rec.both = true;
+    rec.slot = paced ? S.slot : -1;
+    rec.target = lockTarget;
     for (int e = 0; e < 2; e++) {
         rec.eyePose[e] = views[e].pose;
         rec.eyeFov[e] = views[e].fov;
@@ -1614,21 +1855,17 @@ void CopyFrame(IDXGISwapChain* swap)
             // poses under the lock; a failed copy publishes nothing and the previous pair stays shown).
             // The cursor is drawn only into the flat menu screen: in one eye it would not fuse.
             bool ok = true;
+            if (S.async) InvalidateSet(S.eyes[0].writeSet);  // drawn over now
             for (int e = 0; e < 2 && ok; e++) {
                 ok = CopyToChain(S.eyes[e], bb, desc.Format, e == 0 && S.calibrating, Mirror::None, nullptr, pl[e].x, pl[e].w);
             }
             if (ok && S.async) {
                 int set = S.eyes[0].writeSet;
-                S.readySet = set;
-                for (int e = 0; e < 2; e++) {
-                    S.readyPose[e] = rec.eyePose[e];
-                    S.readyFov[e] = rec.eyeFov[e];
-                    S.readyYaw[e] = rec.yaw;
-                    S.readyHasYaw[e] = rec.hasYaw;
-                    S.readyGen[e] = rec.turnGen;
-                    S.eyes[e].writeSet = set ^ 1;  // the next pair goes into the other textures
-                }
-                S.pairReady = true;
+                const float yaw[2] = {rec.yaw, rec.yaw};
+                const bool hasYaw[2] = {rec.hasYaw, rec.hasYaw};
+                const uint32_t gen[2] = {rec.turnGen, rec.turnGen};
+                PublishPair(set, rec.eyePose, rec.eyeFov, yaw, hasYaw, gen, rec.slot, rec.target);
+                for (int e = 0; e < 2; e++) S.eyes[e].writeSet = set ^ 1;  // the next pair goes into the other textures
             } else if (ok) {
                 for (int e = 0; e < 2; e++) {
                     S.eyeValid[e] = true;
@@ -1651,6 +1888,7 @@ void CopyFrame(IDXGISwapChain* swap)
             }
             const bool closer = IsSecondOfPair(rec.frame);  // completes a pair
             if (S.async && !closer) S.pairMask = 0;  // a new pair starts
+            if (S.async) InvalidateSet(S.eyes[rec.eye].writeSet);  // drawn over now
             if (CopyToChain(S.eyes[rec.eye], bb, desc.Format, S.calibrating, m, &cursor)) {
                 if (S.async) {  // the compositor submits complete pairs (and sets eyeValid/eyePose)
                     S.pairMask |= 1 << rec.eye;
@@ -1662,16 +1900,8 @@ void CopyFrame(IDXGISwapChain* swap)
                     if (closer) {
                         if (S.pairMask == 3) {
                             int set = S.eyes[rec.eye].writeSet;
-                            S.readySet = set;
-                            for (int e = 0; e < 2; e++) {
-                                S.readyPose[e] = S.pairPose[e];
-                                S.readyFov[e] = S.pairFov[e];
-                                S.readyYaw[e] = S.pairYaw[e];
-                                S.readyHasYaw[e] = S.pairHasYaw[e];
-                                S.readyGen[e] = S.pairGen[e];
-                                S.eyes[e].writeSet = set ^ 1;  // the next pair goes into the other textures
-                            }
-                            S.pairReady = true;
+                            PublishPair(set, S.pairPose, S.pairFov, S.pairYaw, S.pairHasYaw, S.pairGen, -1, -1);
+                            for (int e = 0; e < 2; e++) S.eyes[e].writeSet = set ^ 1;  // the next pair goes into the other textures
                         }
                         S.pairMask = 0;
                     }
@@ -1858,11 +2088,14 @@ void CompositorFrame()
     Chain* chains[3] = {&S.eyes[0], &S.eyes[1], &S.quad};
     bool copy[3] = {false, false, false};
     ID3D12Device* device;
+    int64_t tick;
     {
         std::lock_guard<std::recursive_mutex> lock(S.mtx);
         S.compUsingChains = true;
         device = S.device;  // changes only with this thread stopped
-        for (int i = 0; i < 2; i++) copy[i] = S.pairReady && chains[i]->handle && chains[i]->staging[1];
+        tick = AdvanceTick(fs.predictedDisplayTime, w1);
+        const bool pair = PickPair(tick) >= 0;
+        for (int i = 0; i < 2; i++) copy[i] = pair && chains[i]->handle && chains[i]->staging[1];
         copy[2] = chains[2]->staged && chains[2]->handle && chains[2]->staging[0];
     }
 
@@ -1895,23 +2128,35 @@ void CompositorFrame()
     bool written[3] = {false, false, false};
     {
         std::lock_guard<std::recursive_mutex> lock(S.mtx);
-        // the newest pair: the game may have published another since step 1 (into the other
-        // staging textures), which is read together with its poses here under the lock
-        const int set[3] = {S.readySet, S.readySet, 0};
-        if (canRecord) copied = RecordStagingCopies(chains, copy, idx, set);
-        // nothing recorded (GPU wait gave up): the images stay checked out unwritten (step 4) and
-        // the previous images and poses stay in use
-        for (int i = 0; i < 3; i++) written[i] = copy[i] && copied > 0;
-        for (int e = 0; e < 2; e++)
-            if (written[e]) {
-                S.eyePose[e] = S.readyPose[e];
-                S.eyeFov[e] = S.readyFov[e];
-                S.eyeYaw[e] = S.readyYaw[e];
-                S.eyeHasYaw[e] = S.readyHasYaw[e];
-                S.eyeGen[e] = S.readyGen[e];
+        // the pair to show, picked again: the game may have published another since step 1 (into
+        // the other staging textures) or started drawing over the one picked then; it is read
+        // together with its poses here under the lock
+        const int ps = PickPair(tick);
+        bool record[3] = {copy[0] && ps >= 0, copy[1] && ps >= 0, copy[2]};
+        const int set[3] = {std::max(ps, 0), std::max(ps, 0), 0};
+        if (canRecord) copied = RecordStagingCopies(chains, record, idx, set);
+        // nothing recorded (GPU wait gave up, or no pair to show after all): the images stay
+        // checked out unwritten (step 4) and the previous images and poses stay in use
+        for (int i = 0; i < 3; i++) written[i] = record[i] && copied > 0;
+        if (written[0] || written[1]) {
+            const Published& p = S.pub[ps];
+            for (int e = 0; e < 2; e++) {
+                S.eyePose[e] = p.pose[e];
+                S.eyeFov[e] = p.fov[e];
+                S.eyeYaw[e] = p.yaw[e];
+                S.eyeHasYaw[e] = p.hasYaw[e];
+                S.eyeGen[e] = p.gen[e];
                 S.eyeValid[e] = true;
             }
-        if (written[0] || written[1]) S.pairReady = false;
+            for (const Published& o : S.pub)  // still-valid older paced pairs it overtakes are never shown
+                if (&o != &p && o.valid && o.slot >= 0 && o.seq > S.shownSeq && o.seq < p.seq) {
+                    S.winDropped++;
+                    S.statDropped++;
+                }
+            if (p.slot >= 0) LockSample(p, tick);
+            S.shownSeq = p.seq;
+        }
+        LockControl(tick);
         if (written[2]) {
             S.quadValid = true;
             chains[2]->staged = false;
@@ -2094,6 +2339,16 @@ void LogStats()
                 S.turnCount ? "mod reports the camera heading" : "no heading from the mod");
         S.statPairsAligned = 0;
         S.statTurnMax = 0;
+        if (S.statLockFrames) {
+            const double hz = S.tickPeriod > 0 ? 1e9 / S.tickPeriod : 0;
+            Log("  frame lock: %.1f fps (every %d headset frames at %.1f Hz), image age %d headset frames (%.1f ms); "
+                "pairs on time %llu, late %llu, dropped %llu; game overran its slot %llu times; paced %.1f ms per frame",
+                hz / S.lockN, S.lockN, hz, S.lockD, S.lockD * S.tickPeriod / 1e6, (unsigned long long)S.statOnTime,
+                (unsigned long long)S.statLate, (unsigned long long)S.statDropped, (unsigned long long)S.statOverrun,
+                S.tLockSleep / n * 1000);
+        }
+        S.statOnTime = S.statLate = S.statDropped = S.statOverrun = S.statLockFrames = 0;
+        S.tLockSleep = 0;
         S.compFrames = 0;
         S.cWait = S.cBegin = S.cAcquire = S.cEnd = 0;
         S.cEyeImages = 0;
@@ -2109,11 +2364,88 @@ void LogStats()
     S.statStart = now;
 }
 
+void PostPresentLocked();
+
+// Frame lock (game thread, right after Present, state lock held): the next game frame starts just
+// after headset frame slot + N begins (or, after an overrun, just after the next headset frame
+// that has not begun yet). Returns the QPC time to sleep until (0: not paced).
+LONGLONG NextSlot(bool stereo)
+{
+    const bool want = FrameLockWanted(stereo);
+    if (want != S.lockOn) {
+        Log("frame lock %s", want ? "on" : g_config.frameLock == 0 ? "off" : "paused (two-plane stereo frames only)");
+        S.lockOn = want;
+    }
+    if (!want) {
+        S.slot = -1;
+        return 0;
+    }
+    const double perTick = S.tickPeriod * QpcPerNs();
+    const LONGLONG phase = (LONGLONG)(1e6 * QpcPerNs());  // 1 ms after the compositor's xrWaitFrame returns
+    const LONGLONG now = Now().QuadPart;
+    int64_t t = S.slot >= 0 ? S.slot + S.lockN : S.tick + 1;
+    if (t > S.tick + 2 * S.lockN + 2) t = S.tick + 1;  // stale (e.g. the clock restarted)
+    if (TickQpc(t) + phase < now) {
+        if (S.slot >= 0) {
+            S.winOverruns++;
+            S.statOverrun++;
+        }
+        int64_t ahead = (int64_t)std::ceil((double)(now - phase - S.tickQpc.QuadPart) / perTick);
+        t = S.tick + std::max<int64_t>(0, ahead);
+    }
+    S.slot = t;
+    S.winFrames++;
+    S.statLockFrames++;
+    return TickQpc(t) + phase;
+}
+
+void SleepUntil(LONGLONG qpc)
+{
+    static HANDLE timer = [] {
+        HANDLE h = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */,
+                                          TIMER_ALL_ACCESS);
+        return h ? h : CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+    }();
+    LONGLONG left = qpc - Now().QuadPart;
+    if (left <= 0) return;
+    double ns = std::min((double)left / QpcPerNs(), 100e6);  // never more than 100 ms
+    if (timer) {
+        LARGE_INTEGER due;
+        due.QuadPart = -(LONGLONG)(ns / 100);  // relative, 100 ns units
+        if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+            WaitForSingleObject(timer, 200);
+            return;
+        }
+    }
+    Sleep(std::max<DWORD>(1, (DWORD)(ns / 1e6)));
+}
+
 void OnPostPresent()
 {
-    LARGE_INTEGER lockStart = Now();
+    LONGLONG wake = 0;
+    {
+        LARGE_INTEGER lockStart = Now();
+        std::lock_guard<std::recursive_mutex> lock(S.mtx);
+        S.tLockWait += Seconds(lockStart, Now());
+        const bool stereo = S.cur.eye >= 0 && S.curBoth;  // the frame just presented (LogStats resets it)
+        PostPresentLocked();
+        wake = NextSlot(stereo);
+        if (!wake) {
+            S.tFrameStart = Now();
+            return;
+        }
+    }
+    // paced: wait without the state lock (the compositor and the mod's view queries need it)
+    LARGE_INTEGER s0 = Now();
+    for (int i = 0; i < 8 && Now().QuadPart < wake; i++) SleepUntil(wake);
+    LARGE_INTEGER s1 = Now();
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
-    S.tLockWait += Seconds(lockStart, Now());
+    S.tLockSleep += Seconds(s0, s1);
+    S.tFrameStart = s1;
+}
+
+void PostPresentLocked()
+{
     if (S.tPresentStart.QuadPart) {
         S.cur.present = Seconds(S.tPresentStart, Now());
         S.tPresent += S.cur.present;
@@ -2132,7 +2464,6 @@ void OnPostPresent()
             Log("dump: saving the next 4 stereo frames");
         }
     }
-    S.tFrameStart = Now();
 }
 
 void OnResizeBuffers()
