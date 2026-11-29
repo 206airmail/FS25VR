@@ -2,6 +2,8 @@
 #include "config.h"
 #include "log.h"
 #include <windowsx.h>
+#include <algorithm>
+#include <atomic>
 
 namespace {
 
@@ -213,8 +215,11 @@ POINT VirtualScreenToReal(POINT p)
     return {o.x + (LONG)((p.x - o.x) * g_scale + 0.5), o.y + (LONG)((p.y - o.y) * g_scale + 0.5)};
 }
 
+std::atomic<unsigned> g_gameWarps{0};
+
 BOOL WINAPI Hook_SetCursorPos(int x, int y)
 {
+    g_gameWarps++;
     if (Active(g_hwnd)) {
         POINT r = VirtualScreenToReal({x, y});
         x = r.x;
@@ -458,6 +463,52 @@ bool CursorInBackbuffer(UINT bbW, UINT bbH, float& x, float& y)
     x = (float)p.x * bbW / cr.right;
     y = (float)p.y * bbH / cr.bottom;
     return true;
+}
+
+unsigned GameCursorWarps() { return g_gameWarps; }
+
+bool PointerUsable(bool cursor)
+{
+    HWND h = g_gameHwnd;
+    if (!h || GetForegroundWindow() != h || IsIconic(h)) return false;
+    if (!cursor) return true;
+    CURSORINFO ci{sizeof(ci)};
+    return GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && ci.hCursor;
+}
+
+bool PointerMove(float fx, float fy, POINT& screen)
+{
+    HWND h = g_gameHwnd;
+    if (!h) return false;
+    RECT cr;
+    if (!(o_GetClientRect ? o_GetClientRect(h, &cr) : GetClientRect(h, &cr)) || cr.right <= 0 || cr.bottom <= 0)
+        return false;
+    // real client pixels (the window procedure scales the mouse messages to the render size)
+    POINT p = {std::clamp((LONG)(fx * cr.right), 0L, cr.right - 1), std::clamp((LONG)(fy * cr.bottom), 0L, cr.bottom - 1)};
+    if (!(o_ClientToScreen ? o_ClientToScreen(h, &p) : ClientToScreen(h, &p))) return false;
+    screen = p;
+    return (o_SetCursorPos ? o_SetCursorPos(p.x, p.y) : SetCursorPos(p.x, p.y)) != FALSE;
+}
+
+bool PointerButton(int button, bool down)
+{
+    INPUT in{};
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = button == 1 ? (down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP)
+                                : (down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP);
+    return SendInput(1, &in, sizeof(INPUT)) == 1;
+}
+
+void PointerKey(WORD scanCode)
+{
+    INPUT in[2] = {};
+    for (INPUT& i : in) {
+        i.type = INPUT_KEYBOARD;
+        i.ki.wScan = scanCode;
+        i.ki.dwFlags = KEYEVENTF_SCANCODE;
+    }
+    in[1].ki.dwFlags |= KEYEVENTF_KEYUP;
+    SendInput(2, in, sizeof(INPUT));
 }
 
 void UpdateMouseClip()

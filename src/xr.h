@@ -76,6 +76,10 @@ bool HudPlacement(int id, float& yaw, float& pitch, float& scale);
 // live (clamped: yaw -180..180, pitch -90..90, scale 0.2..5); saved by SaveHudLayout
 bool SetHudPlacement(int id, float yaw, float pitch, float scale);
 bool SaveHudLayout();
+// Any thread, no locks: a save is due (a controller let go of a HUD part); FlushHudSave does it on the
+// game thread (OnPresentImpl), outside the headset frame.
+void RequestHudSave();
+void FlushHudSave();
 // every part back to its spot on the flat HUD (and saved)
 bool ResetHudLayout();
 

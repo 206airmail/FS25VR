@@ -22,6 +22,7 @@ add_library(dinput8 SHARED
     src/hooks.cpp
     src/game.cpp
     src/xr.cpp
+    src/controllers.cpp
     src/blit.cpp
     src/window.cpp
     src/sync.cpp

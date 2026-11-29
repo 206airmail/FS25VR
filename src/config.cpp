@@ -68,6 +68,8 @@ const Key kKeys[] = {
     {L"forceNoVsync", kBool, &C.forceNoVsync, 0, 1, false},
     {L"presentLag", kInt, &C.presentLag, 0, 64, false},  // xr.cpp clamps to its ring
     {L"asyncSubmit", kBool, &C.asyncSubmit, 0, 1, false},
+    {L"controllers", kBool, &C.controllers, 0, 1, false},
+    {L"showControllers", kBool, &C.showControllers, 0, 1, false},
     {L"profile", kBool, &C.profile, 0, 1, false},
     {L"forceRender", kBool, &C.forceRender, 0, 1, false},
     {L"debugEyeCant", kFloat, &C.debugEyeCant, -30.0f, 30.0f, false},
