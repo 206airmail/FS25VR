@@ -1,0 +1,164 @@
+<?xml version="1.0" encoding="utf-8" standalone="no" ?>
+<!-- FS25_VR settings screen (VRSettingsScreen.lua). Texts are set from Lua; base-game profiles only. -->
+<GUI onOpen="onOpen" onClose="onClose">
+    <Bitmap profile="fs25_fullScreenBackground" />
+    <GuiElement profile="uiElementContainerFullScreenSpanning">
+        <GuiElement profile="fs25_menuContainer">
+            <GuiElement profile="fs25_menuHeaderPanel">
+                <Bitmap profile="fs25_menuHeaderIconBg">
+                    <Bitmap profile="fs25_menuHeaderIcon" imageSliceId="gui.icon_options_generalSettings2" />
+                </Bitmap>
+                <Text profile="fs25_menuHeaderTitle" id="titleText" text="VR settings" />
+                <Text profile="fs25_textDefault" id="statusText" anchors="1 1 0.5 0.5" pivot="1 0.5" position="-30px 0px" size="700px 60px" textSize="20px" textBold="true" textAlignment="right" textMaxNumLines="2" text="" />
+            </GuiElement>
+            <ScrollingLayout profile="fs25_settingsLayout" id="boxLayout" topClipperElementName="topClipper" bottomClipperElementName="bottomClipper">
+                <Text profile="fs25_settingsSectionHeader" id="noteText" size="815px 90px" textSize="16px" textUpperCase="false" textMaxNumLines="4" text="" />
+                <Text profile="fs25_settingsSectionHeader" name="sectionHeader" id="header_view" text="" />
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_worldScale" onClick="onClickOption" focusInit="onOpen">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_worldScale" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_worldScale" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_symmetricFrustum" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_symmetricFrustum" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_symmetricFrustum" text="" />
+                </Bitmap>
+                <Text profile="fs25_settingsSectionHeader" name="sectionHeader" id="header_menu" text="" />
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_menuDistance" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_menuDistance" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_menuDistance" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_menuWidth" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_menuWidth" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_menuWidth" text="" />
+                </Bitmap>
+                <Text profile="fs25_settingsSectionHeader" name="sectionHeader" id="header_hud" text="" />
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudLayer" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudLayer" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudLayer" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudFollow" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudFollow" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudFollow" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudFollowAngle" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudFollowAngle" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudFollowAngle" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudDistance" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudDistance" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudDistance" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudWidth" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudWidth" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudWidth" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudHeight" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudHeight" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudHeight" text="" />
+                </Bitmap>
+                <Text profile="fs25_settingsSectionHeader" name="sectionHeader" id="header_rendering" text="" />
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_displayPlanes" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_displayPlanes" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_displayPlanes" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_dlssStereo" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_dlssStereo" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_dlssStereo" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_frameLock" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_frameLock" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_frameLock" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_turnReprojection" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_turnReprojection" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_turnReprojection" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_syncEyes" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_syncEyes" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_syncEyes" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_syncPhase" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_syncPhase" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_syncPhase" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_eyeOrder" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_eyeOrder" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_eyeOrder" text="" />
+                </Bitmap>
+                <Text profile="fs25_settingsSectionHeader" name="sectionHeader" id="header_window" text="" />
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_fitWindow" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_fitWindow" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_fitWindow" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_clipMouse" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_clipMouse" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_clipMouse" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_showCursor" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_showCursor" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_showCursor" text="" />
+                </Bitmap>
+            </ScrollingLayout>
+            <Bitmap profile="fs25_settingsTooltipSeparator" />
+            <Bitmap profile="fs25_startClipper" name="topClipper" />
+            <Bitmap profile="fs25_stopClipper" name="bottomClipper" />
+            <!-- the scrollbar at the list's right edge (base frames dock it at the screen edge) -->
+            <ThreePartBitmap profile="fs25_sliderDockedBg">
+                <ThreePartBitmap profile="fs25_sliderDockedBox">
+                    <Slider profile="fs25_sliderDocked" dataElementId="boxLayout" />
+                </ThreePartBitmap>
+            </ThreePartBitmap>
+        </GuiElement>
+    </GuiElement>
+    <BoxLayout profile="fs25_buttonBox" id="buttonBox">
+        <Button profile="buttonBack" id="buttonBack" onClick="onClickBack" text="Back">
+            <Bitmap profile="fs25_buttonBoxSeparator" name="separator" />
+        </Button>
+        <Button profile="buttonOK" id="buttonSave" onClick="onClickSave" text="Save">
+            <Bitmap profile="fs25_buttonBoxSeparator" name="separator" />
+        </Button>
+        <Button profile="buttonMenuSwitch" id="buttonReset" onClick="onClickReset" text="Reset to defaults">
+            <Bitmap profile="fs25_buttonBoxSeparator" name="separator" />
+        </Button>
+    </BoxLayout>
+</GUI>

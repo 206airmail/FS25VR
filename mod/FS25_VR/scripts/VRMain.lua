@@ -29,6 +29,7 @@ VRMod.KEY_ACTIONS = {
     FS25VR_HUD = "onHudAction",
     FS25VR_SSAO = "onSsaoAction",
     FS25VR_PROJECTION = "onProjectionAction",
+    FS25VR_SETTINGS = "onSettingsAction",
 }
 -- With both eyes in one frame the bridge shows the HUD on its own panel in front of you (hudLayer
 -- in fs25vr.ini; api.hudLayer()). Otherwise the HUD is drawn flat into each eye's image, at the
@@ -89,6 +90,13 @@ function VRMod:loadMap(name)
 
     self:installHooks()
     self:loadOffsets()
+    -- settings screen (VRSettingsScreen.lua), opened by the settings key (Left Alt + S)
+    if VRSettingsScreen ~= nil and VRSettingsScreen.INSTANCE == nil then
+        local guiOk, guiErr = pcall(VRSettingsScreen.register, self.modDirectory, self.api)
+        if not guiOk then
+            log("could not load the settings screen: %s", tostring(guiErr))
+        end
+    end
     -- the player may have registered its actions before this mod's hook was in place
     if g_localPlayer ~= nil and g_localPlayer.inputComponent ~= nil and PlayerInputComponent.INPUT_CONTEXT_NAME ~= nil then
         -- outside the game's own registration: open and close the player context explicitly
@@ -909,6 +917,12 @@ function VRMod:onToggleAction()
     if self.api ~= nil then
         self.enabled = not self.enabled
         self:showMessage(self.enabled and "VR camera on" or "VR camera off (flat screen)")
+    end
+end
+
+function VRMod:onSettingsAction()
+    if VRSettingsScreen ~= nil and VRSettingsScreen.INSTANCE ~= nil and not g_gui:getIsGuiVisible() then
+        VRSettingsScreen.show()
     end
 end
 

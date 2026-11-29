@@ -1,0 +1,604 @@
+--
+-- FS25_VR - in-game settings screen (Left Alt + S, rebindable: FS25VR_SETTINGS)
+--
+-- Shows the bridge's player settings from modSettings/FS25_VR/settings.xml and writes them back.
+-- The bridge reads that file only when the game starts, so changes apply at the next start.
+-- The file format is the bridge's (src/config.cpp WriteSettings):
+--   <fs25vr version="1"> <setting key="worldScale" value="1.0" /> ... </fs25vr>
+-- Keys, kinds and limits mirror kKeys in src/config.cpp (player = true), defaults src/config.h.
+--
+-- Starting value of each key: the file's (if present and valid), else the value the bridge started
+-- with (api.startSettings: fs25vr.ini for keys the file lacks), else the built-in default. Keys the
+-- player did not change are written back with their original text.
+--
+
+VRSettingsScreen = {}
+local VRSettingsScreen_mt = Class(VRSettingsScreen, ScreenElement)
+
+VRSettingsScreen.GUI_NAME = "VRSettingsScreen"
+-- row backgrounds, as SettingsScreen.COLOR_ALTERNATING
+VRSettingsScreen.COLOR_ALTERNATING = {[true] = {0.02956, 0.02956, 0.02956, 0.6}, [false] = {0.02956, 0.02956, 0.02956, 0.2}}
+-- Fallback path (an older bridge without api.settingsPath): the bridge uses modSettings\FS25_VR\,
+-- whatever the mod's zip is called. With profileDir in fs25vr.ini only api.settingsPath() is right.
+VRSettingsScreen.DEFAULT_FILE = (g_modSettingsDirectory or (getUserProfileAppPath() .. "modSettings/")) .. "FS25_VR/settings.xml"
+
+-- File order (= kKeys order). kind: float, int (trunc + clamp), parity (0/1), bool, lock (auto|0-6).
+-- lo/hi: the bridge's limits. Floats: from/to/step/dec are the screen's preset steps.
+-- Enums: values (in screen order) and value text ids.
+VRSettingsScreen.SETTINGS = {
+    {key = "worldScale", kind = "float", def = 1.0, lo = 0.02, hi = 100, from = 0.5, to = 2.0, step = 0.05, dec = 2, unit = ""},
+    {key = "menuDistance", kind = "float", def = 2.0, lo = 0.2, hi = 20, from = 0.5, to = 5.0, step = 0.1, dec = 1, unit = " m"},
+    {key = "menuWidth", kind = "float", def = 2.6, lo = 0.1, hi = 40, from = 0.5, to = 6.0, step = 0.1, dec = 1, unit = " m"},
+    {key = "hudLayer", kind = "bool", def = 1},
+    {key = "hudFollow", kind = "int", def = 0, lo = 0, hi = 2, values = {0, 1, 2}, names = {"follow0", "follow1", "follow2"}},
+    {key = "hudFollowAngle", kind = "float", def = 40, lo = 5, hi = 170, from = 10, to = 120, step = 5, dec = 0, unit = "°"},
+    {key = "hudDistance", kind = "float", def = 1.2, lo = 0.2, hi = 20, from = 0.3, to = 5.0, step = 0.1, dec = 1, unit = " m"},
+    {key = "hudWidth", kind = "float", def = 1.4, lo = 0.1, hi = 40, from = 0.3, to = 5.0, step = 0.1, dec = 1, unit = " m"},
+    {key = "hudHeight", kind = "float", def = -0.1, lo = -10, hi = 10, from = -1.0, to = 1.0, step = 0.05, dec = 2, unit = " m"},
+    {key = "fitWindow", kind = "bool", def = 1},
+    {key = "syncEyes", kind = "bool", def = 1},
+    {key = "syncPhase", kind = "parity", def = 0, values = {0, 1}, names = {"phase0", "phase1"}},
+    {key = "eyeOrder", kind = "parity", def = 0, values = {0, 1}, names = {"order0", "order1"}},
+    {key = "symmetricFrustum", kind = "bool", def = 1},
+    {key = "clipMouse", kind = "bool", def = 1},
+    {key = "showCursor", kind = "bool", def = 1},
+    {key = "turnReprojection", kind = "int", def = 1, lo = 0, hi = 2, values = {0, 1, 2}, names = {"turn0", "turn1", "turn2"}},
+    {key = "displayPlanes", kind = "int", def = 0, lo = 0, hi = 4, values = {0, 4, 1, 2, 3},
+        names = {"planes0", "planes4", "planes1", "planes2", "planes3"}},
+    {key = "dlssStereo", kind = "int", def = 2, lo = 0, hi = 2, values = {2, 0, 1}, names = {"dlss2", "dlss0", "dlss1"}},
+    {key = "frameLock", kind = "lock", def = -1, lo = 0, hi = 6, values = {-1, 0, 1, 2, 3, 4, 5, 6},
+        names = {"lockAuto", "lockOff", "lock1", "lock2", "lock3", "lock4", "lock5", "lock6"}},
+}
+VRSettingsScreen.BY_KEY = {}
+for _, s in ipairs(VRSettingsScreen.SETTINGS) do
+    VRSettingsScreen.BY_KEY[s.key] = s
+end
+
+-- English, with German where available (fallback: English)
+VRSettingsScreen.TEXTS = {
+    en = {
+        title = "VR settings",
+        note = "These are the VR bridge's player settings (settings.xml in modSettings/FS25_VR). The bridge reads them when the game starts: saved changes apply after a restart of the game.",
+        noteNew = "settings.xml does not exist yet: the defaults are shown, and saving creates the file. Until then the bridge uses fs25vr.ini.",
+        save = "Save", reset = "Reset to defaults", back = "Back",
+        saved = "Saved: restart the game to apply",
+        unsaved = "Unsaved changes",
+        resetDone = "Defaults filled in (not saved yet)",
+        saveFailed = "Could not save settings.xml (see log)",
+        readFailed = "settings.xml could not be read: not saving over it. Fix or delete the file.",
+        discardTitle = "VR settings",
+        discardText = "Discard the unsaved changes?",
+        on = "On", off = "Off",
+        header_view = "View", header_menu = "Menu screen", header_hud = "HUD",
+        header_rendering = "Rendering", header_window = "Window",
+        follow0 = "Fixed", follow1 = "On head", follow2 = "Lazy follow",
+        phase0 = "Normal", phase1 = "Other frame",
+        order0 = "Left eye first", order1 = "Right eye first",
+        turn0 = "Off", turn1 = "On foot", turn2 = "On foot and in vehicles",
+        planes0 = "Alternating eyes", planes4 = "Both eyes in one frame", planes1 = "Debug 1: probe",
+        planes2 = "Debug 2: two views", planes3 = "Debug 3: two views, origin",
+        dlss0 = "Off (eyes alternate)", dlss1 = "Shared (test only)", dlss2 = "Per eye",
+        lockAuto = "Auto", lockOff = "Off", lock1 = "Every refresh", lock2 = "Every 2nd refresh",
+        lock3 = "Every 3rd refresh", lock4 = "Every 4th refresh", lock5 = "Every 5th refresh", lock6 = "Every 6th refresh",
+        label_worldScale = "World scale",
+        tip_worldScale = "Above 1 the world feels smaller, below 1 bigger. Default 1.00.",
+        label_symmetricFrustum = "Centred projection",
+        tip_symmetricFrustum = "On (default): each eye renders a centred view enclosing its field of view; the game's ambient occlusion needs this. Off: the exact off-centre view. Left Alt + J switches while playing.",
+        label_menuDistance = "Menu screen distance",
+        tip_menuDistance = "How far the flat screen for menus, the map and loading screens is in front of you. Default 2.0 m.",
+        label_menuWidth = "Menu screen width",
+        tip_menuWidth = "Width of the flat menu screen. Default 2.6 m.",
+        label_hudLayer = "HUD on its own panel",
+        tip_hudLayer = "With both eyes in one frame: the game HUD is shown on its own panel in front of you instead of inside each eye's image. Default on.",
+        label_hudFollow = "HUD panel placement",
+        tip_hudFollow = "Fixed (default): in front of the recentred position (Left Alt + R). On head: moves with your head. Lazy follow: stays until you look further away than the follow angle, then turns after you.",
+        label_hudFollowAngle = "HUD follow angle",
+        tip_hudFollowAngle = "Lazy follow: how far you can look away before the HUD panel turns after you. Default 40°.",
+        label_hudDistance = "HUD distance",
+        tip_hudDistance = "Distance of the HUD panel in front of the recentred head position. Default 1.2 m.",
+        label_hudWidth = "HUD width",
+        tip_hudWidth = "Width of the HUD panel; its height follows the game window's aspect. Default 1.4 m.",
+        label_hudHeight = "HUD height",
+        tip_hudHeight = "Height of the HUD panel; negative is below eye level. Default -0.10 m.",
+        label_displayPlanes = "Display mode",
+        tip_displayPlanes = "Alternating eyes (default): one eye per game frame. Both eyes in one frame: each eye at the full frame rate; set the game resolution to two eye widths side by side, FSR, XeSS and frame generation off. Debug modes 1-3 are for testing only.",
+        label_dlssStereo = "DLSS with both eyes",
+        tip_dlssStereo = "Both eyes in one frame with DLSS or DLAA on. Per eye (default): each eye keeps its own DLSS history (about twice the DLSS memory). Shared: test only, wrong image. Off: DLSS makes the eyes alternate.",
+        label_frameLock = "Frame lock",
+        tip_frameLock = "Both eyes in one frame: a game frame starts after every Nth headset refresh, so every image has the same age. Auto (default) picks N from how the game keeps up; Off lets the game run as fast as it can.",
+        label_turnReprojection = "Turn smoothing",
+        tip_turnReprojection = "The headset smooths turning the view (mouse or stick) between game frames. Default: on foot.",
+        label_syncEyes = "Freeze simulation between eyes",
+        tip_syncEyes = "Alternating eyes: the simulation is frozen on second-eye frames, so both eyes see the same moment. Default on.",
+        label_syncPhase = "Freeze phase",
+        tip_syncPhase = "If moving objects still look doubled with the freeze on, try the other frame.",
+        label_eyeOrder = "Eye order",
+        tip_eyeOrder = "Which eye is drawn on even frames. If one eye shimmers or stutters and the other does not, try the other order.",
+        label_fitWindow = "Fit window to the screen",
+        tip_fitWindow = "Shrink a game window taller than the desktop screen; the game keeps rendering at full size. Default on.",
+        label_clipMouse = "Keep the mouse in the window",
+        tip_clipMouse = "Keep the cursor inside the game window while it has focus. Default on.",
+        label_showCursor = "Mouse pointer in the headset",
+        tip_showCursor = "Draw the mouse pointer into the headset image. Default on.",
+    },
+    de = {
+        title = "VR-Einstellungen",
+        note = "Die Spielereinstellungen der VR-Bridge (settings.xml in modSettings/FS25_VR). Die Bridge liest sie beim Spielstart: gespeicherte Änderungen gelten nach einem Neustart des Spiels.",
+        noteNew = "settings.xml gibt es noch nicht: angezeigt werden die Standardwerte, Speichern legt die Datei an. Bis dahin nutzt die Bridge fs25vr.ini.",
+        save = "Speichern", reset = "Standardwerte", back = "Zurück",
+        saved = "Gespeichert: Spiel neu starten, um sie anzuwenden",
+        unsaved = "Ungespeicherte Änderungen",
+        resetDone = "Standardwerte eingetragen (noch nicht gespeichert)",
+        saveFailed = "settings.xml konnte nicht gespeichert werden (siehe Log)",
+        readFailed = "settings.xml ist nicht lesbar: wird nicht überschrieben. Datei reparieren oder löschen.",
+        discardTitle = "VR-Einstellungen",
+        discardText = "Ungespeicherte Änderungen verwerfen?",
+        on = "An", off = "Aus",
+        header_view = "Ansicht", header_menu = "Menübildschirm", header_hud = "HUD",
+        header_rendering = "Darstellung", header_window = "Fenster",
+        follow0 = "Fest", follow1 = "Am Kopf", follow2 = "Folgt träge",
+        phase0 = "Normal", phase1 = "Anderes Bild",
+        order0 = "Linkes Auge zuerst", order1 = "Rechtes Auge zuerst",
+        turn0 = "Aus", turn1 = "Zu Fuß", turn2 = "Zu Fuß und in Fahrzeugen",
+        planes0 = "Augen abwechselnd", planes4 = "Beide Augen in einem Bild",
+        dlss0 = "Aus (Augen abwechselnd)", dlss1 = "Geteilt (nur Test)", dlss2 = "Pro Auge",
+        lockAuto = "Auto", lockOff = "Aus",
+        label_worldScale = "Weltmaßstab",
+        label_symmetricFrustum = "Zentrierte Projektion",
+        label_menuDistance = "Abstand Menübildschirm",
+        label_menuWidth = "Breite Menübildschirm",
+        label_hudLayer = "HUD auf eigener Fläche",
+        label_hudFollow = "Position der HUD-Fläche",
+        label_hudFollowAngle = "HUD-Folgewinkel",
+        label_hudDistance = "HUD-Abstand",
+        label_hudWidth = "HUD-Breite",
+        label_hudHeight = "HUD-Höhe",
+        label_displayPlanes = "Darstellungsmodus",
+        label_dlssStereo = "DLSS mit beiden Augen",
+        label_frameLock = "Bildtakt-Kopplung",
+        label_turnReprojection = "Drehungen glätten",
+        label_syncEyes = "Simulation zwischen den Augen anhalten",
+        label_syncPhase = "Phase des Anhaltens",
+        label_eyeOrder = "Augenreihenfolge",
+        label_fitWindow = "Fenster an Bildschirm anpassen",
+        label_clipMouse = "Maus im Fenster halten",
+        label_showCursor = "Mauszeiger im Headset",
+    },
+}
+
+local function log(fmt, ...)
+    print(string.format("[FS25_VR] " .. fmt, ...))
+end
+
+local function text(id)
+    local de = g_languageShort == "de" and VRSettingsScreen.TEXTS.de[id] or nil
+    return de or VRSettingsScreen.TEXTS.en[id] or id
+end
+
+local function trim(s)
+    return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
+end
+
+local function round(v, dec)
+    return tonumber(string.format("%." .. dec .. "f", v))
+end
+
+-- A value from the file as the bridge parses it (src/config.cpp Parse); nil if not valid.
+local function parseValue(s, raw)
+    if raw == nil then
+        return nil
+    end
+    local t = trim((string.gsub(raw, "[;#].*$", "")))
+    if t == "" then
+        return nil
+    end
+    local lower = string.lower(t)
+    if s.kind == "lock" and lower == "auto" then
+        return -1
+    end
+    if s.kind == "bool" and (lower == "true" or lower == "false") then
+        return lower == "true" and 1 or 0
+    end
+    local v = tonumber(t)
+    if v == nil or v ~= v or v == math.huge or v == -math.huge then
+        return nil
+    end
+    local function trunc(x)
+        return x < 0 and math.ceil(x) or math.floor(x)
+    end
+    if s.kind == "bool" then
+        return v ~= 0 and 1 or 0
+    elseif s.kind == "parity" then
+        return trunc(math.abs(v)) % 2
+    elseif s.kind == "int" or s.kind == "lock" then
+        return math.max(s.lo, math.min(s.hi, trunc(v)))
+    end
+    return math.max(s.lo, math.min(s.hi, v))
+end
+
+-- A value as written to the file: floats with few decimals, bools 1/0, frameLock auto or N.
+local function formatValue(s, v)
+    if s.kind == "float" then
+        local str = string.format("%.3f", v)
+        str = string.gsub(str, "0+$", "")
+        str = string.gsub(str, "%.$", ".0")
+        if str == "-0.0" then
+            str = "0.0"
+        end
+        return str
+    elseif s.kind == "lock" and v < 0 then
+        return "auto"
+    end
+    return string.format("%d", v)
+end
+
+-- api: the bridge's Lua API table (optional settingsPath, startSettings)
+function VRSettingsScreen.register(modDirectory, api)
+    local controller = VRSettingsScreen.new()
+    if api ~= nil and api.settingsPath ~= nil then
+        local path = api.settingsPath()
+        if type(path) == "string" and path ~= "" then
+            controller.settingsFile = path
+        end
+    end
+    if api ~= nil and api.startSettings ~= nil then
+        local start = api.startSettings()
+        if type(start) == "table" then
+            controller.startSettings = start
+        end
+    end
+    -- loadGui deletes the controller and returns nil when the XML cannot be opened
+    if g_gui:loadGui(modDirectory .. "gui/VRSettingsScreen.xml", VRSettingsScreen.GUI_NAME, controller) ~= nil then
+        VRSettingsScreen.INSTANCE = controller
+        log("settings screen ready (%s)", controller.settingsFile)
+        return controller
+    end
+    log("settings screen could not be loaded")
+    return nil
+end
+
+function VRSettingsScreen.show()
+    if VRSettingsScreen.INSTANCE ~= nil then
+        g_gui:showGui(VRSettingsScreen.GUI_NAME)
+    end
+end
+
+function VRSettingsScreen.new(target, custom_mt)
+    local self = ScreenElement.new(target, custom_mt or VRSettingsScreen_mt)
+    self.values = {}       -- key -> number (bools 0/1, frameLock -1 = auto)
+    self.savedValues = {}  -- the starting values (file, else bridge start value, else default)
+    self.rawTexts = {}     -- key -> the starting value's text, written back for unchanged keys
+    self.resetKeys = {}    -- key -> true: reset to defaults, written in the screen's format
+    self.settingsFile = VRSettingsScreen.DEFAULT_FILE
+    self.startSettings = {}  -- key -> value text the bridge started with
+    self.extraEntries = {} -- settings in the file that this screen does not know: written back unchanged
+    self.optionValues = {} -- key -> the values behind the option's texts
+    self.fileExists = false
+    self.readFailed = false
+    return self
+end
+
+function VRSettingsScreen:onGuiSetupFinished()
+    VRSettingsScreen:superClass().onGuiSetupFinished(self)
+    self:applyTexts()
+end
+
+function VRSettingsScreen:applyTexts()
+    if self.titleText ~= nil then
+        self.titleText:setText(text("title"))
+    end
+    for _, sec in ipairs({"view", "menu", "hud", "rendering", "window"}) do
+        local header = self["header_" .. sec]
+        if header ~= nil then
+            header:setText(text("header_" .. sec))
+        end
+    end
+    for _, s in ipairs(VRSettingsScreen.SETTINGS) do
+        local label, tip = self["label_" .. s.key], self["tip_" .. s.key]
+        if label ~= nil then
+            label:setText(text("label_" .. s.key))
+        end
+        if tip ~= nil then
+            tip:setText(text("tip_" .. s.key))
+        end
+    end
+    if self.buttonSave ~= nil then
+        self.buttonSave:setText(text("save"))
+    end
+    if self.buttonReset ~= nil then
+        self.buttonReset:setText(text("reset"))
+    end
+    if self.buttonBack ~= nil then
+        self.buttonBack:setText(text("back"))
+    end
+    if self.buttonBox ~= nil then
+        self.buttonBox:invalidateLayout()
+    end
+end
+
+function VRSettingsScreen:onOpen()
+    VRSettingsScreen:superClass().onOpen(self)
+    self:readFile()
+    self.resetKeys = {}
+    for _, s in ipairs(VRSettingsScreen.SETTINGS) do
+        self.values[s.key] = self.savedValues[s.key]
+    end
+    self:refreshOptions()
+    if self.noteText ~= nil then
+        self.noteText:setText(text("note") .. (self.fileExists and "" or (" " .. text("noteNew"))))
+    end
+    self:setStatus(self.readFailed and text("readFailed") or "")
+    if self.boxLayout ~= nil then
+        -- the row containers' background comes from Lua, as in the base game's settings pages
+        -- (SettingsGeneralFrame:onFrameOpen); the profile alone draws them opaque white
+        local isAlternate = true
+        for _, container in pairs(self.boxLayout.elements) do
+            if container.name == "sectionHeader" then
+                isAlternate = true
+            elseif container.profile == "fs25_multiTextOptionContainer" and container.setImageColor ~= nil then
+                container:setImageColor(nil, unpack(VRSettingsScreen.COLOR_ALTERNATING[isAlternate]))
+                isAlternate = not isAlternate
+            end
+        end
+        self.boxLayout:invalidateLayout()
+    end
+end
+
+function VRSettingsScreen:setStatus(str)
+    if self.statusText ~= nil then
+        self.statusText:setText(str or "")
+    end
+end
+
+-- Reads settings.xml into savedValues/rawTexts and extraEntries. Keys it lacks (or has no valid
+-- value for) start from the bridge's start value, else the built-in default.
+function VRSettingsScreen:readFile()
+    self.extraEntries = {}
+    self.fileExists = false
+    self.readFailed = false
+    self.savedValues = {}
+    self.rawTexts = {}
+    self:readEntries()
+    for _, s in ipairs(VRSettingsScreen.SETTINGS) do
+        if self.savedValues[s.key] == nil then
+            local raw = self.startSettings[s.key]
+            local v = parseValue(s, raw)
+            if v ~= nil then
+                self.savedValues[s.key] = v
+                self.rawTexts[s.key] = trim(raw)
+            else
+                self.savedValues[s.key] = s.def
+                self.rawTexts[s.key] = formatValue(s, s.def)
+            end
+        end
+    end
+end
+
+function VRSettingsScreen:readEntries()
+    local path = self.settingsFile
+    if not fileExists(path) then
+        return
+    end
+    self.fileExists = true
+    local ok, err = pcall(function()
+        local xml = loadXMLFile("fs25vrPlayerSettings", path)
+        if xml == nil or xml == 0 then
+            self.readFailed = true
+            return
+        end
+        local lowerToKey = {}
+        for _, s in ipairs(VRSettingsScreen.SETTINGS) do
+            lowerToKey[string.lower(s.key)] = s.key
+        end
+        local extraIndex = {}
+        local i = 0
+        while true do
+            local base = string.format("fs25vr.setting(%d)", i)
+            if not hasXMLProperty(xml, base) then
+                break
+            end
+            local name = getXMLString(xml, base .. "#key")
+            local raw = getXMLString(xml, base .. "#value")
+            if name ~= nil and name ~= "" then
+                -- the bridge matches keys case-insensitively and applies entries in order: the last one wins
+                local key = lowerToKey[string.lower(name)]
+                if key ~= nil then
+                    local v = parseValue(VRSettingsScreen.BY_KEY[key], raw)
+                    if v ~= nil then
+                        self.savedValues[key] = v
+                        self.rawTexts[key] = raw
+                    else
+                        log("settings.xml: %s=\"%s\" is not a valid value (the bridge keeps its start value)", name, tostring(raw))
+                    end
+                else
+                    local lower = string.lower(name)
+                    if extraIndex[lower] == nil then
+                        table.insert(self.extraEntries, {key = name, value = raw or ""})
+                        extraIndex[lower] = #self.extraEntries
+                    else
+                        self.extraEntries[extraIndex[lower]].value = raw or ""
+                    end
+                end
+            end
+            i = i + 1
+        end
+        delete(xml)
+    end)
+    if not ok then
+        self.readFailed = true
+        log("could not read %s: %s", path, tostring(err))
+    end
+end
+
+function VRSettingsScreen:writeFile()
+    local ok, err = pcall(function()
+        local dir = string.match(self.settingsFile, "^(.*)[/\\][^/\\]*$")
+        local parent = dir ~= nil and string.match(dir, "^(.*)[/\\][^/\\]*$") or nil
+        if parent ~= nil then
+            createFolder(parent .. "/")  -- modSettings
+        end
+        if dir ~= nil then
+            createFolder(dir .. "/")
+        end
+        local xml = createXMLFile("fs25vrPlayerSettings", self.settingsFile, "fs25vr")
+        if xml == nil or xml == 0 then
+            error("createXMLFile failed")
+        end
+        setXMLInt(xml, "fs25vr#version", 1)
+        local i = 0
+        local function add(key, value)
+            local base = string.format("fs25vr.setting(%d)", i)
+            setXMLString(xml, base .. "#key", key)
+            setXMLString(xml, base .. "#value", value)
+            i = i + 1
+        end
+        for _, s in ipairs(VRSettingsScreen.SETTINGS) do
+            add(s.key, self:valueText(s))
+        end
+        for _, e in ipairs(self.extraEntries) do
+            add(e.key, e.value)
+        end
+        local saved = saveXMLFile(xml)
+        delete(xml)
+        if saved == false then
+            error("saveXMLFile failed")
+        end
+    end)
+    if not ok then
+        log("could not save %s: %s", self.settingsFile, tostring(err))
+    end
+    return ok
+end
+
+-- The text written for a key: its original text while unchanged (and not reset), else the screen's.
+function VRSettingsScreen:valueText(s)
+    local v = self.values[s.key]
+    if v == self.savedValues[s.key] and not self.resetKeys[s.key] and self.rawTexts[s.key] ~= nil then
+        return self.rawTexts[s.key]
+    end
+    return formatValue(s, v)
+end
+
+-- The values an option offers: enum values, or the float presets plus the current value if off-grid.
+function VRSettingsScreen:buildOption(s, current)
+    local values, texts = {}, {}
+    if s.kind == "bool" then
+        values = {0, 1}
+        texts = {text("off"), text("on")}
+    elseif s.values ~= nil then
+        for i, v in ipairs(s.values) do
+            values[i] = v
+            texts[i] = text(s.names[i])
+        end
+    else
+        local n = math.floor((s.to - s.from) / s.step + 0.5)
+        local found = false
+        for i = 0, n do
+            local v = round(s.from + i * s.step, s.dec)
+            if not found and current ~= nil and math.abs(current - v) < 1e-4 then
+                found = true
+                v = current
+            elseif not found and current ~= nil and current < v then
+                table.insert(values, current)
+                found = true
+            end
+            table.insert(values, v)
+        end
+        if not found and current ~= nil then
+            table.insert(values, current)
+        end
+        for i, v in ipairs(values) do
+            -- off-grid values show their extra decimals
+            local str = string.format("%." .. s.dec .. "f", v)
+            if math.abs(tonumber(str) - v) > 1e-4 then
+                str = formatValue(s, v)
+            end
+            texts[i] = str .. s.unit
+        end
+    end
+    return values, texts
+end
+
+function VRSettingsScreen:refreshOptions()
+    for _, s in ipairs(VRSettingsScreen.SETTINGS) do
+        local element = self["opt_" .. s.key]
+        if element ~= nil then
+            local current = self.values[s.key]
+            local values, texts = self:buildOption(s, current)
+            self.optionValues[s.key] = values
+            element:setTexts(texts)
+            local state = 1
+            for i, v in ipairs(values) do
+                if v == current then
+                    state = i
+                    break
+                end
+            end
+            element:setState(state)
+        end
+    end
+end
+
+function VRSettingsScreen:isDirty()
+    for _, s in ipairs(VRSettingsScreen.SETTINGS) do
+        if self.values[s.key] ~= self.savedValues[s.key] then
+            return true
+        end
+    end
+    return false
+end
+
+function VRSettingsScreen:onClickOption(state, element)
+    local key = element ~= nil and element.id ~= nil and string.sub(element.id, 5) or nil
+    local values = key ~= nil and self.optionValues[key] or nil
+    if values ~= nil and values[state] ~= nil then
+        self.values[key] = values[state]
+        self:setStatus(self:isDirty() and text("unsaved") or "")
+    end
+end
+
+function VRSettingsScreen:onClickSave()
+    if self.readFailed then
+        self:setStatus(text("readFailed"))
+        return
+    end
+    if self:writeFile() then
+        for _, s in ipairs(VRSettingsScreen.SETTINGS) do
+            self.rawTexts[s.key] = self:valueText(s)
+            self.savedValues[s.key] = self.values[s.key]
+        end
+        self.resetKeys = {}
+        self.fileExists = true
+        log("player settings saved to %s (apply at the next game start)", self.settingsFile)
+        self:setStatus(text("saved"))
+        if self.noteText ~= nil then
+            self.noteText:setText(text("note"))
+        end
+    else
+        self:setStatus(text("saveFailed"))
+    end
+end
+
+function VRSettingsScreen:onClickReset()
+    for _, s in ipairs(VRSettingsScreen.SETTINGS) do
+        self.values[s.key] = s.def
+        self.resetKeys[s.key] = true
+    end
+    self:refreshOptions()
+    self:setStatus(self:isDirty() and text("resetDone") or "")
+end
+
+function VRSettingsScreen:onClickBack()
+    if self:isDirty() then
+        YesNoDialog.show(self.onDiscardAnswer, self, text("discardText"), text("discardTitle"))
+    else
+        self:changeScreen(nil)
+    end
+    return false
+end
+
+function VRSettingsScreen:onDiscardAnswer(yes)
+    if yes then
+        self:changeScreen(nil)
+    end
+end
