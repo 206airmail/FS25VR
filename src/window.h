@@ -18,3 +18,14 @@ bool CursorInBackbuffer(UINT bbW, UINT bbH, float& x, float& y);
 
 // Keeps the cursor inside the game window while it is focused (clipMouse=1).
 void UpdateMouseClip();
+
+// Controller pointer (any thread). The game window is in front and the game shows the OS cursor
+// (not mouse look): a controller may move it and click. cursor false: only the window is in front.
+bool PointerUsable(bool cursor = true);
+// Moves the OS cursor to (fx, fy) of the game window's client area (fractions, origin top left);
+// 'screen' gets where it was put (real screen pixels).
+bool PointerMove(float fx, float fy, POINT& screen);
+// A mouse button (0 left, 1 right) down or up at the cursor, or a key press (scan code), as input
+// from the system (SendInput): the game sees them as from the mouse and keyboard.
+bool PointerButton(int button, bool down);  // false: not sent
+void PointerKey(WORD scanCode);

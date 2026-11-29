@@ -1,0 +1,1029 @@
+// Hand controllers (#14): see controllers.h.
+//
+// Input: one action set, every action on both hands (subaction paths), bindings suggested for the
+// core 1.0 controller profiles. Pointing: the aim pose's ray (-z) against the panels the compositor
+// submits this frame, with the same poses and sizes; the topmost panel hit wins (layers composite in
+// submit order). The hit's spot in the game window moves the OS cursor there (the bridge draws the
+// cursor into the panel images, so it shows where the ray hits) and the trigger clicks there.
+// Rendering: a projection layer of its own (both eyes, located at the frame's display time), drawn
+// on the compositor queue: a short bar at the grip, the ray and a dot where it hits.
+
+#include "controllers.h"
+#include "config.h"
+#include "log.h"
+#include "window.h"
+#include "xr.h"
+
+#include <openxr/openxr_platform.h>
+#include <d3dcompiler.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <iterator>
+#include <vector>
+
+namespace {
+
+constexpr float kPi = 3.14159265f;
+constexpr float kDeg = kPi / 180.0f;
+
+XrVector3f Add(XrVector3f a, XrVector3f b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+XrVector3f Sub(XrVector3f a, XrVector3f b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+XrVector3f Mul(XrVector3f a, float s) { return {a.x * s, a.y * s, a.z * s}; }
+float Dot(XrVector3f a, XrVector3f b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+XrVector3f Cross(XrVector3f a, XrVector3f b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+float Len(XrVector3f a) { return sqrtf(Dot(a, a)); }
+
+XrQuaternionf QMul(const XrQuaternionf& a, const XrQuaternionf& b)
+{
+    return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+}
+XrQuaternionf QConj(const XrQuaternionf& q) { return {-q.x, -q.y, -q.z, q.w}; }
+XrVector3f QRot(const XrQuaternionf& q, const XrVector3f& v)
+{
+    XrQuaternionf r = QMul(QMul(q, {v.x, v.y, v.z, 0}), QConj(q));
+    return {r.x, r.y, r.z};
+}
+XrPosef PoseInverse(const XrPosef& p)
+{
+    XrPosef r;
+    r.orientation = QConj(p.orientation);
+    r.position = Mul(QRot(r.orientation, p.position), -1.0f);
+    return r;
+}
+XrVector3f PoseApply(const XrPosef& p, XrVector3f v) { return Add(QRot(p.orientation, v), p.position); }
+
+float WrapPi(float a)
+{
+    while (a > kPi) a -= 2 * kPi;
+    while (a < -kPi) a += 2 * kPi;
+    return a;
+}
+
+struct Hand {
+    XrPath   path = XR_NULL_PATH;
+    XrSpace  aimSpace = XR_NULL_HANDLE, gripSpace = XR_NULL_HANDLE;
+    bool     aimValid = false, gripValid = false;
+    XrPosef  aim{}, grip{};
+    bool     select = false, squeeze = false, menu = false;      // held now
+    bool     selectDown = false, squeezeDown = false, menuDown = false;  // pressed this frame
+    XrVector2f stick{};
+    // this frame's hit (Interact): the panel (index into the panels), the point, the window spot
+    int      hit = -1;
+    XrVector3f hitPoint{};
+    float    fx = 0, fy = 0;
+    XrVector3f end{};      // where the drawn ray ends
+    bool     endHit = false;
+};
+
+struct Input {
+    bool        enabled = false;  // attached and syncing
+    XrInstance  instance = XR_NULL_HANDLE;
+    XrSession   session = XR_NULL_HANDLE;
+    XrActionSet set = XR_NULL_HANDLE;
+    XrAction    aim = XR_NULL_HANDLE, grip = XR_NULL_HANDLE, select = XR_NULL_HANDLE, squeeze = XR_NULL_HANDLE,
+                stick = XR_NULL_HANDLE, menu = XR_NULL_HANDLE;
+    Hand        hand[2];
+    bool        headValid = false;
+    XrPosef     head{};
+    bool        viewsValid = false;
+    XrView      views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+    std::vector<ctl::Panel> panels;
+    bool        hud = false;
+    XrPosef     hudBase{{0, 0, 0, 1}, {0, 0, 0}};
+    float       hudPivot = 0;
+    int         active = 1;  // the hand that drives the cursor (the last to press its trigger)
+    // The cursor belongs to the controller only after it moved (or clicked) since the mouse last
+    // moved it; any mouse movement (the cursor is not where we put it) hands it back to the mouse.
+    bool        owned = false;
+    bool        haveRef = false;
+    XrVector3f  ref{};        // active aim direction when the mouse took the cursor
+    bool        weSet = false;    // the cursor is where we put it (lastSet), as far as we know
+    POINT       lastSet{};
+    bool        seen = false;     // lastSeen: the cursor position last frame
+    POINT       lastSeen{};
+    ULONGLONG   mouseTime = 0;    // when the cursor last moved other than by us (GetTickCount64)
+    float       lastFx = -1, lastFy = -1;
+    int         leftHand = -1, rightHand = -1;  // the hand holding a mouse button down (-1: none)
+    // HUD part grab (squeeze on a HUD panel)
+    int         grabHand = -1, grabPart = -1;
+    float       gYaw = 0, gPitch = 0, gAz = 0, gEl = 0, gR = 1;  // at the grab: placement, spot (radians), distance
+    float       yaw = 0, pitch = 0, scale = 1;                 // the placement now
+    bool        grabMoved = false;
+} I;
+
+// pointer layer: its swapchain (both eyes side by side) and the GPU objects that draw into it
+struct Gpu {
+    ID3D12Device*              device = nullptr;
+    ID3D12RootSignature*       root = nullptr;
+    ID3D12PipelineState*       pso = nullptr;
+    ID3D12CommandAllocator*    alloc[3] = {};
+    UINT64                     allocFence[3] = {};
+    int                        allocIndex = 0;
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence*               fence = nullptr;
+    UINT64                     fenceValue = 0;
+    bool                       failed = false;  // could not be made: no drawing this run (logged)
+    bool                       ready = false;   // every object above is made (for 'format')
+    DXGI_FORMAT                format = DXGI_FORMAT_UNKNOWN;
+
+    XrSwapchain                chain = XR_NULL_HANDLE;
+    bool                       chainFailed = false;
+    uint32_t                   w = 0, h = 0;    // one eye's rectangle
+    std::vector<ID3D12Resource*> images;
+    ID3D12DescriptorHeap*      rtvHeap = nullptr;
+    UINT                       rtvInc = 0;
+    bool                       waitPending = false;  // acquired, wait timed out: wait on it again
+    bool                       acquired = false;     // acquired and waited on: release this frame
+    uint32_t                   index = 0;
+    XrCompositionLayerProjection     layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    XrCompositionLayerProjectionView pv[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
+                                              {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
+} G;
+
+void ReleaseButtons()
+{
+    if (I.leftHand >= 0) PointerButton(0, false);
+    if (I.rightHand >= 0) PointerButton(1, false);
+    I.leftHand = I.rightHand = -1;
+}
+
+// any OpenXR input failure: logged once, no controllers for the rest of the session
+void Fail(const char* what, XrResult r)
+{
+    char b[XR_MAX_RESULT_STRING_SIZE] = "?";
+    if (I.instance) xrResultToString(I.instance, r, b);
+    Log("controllers: %s failed (%s); controllers off for this session, mouse and keyboard as before", what, b);
+    I.enabled = false;
+    ReleaseButtons();
+    for (Hand& h : I.hand) h.aimValid = h.gripValid = false;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Input
+
+bool CreateAction(XrAction& a, const char* name, const char* label, XrActionType type, const XrPath hands[2])
+{
+    XrActionCreateInfo ci{XR_TYPE_ACTION_CREATE_INFO};
+    strcpy(ci.actionName, name);
+    strcpy(ci.localizedActionName, label);
+    ci.actionType = type;
+    ci.countSubactionPaths = 2;
+    ci.subactionPaths = hands;
+    XrResult r = xrCreateAction(I.set, &ci, &a);
+    if (XR_FAILED(r)) {
+        Fail("xrCreateAction", r);
+        return false;
+    }
+    return true;
+}
+
+// One profile's suggested bindings: each entry an action and the path below /user/hand/<side>
+// (hands: bit 0 left, bit 1 right). False if the runtime rejects them (another profile may work).
+struct Bind { XrAction* action; const char* path; int hands; };
+bool Suggest(const char* profile, const Bind* binds, int count)
+{
+    XrPath prof;
+    if (XR_FAILED(xrStringToPath(I.instance, profile, &prof))) return false;
+    std::vector<XrActionSuggestedBinding> list;
+    static const char* const kSide[2] = {"/user/hand/left", "/user/hand/right"};
+    for (int i = 0; i < count; i++)
+        for (int h = 0; h < 2; h++) {
+            if (!(binds[i].hands & (1 << h))) continue;
+            char path[XR_MAX_PATH_LENGTH];
+            snprintf(path, sizeof(path), "%s%s", kSide[h], binds[i].path);
+            XrPath p;
+            XrResult r = xrStringToPath(I.instance, path, &p);
+            if (XR_FAILED(r)) {
+                Log("controllers: path %s not accepted (%d)", path, (int)r);
+                return false;
+            }
+            list.push_back({*binds[i].action, p});
+        }
+    XrInteractionProfileSuggestedBinding sb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+    sb.interactionProfile = prof;
+    sb.countSuggestedBindings = (uint32_t)list.size();
+    sb.suggestedBindings = list.data();
+    XrResult r = xrSuggestInteractionProfileBindings(I.instance, &sb);
+    if (XR_FAILED(r)) {
+        char b[XR_MAX_RESULT_STRING_SIZE] = "?";
+        xrResultToString(I.instance, r, b);
+        Log("controllers: bindings for %s not accepted (%s)", profile, b);
+        return false;
+    }
+    return true;
+}
+
+bool LocateValid(XrSpace space, XrSpace base, XrTime t, XrPosef& out)
+{
+    XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+    if (XR_FAILED(xrLocateSpace(space, base, t, &loc))) return false;
+    if (!(loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) ||
+        !(loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT))
+        return false;
+    out = loc.pose;
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pointing
+
+// The ray (origin o, unit direction d) against one panel: distance, the spot in the panel's image
+// (u, v: 0..1, origin top left) and so in the game window.
+bool HitPanel(const ctl::Panel& p, XrVector3f o, XrVector3f d, float& t, float& fx, float& fy)
+{
+    const XrPosef inv = PoseInverse(p.pose);
+    const XrVector3f lo = PoseApply(inv, o), ld = QRot(inv.orientation, d);
+    float u, v;
+    if (!p.cylinder) {
+        if (ld.z > -1e-6f) return false;  // only from the front (+z, where its image faces)
+        t = -lo.z / ld.z;
+        if (t <= 0) return false;
+        u = (lo.x + t * ld.x) / p.w + 0.5f;
+        v = 0.5f - (lo.y + t * ld.y) / p.h;
+        if (u < 0 || u > 1 || v < 0 || v > 1) return false;
+    } else {
+        // the cylinder x^2 + z^2 = r^2 around its axis (y); its image spans the central angle
+        // centred on -z, left to right as seen from the axis, height r * angle / aspect
+        const float r = p.radius, height = r * p.angle / std::max(p.aspect, 1e-4f);
+        const float a = ld.x * ld.x + ld.z * ld.z, b = 2 * (lo.x * ld.x + lo.z * ld.z),
+                    c = lo.x * lo.x + lo.z * lo.z - r * r;
+        const float disc = b * b - 4 * a * c;
+        if (a < 1e-9f || disc < 0 || p.angle <= 0) return false;
+        const float sq = sqrtf(disc);
+        bool found = false;
+        for (float tc : {(-b - sq) / (2 * a), (-b + sq) / (2 * a)}) {
+            if (tc <= 0) continue;
+            const XrVector3f q = Add(lo, Mul(ld, tc));
+            if (q.x * ld.x + q.z * ld.z <= 0) continue;  // only from inside (its image faces the axis)
+            u = atan2f(q.x, -q.z) / p.angle + 0.5f;
+            v = 0.5f - q.y / height;
+            if (u < 0 || u > 1 || v < 0 || v > 1) continue;
+            t = tc;
+            found = true;
+            break;
+        }
+        if (!found) return false;
+    }
+    fx = p.u0 + u * (p.u1 - p.u0);
+    fy = p.v0 + v * (p.v1 - p.v0);
+    return true;
+}
+
+// The topmost panel the ray hits (-1: none). The split HUD's centre panel has the part panels'
+// rectangles cut out: a ray there passes through it.
+int HitPanels(XrVector3f o, XrVector3f d, float& t, float& fx, float& fy)
+{
+    for (int i = (int)I.panels.size() - 1; i >= 0; i--) {
+        const ctl::Panel& p = I.panels[i];
+        if (!HitPanel(p, o, d, t, fx, fy)) continue;
+        bool hole = false;
+        if (p.centre)
+            for (const ctl::Panel& q : I.panels)
+                if (!q.centre && q.part >= 0 && fx >= q.u0 && fx <= q.u1 && fy >= q.v0 && fy <= q.v1) hole = true;
+        if (!hole) return i;
+    }
+    return -1;
+}
+
+XrVector3f AimDir(const Hand& h) { return QRot(h.aim.orientation, {0, 0, -1}); }
+
+// A point in the HUD's base frame, from the pivot: direction angles (right, up) and distance.
+void HudAngles(XrVector3f localPoint, float& az, float& el, float& r)
+{
+    XrVector3f p = PoseApply(PoseInverse(I.hudBase), localPoint);
+    p.y -= I.hudPivot;
+    r = Len(p);
+    az = atan2f(p.x, -p.z);
+    el = atan2f(p.y, sqrtf(p.x * p.x + p.z * p.z));
+}
+
+// The ray against the sphere of radius r around the HUD pivot (the hand is inside it): the far hit.
+bool HudSphere(XrVector3f o, XrVector3f d, float r, XrVector3f& out)
+{
+    const XrPosef inv = PoseInverse(I.hudBase);
+    XrVector3f lo = PoseApply(inv, o);
+    lo.y -= I.hudPivot;
+    const XrVector3f ld = QRot(inv.orientation, d);
+    const float b = Dot(lo, ld), c = Dot(lo, lo) - r * r, disc = b * b - c;
+    if (disc < 0) return false;
+    const float t = -b + sqrtf(disc);
+    if (t <= 0) return false;
+    out = Add(o, Mul(d, t));
+    return true;
+}
+
+void UpdateGrab(float dt)
+{
+    // a grab: squeeze on a HUD panel (any hand not already holding one)
+    if (I.grabHand < 0 && I.hud)
+        for (int h = 0; h < 2; h++) {
+            Hand& hd = I.hand[h];
+            if (!hd.squeezeDown || hd.hit < 0 || I.panels[hd.hit].part < 0) continue;
+            const int part = I.panels[hd.hit].part;
+            float s = 1;
+            if (!vr::HudPlacement(part, I.gYaw, I.gPitch, s)) continue;
+            HudAngles(hd.hitPoint, I.gAz, I.gEl, I.gR);
+            if (I.gR < 0.05f) continue;
+            I.grabHand = h;
+            I.grabPart = part;
+            I.grabMoved = false;
+            I.yaw = I.gYaw, I.pitch = I.gPitch, I.scale = s;
+            Log("controllers: %s hand holds HUD part %d (yaw %.1f pitch %.1f scale %.2f)", h ? "right" : "left", part,
+                I.gYaw, I.gPitch, s);
+            break;
+        }
+    if (I.grabHand < 0) return;
+    Hand& hd = I.hand[I.grabHand];
+    if (!hd.squeeze || !hd.aimValid || !I.hud) {
+        if (I.grabMoved) {
+            Log("controllers: HUD part %d placed at yaw %.1f pitch %.1f scale %.2f", I.grabPart, I.yaw, I.pitch, I.scale);
+            vr::SaveHudLayout();
+        }
+        I.grabHand = I.grabPart = -1;
+        return;
+    }
+    // the drag: the panel turns around the pivot by as much as the ray's spot on the sphere through
+    // the grab point did since the grab (yaw right, pitch up, from the placement it had then)
+    float yaw = I.yaw, pitch = I.pitch, scale = I.scale;
+    XrVector3f p;
+    if (HudSphere(hd.aim.position, AimDir(hd), I.gR, p)) {
+        float az, el, r;
+        HudAngles(p, az, el, r);
+        yaw = I.gYaw + WrapPi(az - I.gAz) / kDeg;
+        yaw = WrapPi(yaw * kDeg) / kDeg;
+        pitch = std::clamp(I.gPitch + (el - I.gEl) / kDeg, -90.0f, 90.0f);
+        hd.end = p;
+        hd.endHit = true;
+    }
+    // the thumbstick up / down resizes it (about 2x per second at full tilt)
+    const float sy = fabsf(hd.stick.y) > 0.2f ? hd.stick.y : 0.0f;
+    if (sy != 0) scale = std::clamp(I.scale * expf(sy * 0.7f * dt), 0.2f, 5.0f);
+    if ((yaw != I.yaw || pitch != I.pitch || scale != I.scale) && vr::SetHudPlacement(I.grabPart, yaw, pitch, scale)) {
+        I.yaw = yaw, I.pitch = pitch, I.scale = scale;
+        I.grabMoved = true;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rendering
+
+const char* kShader = R"(
+cbuffer C : register(b0) { float4 p0; float4 p1; float4 p2; float4 p3; float4 col; float4 prm; };
+struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+V vs(uint id : SV_VertexID)
+{
+    V o;
+    o.pos = id == 0 ? p0 : (id == 1 ? p1 : (id == 2 ? p2 : p3));
+    o.uv = float2(id & 1, id >> 1);
+    return o;
+}
+// prm.x: 0 = a bar (u across, v along it; prm.y fades it out along v), 1 = a disc
+float4 ps(V i) : SV_Target
+{
+    float d = prm.x > 0.5 ? length(i.uv * 2 - 1) : abs(i.uv.x * 2 - 1);
+    float a = saturate((1 - d) / max(fwidth(d), 1e-4));
+    if (prm.x < 0.5) a *= lerp(1, 1 - i.uv.y, prm.y);
+    a *= col.a;
+    return float4(col.rgb * a, a);
+}
+)";
+
+struct DrawConsts {
+    float p[4][4];
+    float col[4];
+    float prm[4];
+};
+constexpr UINT kConsts = sizeof(DrawConsts) / 4;
+
+using PFN_D3DCompile = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR,
+                                        LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+
+ID3DBlob* Compile(PFN_D3DCompile compile, const char* entry, const char* target)
+{
+    ID3DBlob* code = nullptr;
+    ID3DBlob* err = nullptr;
+    HRESULT hr = compile(kShader, strlen(kShader), "fs25vr_pointer", nullptr, nullptr, entry, target,
+                         D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
+    if (FAILED(hr)) Log("controllers: shader %s failed: %s", entry, err ? (const char*)err->GetBufferPointer() : "?");
+    if (err) err->Release();
+    return SUCCEEDED(hr) ? code : nullptr;
+}
+
+// The drawing objects (not the swapchain). Only once their GPU work is done (or the device is gone).
+void DropGpuObjects()
+{
+    auto drop = [](auto*& p) {
+        if (p) p->Release();
+        p = nullptr;
+    };
+    for (auto*& a : G.alloc) drop(a);
+    for (UINT64& f : G.allocFence) f = 0;
+    drop(G.list);
+    drop(G.fence);
+    drop(G.pso);
+    drop(G.root);
+    G.fenceValue = 0;
+    G.ready = false;
+}
+
+// Waits (up to ~1 s) until the GPU has finished every pointer drawing submitted so far.
+bool PointerGpuIdle()
+{
+    if (!G.fence || G.fence->GetCompletedValue() >= G.fenceValue) return true;
+    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (ev && SUCCEEDED(G.fence->SetEventOnCompletion(G.fenceValue, ev))) WaitForSingleObject(ev, 1000);
+    if (ev) CloseHandle(ev);
+    const UINT64 c = G.fence->GetCompletedValue();
+    return c != UINT64_MAX && c >= G.fenceValue;
+}
+
+bool InitGpu(ID3D12Device* device, DXGI_FORMAT format)
+{
+    if (G.ready && G.device == device && G.format == format) return true;
+    if (G.failed) return false;
+    if (G.ready) {  // another swapchain format (same device: the previous session's work is done)
+        if (!PointerGpuIdle()) return false;
+        DropGpuObjects();
+    }
+    G.failed = true;  // until everything below is made
+    G.device = device;
+    G.format = format;
+    HMODULE dc = LoadLibraryW(L"d3dcompiler_47.dll");
+    auto compile = dc ? (PFN_D3DCompile)GetProcAddress(dc, "D3DCompile") : nullptr;
+    if (!compile) {
+        Log("controllers: d3dcompiler_47.dll not available; controllers not drawn");
+        return false;
+    }
+    ID3DBlob* vs = Compile(compile, "vs", "vs_5_0");
+    ID3DBlob* ps = Compile(compile, "ps", "ps_5_0");
+    bool ok = vs && ps;
+    D3D12_ROOT_PARAMETER param = {};
+    param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    param.Constants.Num32BitValues = kConsts;
+    param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_ROOT_SIGNATURE_DESC rsd = {};
+    rsd.NumParameters = 1;
+    rsd.pParameters = &param;
+    ID3DBlob* rs = nullptr;
+    ID3DBlob* rsErr = nullptr;
+    ok = ok && SUCCEEDED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rs, &rsErr)) &&
+         SUCCEEDED(device->CreateRootSignature(0, rs->GetBufferPointer(), rs->GetBufferSize(), IID_PPV_ARGS(&G.root)));
+    if (rs) rs->Release();
+    if (rsErr) rsErr->Release();
+    if (ok) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
+        pd.pRootSignature = G.root;
+        pd.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+        pd.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+        D3D12_RENDER_TARGET_BLEND_DESC& b = pd.BlendState.RenderTarget[0];
+        b.BlendEnable = TRUE;  // premultiplied alpha, as the layer is composited
+        b.SrcBlend = D3D12_BLEND_ONE;
+        b.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        b.BlendOp = D3D12_BLEND_OP_ADD;
+        b.SrcBlendAlpha = D3D12_BLEND_ONE;
+        b.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+        b.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        b.LogicOp = D3D12_LOGIC_OP_NOOP;
+        b.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        pd.SampleMask = 0xffffffff;
+        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        pd.RasterizerState.DepthClipEnable = TRUE;
+        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pd.NumRenderTargets = 1;
+        pd.RTVFormats[0] = format;
+        pd.SampleDesc.Count = 1;
+        ok = SUCCEEDED(device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&G.pso)));
+    }
+    if (vs) vs->Release();
+    if (ps) ps->Release();
+    for (auto& a : G.alloc)
+        ok = ok && SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a)));
+    ok = ok && SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, G.alloc[0], nullptr,
+                                                   IID_PPV_ARGS(&G.list)));
+    if (ok) G.list->Close();
+    ok = ok && SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&G.fence)));
+    if (!ok) {
+        Log("controllers: GPU objects could not be made; controllers not drawn");
+        DropGpuObjects();  // (nothing of them was submitted)
+        return false;
+    }
+    G.failed = false;
+    G.ready = true;
+    return true;
+}
+
+void DestroyChain()
+{
+    // its images only once the drawing into them is done (the session's queue drain covers it too;
+    // this wait does not depend on that one succeeding)
+    if (G.chain && !PointerGpuIdle()) Log("controllers: pointer drawing still queued on the GPU at swapchain teardown");
+    if (G.chain) xrDestroySwapchain(G.chain);
+    G.chain = XR_NULL_HANDLE;
+    G.images.clear();
+    if (G.rtvHeap) G.rtvHeap->Release();
+    G.rtvHeap = nullptr;
+    G.waitPending = G.acquired = false;
+    G.chainFailed = false;
+}
+
+bool EnsureChain(XrSession session, DXGI_FORMAT format, uint32_t recW, uint32_t recH)
+{
+    if (G.chain) return true;
+    if (G.chainFailed) return false;
+    G.chainFailed = true;
+    // half the recommended size: the shapes are smooth-edged, so this is plenty
+    G.w = std::clamp(recW / 2, 256u, 2048u);
+    G.h = std::clamp(recH / 2, 256u, 2048u);
+    XrSwapchainCreateInfo ci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    ci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+    ci.format = format;
+    ci.sampleCount = 1;
+    ci.width = G.w * 2;
+    ci.height = G.h;
+    ci.faceCount = 1;
+    ci.arraySize = 1;
+    ci.mipCount = 1;
+    XrResult r = xrCreateSwapchain(session, &ci, &G.chain);
+    uint32_t n = 0;
+    if (XR_SUCCEEDED(r)) r = xrEnumerateSwapchainImages(G.chain, 0, &n, nullptr);
+    std::vector<XrSwapchainImageD3D12KHR> imgs(n, {XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR});
+    if (XR_SUCCEEDED(r) && n) r = xrEnumerateSwapchainImages(G.chain, n, &n, (XrSwapchainImageBaseHeader*)imgs.data());
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    hd.NumDescriptors = n;
+    if (XR_FAILED(r) || !n || FAILED(G.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&G.rtvHeap)))) {
+        Log("controllers: pointer swapchain %ux%u could not be made (%d); controllers not drawn", G.w * 2, G.h, (int)r);
+        if (G.chain) xrDestroySwapchain(G.chain);
+        G.chain = XR_NULL_HANDLE;
+        return false;
+    }
+    G.rtvInc = G.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    for (uint32_t i = 0; i < n; i++) {
+        G.images.push_back(imgs[i].texture);
+        D3D12_RENDER_TARGET_VIEW_DESC rd = {};
+        rd.Format = format;
+        rd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        D3D12_CPU_DESCRIPTOR_HANDLE h = G.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += (SIZE_T)i * G.rtvInc;
+        G.device->CreateRenderTargetView(imgs[i].texture, &rd, h);
+    }
+    G.chainFailed = false;
+    Log("controllers: pointer layer swapchain created %ux%u (%u images)", G.w * 2, G.h, n);
+    return true;
+}
+
+bool AnythingToDraw()
+{
+    if (!I.enabled || !g_config.showControllers || !I.viewsValid) return false;
+    for (const Hand& h : I.hand)
+        if (h.aimValid || h.gripValid) return true;
+    return false;
+}
+
+} // namespace
+
+namespace ctl {
+
+void InitSession(XrInstance instance, XrSession session, bool async)
+{
+    ShutdownSession();
+    I.instance = instance;
+    I.session = session;
+    if (!g_config.controllers) {
+        Log("controllers: off (controllers=0)");
+        return;
+    }
+    if (!async) {
+        Log("controllers: off (they need asyncSubmit=1)");
+        return;
+    }
+    XrPath hands[2];
+    XrResult r = xrStringToPath(instance, "/user/hand/left", &hands[0]);
+    if (XR_SUCCEEDED(r)) r = xrStringToPath(instance, "/user/hand/right", &hands[1]);
+    if (XR_FAILED(r)) return Fail("xrStringToPath", r);
+    I.hand[0].path = hands[0];
+    I.hand[1].path = hands[1];
+
+    XrActionSetCreateInfo si{XR_TYPE_ACTION_SET_CREATE_INFO};
+    strcpy(si.actionSetName, "fs25vr");
+    strcpy(si.localizedActionSetName, "FS25 VR");
+    si.priority = 0;
+    r = xrCreateActionSet(instance, &si, &I.set);
+    if (XR_FAILED(r)) {
+        I.set = XR_NULL_HANDLE;
+        return Fail("xrCreateActionSet", r);
+    }
+    if (!CreateAction(I.aim, "aim", "Aim", XR_ACTION_TYPE_POSE_INPUT, hands) ||
+        !CreateAction(I.grip, "grip", "Grip", XR_ACTION_TYPE_POSE_INPUT, hands) ||
+        !CreateAction(I.select, "select", "Click", XR_ACTION_TYPE_BOOLEAN_INPUT, hands) ||
+        !CreateAction(I.squeeze, "squeeze", "Right click / move HUD", XR_ACTION_TYPE_BOOLEAN_INPUT, hands) ||
+        !CreateAction(I.stick, "thumbstick", "Resize HUD", XR_ACTION_TYPE_VECTOR2F_INPUT, hands) ||
+        !CreateAction(I.menu, "menu", "Back (Esc)", XR_ACTION_TYPE_BOOLEAN_INPUT, hands))
+        return;
+
+    // core 1.0 profiles (paths as in the 1.0 spec's interaction profile list)
+    constexpr int kBoth = 3, kLeft = 1, kRight = 2;
+    const Bind simple[] = {{&I.aim, "/input/aim/pose", kBoth}, {&I.grip, "/input/grip/pose", kBoth},
+                           {&I.select, "/input/select/click", kBoth}, {&I.menu, "/input/menu/click", kBoth}};
+    const Bind wmr[] = {{&I.aim, "/input/aim/pose", kBoth},          {&I.grip, "/input/grip/pose", kBoth},
+                        {&I.select, "/input/trigger/value", kBoth},  {&I.squeeze, "/input/squeeze/click", kBoth},
+                        {&I.stick, "/input/thumbstick", kBoth},      {&I.menu, "/input/menu/click", kBoth}};
+    const Bind index[] = {{&I.aim, "/input/aim/pose", kBoth},         {&I.grip, "/input/grip/pose", kBoth},
+                          {&I.select, "/input/trigger/click", kBoth}, {&I.squeeze, "/input/squeeze/value", kBoth},
+                          {&I.stick, "/input/thumbstick", kBoth},     {&I.menu, "/input/b/click", kBoth}};
+    const Bind touch[] = {{&I.aim, "/input/aim/pose", kBoth},         {&I.grip, "/input/grip/pose", kBoth},
+                          {&I.select, "/input/trigger/value", kBoth}, {&I.squeeze, "/input/squeeze/value", kBoth},
+                          {&I.stick, "/input/thumbstick", kBoth},     {&I.menu, "/input/menu/click", kLeft},
+                          {&I.menu, "/input/b/click", kRight}};
+    const Bind vive[] = {{&I.aim, "/input/aim/pose", kBoth},         {&I.grip, "/input/grip/pose", kBoth},
+                         {&I.select, "/input/trigger/click", kBoth}, {&I.squeeze, "/input/squeeze/click", kBoth},
+                         {&I.stick, "/input/trackpad", kBoth},       {&I.menu, "/input/menu/click", kBoth}};
+    int ok = 0;
+    ok += Suggest("/interaction_profiles/khr/simple_controller", simple, (int)std::size(simple));
+    ok += Suggest("/interaction_profiles/microsoft/motion_controller", wmr, (int)std::size(wmr));
+    ok += Suggest("/interaction_profiles/valve/index_controller", index, (int)std::size(index));
+    ok += Suggest("/interaction_profiles/oculus/touch_controller", touch, (int)std::size(touch));
+    ok += Suggest("/interaction_profiles/htc/vive_controller", vive, (int)std::size(vive));
+    if (!ok) return Fail("xrSuggestInteractionProfileBindings (every profile)", XR_ERROR_PATH_UNSUPPORTED);
+
+    XrSessionActionSetsAttachInfo ai{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+    ai.countActionSets = 1;
+    ai.actionSets = &I.set;
+    r = xrAttachSessionActionSets(session, &ai);
+    if (XR_FAILED(r)) return Fail("xrAttachSessionActionSets", r);
+
+    for (Hand& h : I.hand) {
+        XrActionSpaceCreateInfo sc{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+        sc.subactionPath = h.path;
+        sc.poseInActionSpace.orientation.w = 1;
+        sc.action = I.aim;
+        r = xrCreateActionSpace(session, &sc, &h.aimSpace);
+        if (XR_FAILED(r)) {
+            h.aimSpace = XR_NULL_HANDLE;
+            return Fail("xrCreateActionSpace (aim)", r);
+        }
+        sc.action = I.grip;
+        r = xrCreateActionSpace(session, &sc, &h.gripSpace);
+        if (XR_FAILED(r)) {
+            h.gripSpace = XR_NULL_HANDLE;
+            return Fail("xrCreateActionSpace (grip)", r);
+        }
+    }
+    I.enabled = true;
+    Log("controllers: action set 'fs25vr' created and attached (aim, grip, select, squeeze, thumbstick, menu; "
+        "bindings for %d of 5 controller types); drawn: %s",
+        ok, g_config.showControllers ? "yes" : "no (showControllers=0)");
+}
+
+void CancelInput()
+{
+    ReleaseButtons();
+    if (I.grabHand >= 0 && I.grabMoved) vr::SaveHudLayout();
+    I.grabHand = I.grabPart = -1;
+    // (the buttons' held states stay: one still held when frames resume is not a new press)
+    for (Hand& h : I.hand) h.aimValid = h.gripValid = false;
+}
+
+void ShutdownSession()
+{
+    CancelInput();
+    DestroyChain();
+    for (Hand& h : I.hand) {
+        if (h.aimSpace) xrDestroySpace(h.aimSpace);
+        if (h.gripSpace) xrDestroySpace(h.gripSpace);
+    }
+    if (I.set) xrDestroyActionSet(I.set);  // its actions with it
+    I = Input{};
+}
+
+void ReleaseGpu()
+{
+    DestroyChain();
+    DropGpuObjects();
+    G = Gpu{};
+}
+
+void OnProfileChanged(XrSession session)
+{
+    if (!I.enabled || session != I.session) return;
+    for (int h = 0; h < 2; h++) {
+        XrInteractionProfileState st{XR_TYPE_INTERACTION_PROFILE_STATE};
+        XrResult r = xrGetCurrentInteractionProfile(session, I.hand[h].path, &st);
+        char name[XR_MAX_PATH_LENGTH] = "none";
+        uint32_t n = 0;
+        if (XR_SUCCEEDED(r) && st.interactionProfile != XR_NULL_PATH)
+            xrPathToString(I.instance, st.interactionProfile, sizeof(name), &n, name);
+        Log("controllers: %s hand interaction profile: %s", h ? "right" : "left", XR_SUCCEEDED(r) ? name : "(query failed)");
+    }
+}
+
+// (only with room for the eyes, the HUD's centre panel and a part panel besides; OpenXR
+// guarantees 16 layers)
+int LayersReserved(uint32_t maxLayers) { return g_config.controllers && g_config.showControllers && maxLayers >= 4 ? 1 : 0; }
+
+void Sync(XrSession session, XrSpace local, XrSpace view, XrTime t)
+{
+    I.headValid = view && LocateValid(view, local, t, I.head);
+    if (!I.enabled || session != I.session) return;
+    XrActiveActionSet as{I.set, XR_NULL_PATH};
+    XrActionsSyncInfo si{XR_TYPE_ACTIONS_SYNC_INFO};
+    si.countActiveActionSets = 1;
+    si.activeActionSets = &as;
+    XrResult r = xrSyncActions(session, &si);
+    if (XR_FAILED(r)) return Fail("xrSyncActions", r);
+    // (XR_SESSION_NOT_FOCUSED: every action is inactive, read as released / not tracked)
+    for (Hand& h : I.hand) {
+        XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+        gi.subactionPath = h.path;
+        auto boolean = [&](XrAction a, bool& held, bool& down) {
+            gi.action = a;
+            XrActionStateBoolean st{XR_TYPE_ACTION_STATE_BOOLEAN};
+            XrResult br = xrGetActionStateBoolean(session, &gi, &st);
+            if (XR_FAILED(br)) {
+                Fail("xrGetActionStateBoolean", br);
+                return false;
+            }
+            const bool now = st.isActive && st.currentState;
+            down = now && !held;
+            held = now;
+            return true;
+        };
+        if (!boolean(I.select, h.select, h.selectDown) || !boolean(I.squeeze, h.squeeze, h.squeezeDown) ||
+            !boolean(I.menu, h.menu, h.menuDown))
+            return;
+        gi.action = I.stick;
+        XrActionStateVector2f sv{XR_TYPE_ACTION_STATE_VECTOR2F};
+        r = xrGetActionStateVector2f(session, &gi, &sv);
+        if (XR_FAILED(r)) return Fail("xrGetActionStateVector2f", r);
+        h.stick = sv.isActive ? sv.currentState : XrVector2f{0, 0};
+        XrActionStatePose ps{XR_TYPE_ACTION_STATE_POSE};
+        gi.action = I.aim;
+        r = xrGetActionStatePose(session, &gi, &ps);
+        if (XR_FAILED(r)) return Fail("xrGetActionStatePose", r);
+        h.aimValid = ps.isActive && LocateValid(h.aimSpace, local, t, h.aim);
+        ps = {XR_TYPE_ACTION_STATE_POSE};
+        gi.action = I.grip;
+        r = xrGetActionStatePose(session, &gi, &ps);
+        if (XR_FAILED(r)) return Fail("xrGetActionStatePose", r);
+        h.gripValid = ps.isActive && LocateValid(h.gripSpace, local, t, h.grip);
+    }
+    // the eyes, for the pointer layer
+    I.viewsValid = false;
+    if (g_config.showControllers) {
+        XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
+        li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+        li.displayTime = t;
+        li.space = local;
+        XrViewState vs{XR_TYPE_VIEW_STATE};
+        uint32_t n = 0;
+        I.views[0] = I.views[1] = {XR_TYPE_VIEW};
+        if (XR_SUCCEEDED(xrLocateViews(session, &li, &vs, 2, &n, I.views)) && n == 2 &&
+            (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) && (vs.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT))
+            I.viewsValid = true;
+    }
+}
+
+bool HeadPose(XrPosef& out)
+{
+    if (!I.headValid) return false;
+    out = I.head;
+    return true;
+}
+
+void BeginPanels()
+{
+    I.panels.clear();
+    I.hud = false;
+}
+
+void AddPanel(const Panel& p)
+{
+    if (I.enabled) I.panels.push_back(p);
+}
+
+void SetHudFrame(bool hud, const XrPosef& base, float pivotHeight)
+{
+    I.hud = hud;
+    I.hudBase = base;
+    I.hudPivot = pivotHeight;
+}
+
+void Interact(float dt)
+{
+    if (!I.enabled) return;
+    for (int h = 0; h < 2; h++) {
+        Hand& hd = I.hand[h];
+        hd.hit = -1;
+        hd.endHit = false;
+        if (!hd.aimValid) continue;
+        const XrVector3f o = hd.aim.position, d = AimDir(hd);
+        float t = 0;
+        hd.hit = HitPanels(o, d, t, hd.fx, hd.fy);
+        hd.hitPoint = Add(o, Mul(d, hd.hit >= 0 ? t : 1.5f));
+        hd.end = hd.hitPoint;
+        hd.endHit = hd.hit >= 0;
+        if (hd.selectDown) I.active = h;  // the trigger picks the hand that drives the cursor
+    }
+
+    UpdateGrab(dt);
+
+    // Who has the cursor: any cursor movement that is not ours (the mouse, or the game warping it)
+    // gives it to the mouse. The controller takes it again only once the mouse has been still for a
+    // second and the controller then turns 5 degrees from where it pointed, or at once when its
+    // trigger is pressed.
+    Hand& a = I.hand[I.active];
+    POINT cur;
+    const ULONGLONG now = GetTickCount64();
+    if (GetCursorPos(&cur)) {
+        const POINT expect = I.weSet ? I.lastSet : I.lastSeen;
+        // (we put it on exact pixels inside the client area: any other spot is not ours)
+        if (I.seen && (labs(cur.x - expect.x) > 1 || labs(cur.y - expect.y) > 1)) {
+            if (I.owned && g_config.debugLog) Log("controllers: the mouse moved the cursor, pointer paused");
+            I.owned = false;
+            I.weSet = false;
+            I.haveRef = false;
+            I.mouseTime = now;
+        }
+        I.lastSeen = cur;
+        I.seen = true;
+    }
+    if (!I.owned && a.aimValid) {
+        const XrVector3f d = AimDir(a);
+        if (!I.haveRef || now - I.mouseTime < 1000) {
+            I.ref = d;  // (while the mouse is in use: from where the controller points now)
+            I.haveRef = true;
+        }
+        if (a.selectDown || Dot(d, I.ref) < cosf(5.0f * kDeg)) {
+            I.owned = true;
+            I.lastFx = I.lastFy = -1;
+            if (g_config.debugLog) Log("controllers: %s hand has the cursor", I.active ? "right" : "left");
+        }
+    }
+
+    const bool usable = PointerUsable(true);
+    // the cursor follows the ray on a panel (not while a hand holds a HUD part)
+    const bool point = I.owned && usable && a.aimValid && a.hit >= 0 && I.grabHand < 0;
+    bool there = false;  // the cursor is at the ray's spot
+    if (point) {
+        there = fabsf(a.fx - I.lastFx) <= 1e-5f && fabsf(a.fy - I.lastFy) <= 1e-5f && I.weSet;
+        POINT s;
+        if (!there && PointerMove(a.fx, a.fy, s)) {
+            I.lastSet = s;
+            I.weSet = true;
+            I.lastFx = a.fx, I.lastFy = a.fy;
+            there = true;
+        }
+    }
+    // trigger: left button; squeeze on the menu screen: right button (on a HUD panel it moves it).
+    // Only with the cursor at the ray's spot; a button is let go when its hand lets go, loses
+    // tracking, the game window loses focus, or the mouse takes the cursor.
+    if (there && a.selectDown && I.leftHand < 0 && PointerButton(0, true)) I.leftHand = I.active;
+    if (there && a.squeezeDown && I.rightHand < 0 && I.panels[a.hit].part < 0 && PointerButton(1, true))
+        I.rightHand = I.active;
+    const bool focused = PointerUsable(false);
+    if (I.leftHand >= 0) {
+        const Hand& hd = I.hand[I.leftHand];
+        if ((!hd.select || !hd.aimValid || !focused || !I.owned) && PointerButton(0, false)) I.leftHand = -1;
+    }
+    if (I.rightHand >= 0) {
+        const Hand& hd = I.hand[I.rightHand];
+        if ((!hd.squeeze || !hd.aimValid || !focused || !I.owned) && PointerButton(1, false)) I.rightHand = -1;
+    }
+    // menu button: Esc (back in menus, the pause menu in the game)
+    for (const Hand& hd : I.hand)
+        if (hd.menuDown && PointerUsable(false)) PointerKey(0x01);
+}
+
+void Acquire(ID3D12Device* device, XrSession session, DXGI_FORMAT format, uint32_t recW, uint32_t recH)
+{
+    G.acquired = false;
+    if (!AnythingToDraw() || session != I.session || !device || !InitGpu(device, format) ||
+        !EnsureChain(session, format, recW, recH))
+        return;
+    if (!G.waitPending) {
+        XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+        if (XR_FAILED(xrAcquireSwapchainImage(G.chain, &ai, &G.index))) return;
+        G.waitPending = true;
+    }
+    XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wi.timeout = 2000000;  // 2 ms: never worth delaying the eyes for (tried again next frame)
+    XrResult r = xrWaitSwapchainImage(G.chain, &wi);
+    if (XR_FAILED(r) || r == XR_TIMEOUT_EXPIRED) return;
+    G.waitPending = false;
+    G.acquired = G.index < G.images.size();
+}
+
+XrCompositionLayerBaseHeader* Render(ID3D12CommandQueue* queue, XrSpace local)
+{
+    if (!G.acquired || !queue || !AnythingToDraw()) return nullptr;
+    const int a = G.allocIndex;
+    if (G.fence->GetCompletedValue() < G.allocFence[a]) return nullptr;  // (normally long done)
+    G.allocIndex = (a + 1) % 3;
+    if (FAILED(G.alloc[a]->Reset()) || FAILED(G.list->Reset(G.alloc[a], G.pso))) return nullptr;
+    ID3D12GraphicsCommandList* cl = G.list;
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv = G.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    rtv.ptr += (SIZE_T)G.index * G.rtvInc;
+    const float clear[4] = {0, 0, 0, 0};
+    cl->ClearRenderTargetView(rtv, clear, 0, nullptr);
+    cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    cl->SetGraphicsRootSignature(G.root);
+    cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    constexpr float kNear = 0.02f;
+    for (int e = 0; e < 2; e++) {
+        D3D12_VIEWPORT vp = {(float)(e * G.w), 0, (float)G.w, (float)G.h, 0, 1};
+        D3D12_RECT sc = {(LONG)(e * G.w), 0, (LONG)((e + 1) * G.w), (LONG)G.h};
+        cl->RSSetViewports(1, &vp);
+        cl->RSSetScissorRects(1, &sc);
+        const XrPosef inv = PoseInverse(I.views[e].pose);
+        const XrFovf& f = I.views[e].fov;
+        const float L = tanf(f.angleLeft), R = tanf(f.angleRight), U = tanf(f.angleUp), D = tanf(f.angleDown);
+        const float px = (R - L) / (float)G.w;  // tangent per pixel
+        auto clip = [&](XrVector3f v, float* o) {
+            o[0] = (2 * v.x + (R + L) * v.z) / (R - L);
+            o[1] = (2 * v.y + (U + D) * v.z) / (U - D);
+            o[2] = -v.z - kNear;
+            o[3] = -v.z;
+        };
+        auto draw = [&](const XrVector3f c[4], const float col[4], float kind, float fade) {
+            DrawConsts k{};
+            for (int i = 0; i < 4; i++) clip(c[i], k.p[i]);
+            std::copy(col, col + 4, k.col);
+            k.prm[0] = kind;
+            k.prm[1] = fade;
+            cl->SetGraphicsRoot32BitConstants(0, kConsts, &k, 0);
+            cl->DrawInstanced(4, 1, 0, 0);
+        };
+        // a bar from a to b (local space), at least ~1.5 px wide
+        auto bar = [&](XrVector3f a0, XrVector3f b0, float width, const float col[4], float fade) {
+            const XrVector3f va = PoseApply(inv, a0), vb = PoseApply(inv, b0);
+            if (va.z > -kNear && vb.z > -kNear) return;
+            XrVector3f side = Cross(Sub(vb, va), Mul(Add(va, vb), 0.5f));
+            const float sl = Len(side);
+            if (sl < 1e-9f) return;
+            side = Mul(side, 1.0f / sl);
+            const float wa = std::max(width, -va.z * px * 1.5f) * 0.5f, wb = std::max(width, -vb.z * px * 1.5f) * 0.5f;
+            const XrVector3f c[4] = {Sub(va, Mul(side, wa)), Add(va, Mul(side, wa)), Sub(vb, Mul(side, wb)),
+                                     Add(vb, Mul(side, wb))};
+            draw(c, col, 0, fade);
+        };
+        // a disc facing the eye
+        auto dot = [&](XrVector3f p0, float radius, const float col[4]) {
+            const XrVector3f v = PoseApply(inv, p0);
+            if (v.z > -kNear) return;
+            const float r = std::max(radius, -v.z * px * 2.5f);
+            const XrVector3f c[4] = {{v.x - r, v.y + r, v.z}, {v.x + r, v.y + r, v.z}, {v.x - r, v.y - r, v.z},
+                                     {v.x + r, v.y - r, v.z}};
+            draw(c, col, 1, 0);
+        };
+        for (int h = 0; h < 2; h++) {
+            const Hand& hd = I.hand[h];
+            const bool active = h == I.active || I.grabHand == h;
+            if (hd.gripValid) {
+                // the controller: a short bar through the grip, along the hand
+                const float body[4] = {0.78f, 0.82f, 0.88f, 0.9f};
+                const XrVector3f z = QRot(hd.grip.orientation, {0, 0, 1});
+                bar(Add(hd.grip.position, Mul(z, 0.07f)), Sub(hd.grip.position, Mul(z, 0.05f)), 0.028f, body, 0);
+            }
+            if (!hd.aimValid) continue;
+            const float ray[4] = {0.35f, 0.78f, 1.0f, active ? 0.85f : 0.35f};
+            bar(hd.aim.position, hd.end, 0.003f, ray, hd.endHit ? 0.0f : 1.0f);
+            if (hd.endHit) {
+                const float spot[4] = {1.0f, 1.0f, 1.0f, active ? 0.95f : 0.5f};
+                dot(hd.end, 0.006f, spot);
+            }
+        }
+    }
+    if (FAILED(cl->Close())) return nullptr;
+    ID3D12CommandList* lists[] = {cl};
+    queue->ExecuteCommandLists(1, lists);
+    G.allocFence[a] = ++G.fenceValue;
+    queue->Signal(G.fence, G.allocFence[a]);
+
+    for (int e = 0; e < 2; e++) {
+        G.pv[e] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
+        G.pv[e].pose = I.views[e].pose;
+        G.pv[e].fov = I.views[e].fov;
+        G.pv[e].subImage.swapchain = G.chain;
+        G.pv[e].subImage.imageRect = {{(int32_t)(e * G.w), 0}, {(int32_t)G.w, (int32_t)G.h}};
+    }
+    G.layer = {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    G.layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    G.layer.space = local;
+    G.layer.viewCount = 2;
+    G.layer.views = G.pv;
+    return (XrCompositionLayerBaseHeader*)&G.layer;
+}
+
+void Release()
+{
+    if (!G.acquired) return;
+    XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    xrReleaseSwapchainImage(G.chain, &ri);
+    G.acquired = false;
+}
+
+} // namespace ctl

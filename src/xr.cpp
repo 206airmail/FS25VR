@@ -10,6 +10,7 @@
 #include "xr.h"
 #include "blit.h"
 #include "config.h"
+#include "controllers.h"
 #include "display.h"
 #include "log.h"
 #include "profile.h"
@@ -943,6 +944,7 @@ void DestroySwapchains()
 void DestroySession()
 {
     DestroySwapchains();
+    ctl::ShutdownSession();  // its swapchain, action spaces and action set (the GPU drained above)
     if (S.local) xrDestroySpace(S.local), S.local = XR_NULL_HANDLE;
     if (S.view) xrDestroySpace(S.view), S.view = XR_NULL_HANDLE;
     if (S.session) xrDestroySession(S.session), S.session = XR_NULL_HANDLE;
@@ -1012,6 +1014,7 @@ void ReleaseGpuObjects()
         if (p) p->Release();
         p = nullptr;
     };
+    ctl::ReleaseGpu();
     for (auto*& a : S.alloc) drop(a);
     drop(S.cl);
     drop(S.fence);
@@ -1266,6 +1269,7 @@ bool InitSession()
     }
     snprintf(S.status, sizeof(S.status), "session created, waiting for headset");
     Log("OpenXR session created (swapchain format %d)", S.chainFormat);
+    ctl::InitSession(S.instance, S.session, S.async);  // (a failure is logged: no controllers then)
     return true;
 }
 
@@ -1472,6 +1476,7 @@ void PollEvents()
                     snprintf(S.status, sizeof(S.status), "running");
                 }
             } else if (e->state == XR_SESSION_STATE_STOPPING) {
+                ctl::CancelInput();  // no frames, so no controller input, until it runs again
                 if (S.frameBegun) {
                     XrFrameEndInfo fe{XR_TYPE_FRAME_END_INFO};
                     fe.displayTime = S.predictedTime;
@@ -1499,6 +1504,9 @@ void PollEvents()
             break;
         case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING:
             S.recenterPending = true;
+            break;
+        case XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED:
+            ctl::OnProfileChanged(S.session);
             break;
         default:
             break;
@@ -2445,6 +2453,7 @@ struct HudPanelQuad {
     XrRect2Di   rect;   // in the HUD swapchain
     float       angle;  // a cylinder segment's central angle (radius hudDistance)
     bool        cylinder;
+    int         part;   // the HUD part whose placement it uses
 };
 constexpr int kMaxHudQuads = 1 + kMaxHudParts;  // the centre panel + the parts
 
@@ -2491,6 +2500,7 @@ int BuildHudPanels(UINT w, UINT h, const HudRects& rects, bool curved, HudPanelQ
         const float cx = (px - (float)w * 0.5f) * m;
         const float cy = ((float)h * 0.5f - py) * m;
         HudPanelQuad& o = out[n++];
+        o.part = id;
         o.size = {(float)(r.x1 - r.x0) * m * scale, (float)(r.y1 - r.y0) * m * scale};
         o.rect = {{r.x0, srcY + r.y0}, {r.x1 - r.x0, r.y1 - r.y0}};
         o.angle = 0;
@@ -2560,6 +2570,8 @@ void CompositorFrame()
         return;
     }
     LARGE_INTEGER b1 = Now();
+    // the controllers' actions and poses at this frame's display time (their own state, no lock)
+    ctl::Sync(session, local, view, fs.predictedDisplayTime);
     XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
     bool recentred = wantRecenter && XR_SUCCEEDED(xrLocateSpace(view, local, fs.predictedDisplayTime, &loc)) &&
                      (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
@@ -2576,10 +2588,14 @@ void CompositorFrame()
     bool copy[kChains] = {false, false, false, false};
     ID3D12Device* device;
     int64_t tick;
+    DXGI_FORMAT chainFormat;
+    uint32_t recW, recH;
     {
         std::lock_guard<std::recursive_mutex> lock(S.mtx);
         S.compUsingChains = true;
         device = S.device;  // changes only with this thread stopped
+        chainFormat = S.chainFormat;
+        recW = S.recW, recH = S.recH;
         tick = AdvanceTick(fs.predictedDisplayTime, w1);
         const bool pair = PickPair(tick) >= 0;
         for (int i = 0; i < 2; i++) copy[i] = pair && chains[i]->handle && chains[i]->staging[kSets - 1];
@@ -2600,6 +2616,7 @@ void CompositorFrame()
     if (copy[0] != copy[1])
         for (int e = 0; e < 2; e++)
             if (copy[e]) HoldImage(*chains[e], idx[e]), copy[e] = false;
+    ctl::Acquire(device, session, chainFormat, recW, recH);  // the controllers' layer image, if any is drawn
     // the GPU wait for the copy's command allocator, before taking the lock in step 3
     const bool canRecord = (copy[0] || copy[1] || copy[2] || copy[3]) && PrepareStagingCopies(device);
     LARGE_INTEGER a1 = Now();
@@ -2615,7 +2632,7 @@ void CompositorFrame()
     for (XrCompositionLayerQuad& q : hudQuads) q = {XR_TYPE_COMPOSITION_LAYER_QUAD};
     XrCompositionLayerCylinderKHR hudCyls[kMaxHudQuads];
     for (XrCompositionLayerCylinderKHR& c : hudCyls) c = {XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
-    XrCompositionLayerBaseHeader* layers[1 + kMaxHudQuads];
+    XrCompositionLayerBaseHeader* layers[1 + kMaxHudQuads + 1];  // eyes or menu, HUD panels, controllers
     uint32_t layerCount = 0;
     uint64_t gen;
     int copied = 0;
@@ -2626,6 +2643,7 @@ void CompositorFrame()
         // the other staging textures) or started drawing over the one picked then; it is read
         // together with its poses here under the lock
         const int ps = PickPair(tick);
+        ctl::BeginPanels();  // the panels submitted below, for the controllers' rays
         // the HUD texture picked again too: the game may have started drawing over it since step 1
         const int hs = PickHudSet();
         bool record[kChains] = {copy[0] && ps >= 0, copy[1] && ps >= 0, copy[2], copy[3] && hs >= 0};
@@ -2723,7 +2741,30 @@ void CompositorFrame()
                     // copy is never left without its panel.)
                     HudPanelQuad panels[kMaxHudQuads];
                     const int n = std::min(BuildHudPanels(S.hud.w, S.hudImageH, S.hudShownRects, CurvedPanels(), panels),
-                                           (int)S.maxLayers - (int)layerCount);
+                                           (int)S.maxLayers - (int)layerCount - ctl::LayersReserved(S.maxLayers));
+                    // the controllers point at them in local space (on the head: from the head pose)
+                    XrPosef headPose;
+                    const bool panelsKnown = !follow || ctl::HeadPose(headPose);
+                    const XrPosef hudBase = follow && panelsKnown ? headPose : base;
+                    ctl::SetHudFrame(panelsKnown, hudBase, g_config.hudHeight);
+                    for (int i = 0; panelsKnown && i < n; i++) {
+                        const XrRect2Di& rc = panels[i].rect;
+                        ctl::Panel cp;
+                        cp.pose = PoseCompose(hudBase, panels[i].pose);
+                        cp.w = panels[i].size.width;
+                        cp.h = panels[i].size.height;
+                        cp.cylinder = panels[i].cylinder;
+                        cp.radius = g_config.hudDistance;
+                        cp.angle = panels[i].angle;
+                        cp.aspect = (float)rc.extent.width / (float)std::max(rc.extent.height, 1);
+                        cp.part = panels[i].part;
+                        cp.centre = S.hudShownRects.split && i == 0;
+                        cp.u0 = (float)rc.offset.x / (float)S.hud.w;
+                        cp.v0 = (float)(rc.offset.y % (int32_t)S.hudImageH) / (float)S.hudImageH;
+                        cp.u1 = cp.u0 + (float)rc.extent.width / (float)S.hud.w;
+                        cp.v1 = cp.v0 + (float)rc.extent.height / (float)S.hudImageH;
+                        ctl::AddPanel(cp);
+                    }
                     for (int i = 0; i < n; i++) {
                         if (panels[i].cylinder) {  // a cylinder segment: same space and pose as a quad
                             XrCompositionLayerCylinderKHR& c = hudCyls[i];
@@ -2752,8 +2793,30 @@ void CompositorFrame()
                 }
             } else if (!S.showStereo && S.quadValid && S.quad.handle) {
                 layers[layerCount++] = MenuLayer(local, quad, cyl);
+                ctl::Panel cp;  // the whole game window, as submitted
+                if (layers[layerCount - 1]->type == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR) {
+                    cp.pose = cyl.pose;
+                    cp.cylinder = true;
+                    cp.radius = cyl.radius;
+                    cp.angle = cyl.centralAngle;
+                    cp.aspect = cyl.aspectRatio;
+                } else {
+                    cp.pose = quad.pose;
+                    cp.w = quad.size.width;
+                    cp.h = quad.size.height;
+                }
+                ctl::AddPanel(cp);
             }
         }
+    }
+
+    // the controllers: pointing (cursor, clicks, HUD part moves; no lock held), then their layer,
+    // drawn last over every panel
+    ctl::Interact(std::clamp((float)fs.predictedDisplayPeriod * 1e-9f, 0.001f, 0.05f));
+    {
+        std::lock_guard<std::recursive_mutex> lock(S.mtx);
+        if ((S.shouldRender || g_config.forceRender) && layerCount < S.maxLayers)
+            if (XrCompositionLayerBaseHeader* l = ctl::Render(S.cQueue, local)) layers[layerCount++] = l;
     }
 
     // 4. hand the images back (the runtime waits on the queue for the copies) and end the frame
@@ -2764,6 +2827,7 @@ void CompositorFrame()
         } else if (copy[i]) {
             HoldImage(*chains[i], idx[i]);  // nothing recorded: keep showing the previous image
         }
+    ctl::Release();
     XrFrameEndInfo fe{XR_TYPE_FRAME_END_INFO};
     fe.displayTime = fs.predictedDisplayTime;
     fe.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
@@ -3259,8 +3323,9 @@ HudRects UpdateHudParts()
     for (int i = 0; i < ng;)
         if (area(g[i]) > kHudMaxArea) g[i] = g[--ng];
         else i++;
-    // the layer limit: the projection layer, the centre panel and the parts (largest first)
-    const int limit = std::clamp((int)S.maxLayers - 2, 0, kMaxHudParts);
+    // the layer limit: the projection layer, the centre panel, the parts (largest first) and the
+    // controllers' layer
+    const int limit = std::clamp((int)S.maxLayers - 2 - ctl::LayersReserved(S.maxLayers), 0, kMaxHudParts);
     if (ng > limit) {
         std::sort(g, g + ng, [&](const Group& a, const Group& b) { return area(a) > area(b); });
         ng = limit;
@@ -3440,12 +3505,12 @@ bool SetHudPlacement(int id, float yaw, float pitch, float scale)
 
 bool SaveHudLayout()
 {
-    std::vector<HudLayoutEntry> entries;
-    {
-        std::lock_guard<std::recursive_mutex> lock(S.mtx);
-        LoadHudRegistry();
-        entries = S.hudLayout;
-    }
+    // Snapshot and write under the one lock: saves from the main thread (settings screen, reset) and
+    // the compositor (a controller letting go of a HUD part) never overlap or land out of order.
+    // A small file, written rarely.
+    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    LoadHudRegistry();
+    const std::vector<HudLayoutEntry> entries = S.hudLayout;
     const bool ok = WriteHudLayout(entries);
     if (ok)
         Log("HUD layout saved (%zu panel placement%s)", entries.size(), entries.size() == 1 ? "" : "s");
