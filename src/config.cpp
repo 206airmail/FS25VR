@@ -29,7 +29,7 @@ void LoadConfig()
     g_config.menuDistance = ReadFloat(f, L"menuDistance", 2.0f);
     g_config.menuWidth    = ReadFloat(f, L"menuWidth", 2.6f);
     g_config.hudLayer     = ReadInt(f, L"hudLayer", 1) != 0;
-    g_config.hudFollow    = std::clamp(ReadInt(f, L"hudFollow", 2), 0, 2);
+    g_config.hudFollow    = std::clamp(ReadInt(f, L"hudFollow", 0), 0, 2);
     g_config.hudFollowAngle = std::clamp(ReadFloat(f, L"hudFollowAngle", 40.0f), 5.0f, 170.0f);
     g_config.hudDistance  = std::clamp(ReadFloat(f, L"hudDistance", 1.2f), 0.2f, 20.0f);
     g_config.hudWidth     = std::clamp(ReadFloat(f, L"hudWidth", 1.4f), 0.1f, 40.0f);

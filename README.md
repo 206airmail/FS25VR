@@ -10,7 +10,7 @@ fs25vr turns Farming Simulator 25 into a real VR game through OpenXR. It works w
 - **Smooth headset pacing.** The headset runs at its own refresh rate on a separate thread, so the game never waits for it. Each eye's image is shown with the exact head pose it was rendered from.
 - **Synchronised eyes.** The simulation holds still between the left and right image of a pair, so moving vehicles and turning stay solid.
 - **Comfortable menus.** Menus, the map and the shop appear on a flat screen in front of you, with a visible mouse pointer.
-- **HUD on its own panel in VR** (both-eye rendering: in front of you, turns after you when you look far away; otherwise hidden, F10 toggles). Your desktop window stays usable and can be larger than your monitor.
+- **HUD on its own panel in VR** (both-eye rendering: fixed in front of you, F8 recentres it; `hudFollow` can make it follow your head; otherwise hidden, F10 toggles). Your desktop window stays usable and can be larger than your monitor.
 
 ## Requirements
 
