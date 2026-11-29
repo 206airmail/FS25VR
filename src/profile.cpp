@@ -197,6 +197,11 @@ void Disable()
     Log("profiler: off for the rest of the session (the game changed its D3D12 queue)");
 }
 
+void MarkOurs(bool on)
+{
+    t_ours = on;
+}
+
 void HookQueue(ID3D12CommandQueue* queue)
 {
     if (!g_config.profile || o_ECL) return;

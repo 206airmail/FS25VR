@@ -1,6 +1,7 @@
 #include "foveation.h"
 #include "config.h"
 #include "log.h"
+#include "profile.h"
 #include "upscaler.h"
 
 #include <windows.h>
@@ -92,9 +93,12 @@ void Stop(const char* why)
 }
 
 // Log-once filter: true the first time a key is seen. Lock-free once seen; at most 64 keys.
-std::atomic<uint64_t> g_seenKey[64];
-std::atomic<int>      g_seenN{0};
-std::mutex            g_seenMtx;
+struct SeenSet {
+    std::atomic<uint64_t> key[64];
+    std::atomic<int>      n{0};
+    std::mutex            mtx;
+};
+SeenSet g_seen, g_seenTargets;  // (the targets' diagnostic lines have a budget of their own)
 
 template <class... T>
 uint64_t Key(T... v)
@@ -104,19 +108,19 @@ uint64_t Key(T... v)
     return h | 1;
 }
 
-bool FirstTime(uint64_t key)
+bool FirstTime(uint64_t key, SeenSet& set = g_seen)
 {
-    int n = g_seenN.load(std::memory_order_acquire);
+    int n = set.n.load(std::memory_order_acquire);
     for (int i = 0; i < n; i++)
-        if (g_seenKey[i].load(std::memory_order_relaxed) == key) return false;
-    if (n == (int)std::size(g_seenKey)) return false;
-    std::lock_guard<std::mutex> lock(g_seenMtx);
-    n = g_seenN.load(std::memory_order_relaxed);
+        if (set.key[i].load(std::memory_order_relaxed) == key) return false;
+    if (n == (int)std::size(set.key)) return false;
+    std::lock_guard<std::mutex> lock(set.mtx);
+    n = set.n.load(std::memory_order_relaxed);
     for (int i = 0; i < n; i++)
-        if (g_seenKey[i].load(std::memory_order_relaxed) == key) return false;
-    if (n == (int)std::size(g_seenKey)) return false;
-    g_seenKey[n].store(key, std::memory_order_relaxed);
-    g_seenN.store(n + 1, std::memory_order_release);
+        if (set.key[i].load(std::memory_order_relaxed) == key) return false;
+    if (n == (int)std::size(set.key)) return false;
+    set.key[n].store(key, std::memory_order_relaxed);
+    set.n.store(n + 1, std::memory_order_release);
     return true;
 }
 
@@ -364,6 +368,10 @@ Image* FindImage(UINT w, UINT h)
 bool SmallerInUse(const Image* im, uint32_t now)
 {
     if (!g_upscaler.load(std::memory_order_relaxed)) return false;
+    // only a size about the output's (eye image) width is that side: another size bigger than the
+    // input may be the real input
+    const UINT eyeW = g_eyeW.load(std::memory_order_relaxed);
+    if (!eyeW || im->w * 100 < eyeW * 95 || im->w * 100 > eyeW * 105) return false;
     for (auto& slot : g_img) {
         const Image* o = slot.load(std::memory_order_acquire);
         if (!o || o == im || (uint64_t)o->w * o->h >= (uint64_t)im->w * im->h) continue;
@@ -408,6 +416,10 @@ size_t ListSlot(const void* p)
     return (size_t)x & (kLists - 1);
 }
 
+// A slot being claimed holds this key (not a list's): skipped by FindList and AddList until the
+// entry's stamp is fresh and the list's key goes in.
+ID3D12GraphicsCommandList* const kClaiming = (ID3D12GraphicsCommandList*)(uintptr_t)1;
+
 ListState* FindList(const void* cl)
 {
     const size_t h = ListSlot(cl);
@@ -420,7 +432,7 @@ ListState* FindList(const void* cl)
     return nullptr;
 }
 
-ListState* Claim(ListState& s, uint32_t now)
+ListState* Claim(ListState& s, uint32_t now, ID3D12GraphicsCommandList* cl)
 {
     s.stamp.store(now, std::memory_order_relaxed);
     s.used.store(false, std::memory_order_relaxed);
@@ -428,6 +440,7 @@ ListState* Claim(ListState& s, uint32_t now)
     s.tw = s.th = 0;
     s.applied = s.vpKnown = s.vpSame = s.pending = false;
     s.vn = 0;
+    s.key.store(cl, std::memory_order_release);  // (from the claiming key: now it is a list's entry)
     return &s;
 }
 
@@ -442,8 +455,9 @@ ListState* AddList(ID3D12GraphicsCommandList* cl)
             ListState& s = g_lists[(h + i) & (kLists - 1)];
             ID3D12GraphicsCommandList* k = s.key.load(std::memory_order_acquire);
             if (k == cl) return &s;
+            if (k == kClaiming) continue;
             if (!k) {
-                if (s.key.compare_exchange_strong(k, cl, std::memory_order_acq_rel)) return Claim(s, now);
+                if (s.key.compare_exchange_strong(k, kClaiming, std::memory_order_acq_rel)) return Claim(s, now, cl);
                 raced = true;  // another list took it: look again
                 break;
             }
@@ -453,8 +467,8 @@ ListState* AddList(ID3D12GraphicsCommandList* cl)
         if (stale) {
             ID3D12GraphicsCommandList* k = stale->key.load(std::memory_order_acquire);
             if (now - stale->stamp.load(std::memory_order_relaxed) > kRetireFrames &&
-                stale->key.compare_exchange_strong(k, cl, std::memory_order_acq_rel))
-                return Claim(*stale, now);
+                k != kClaiming && stale->key.compare_exchange_strong(k, kClaiming, std::memory_order_acq_rel))
+                return Claim(*stale, now, cl);
             continue;
         }
         break;
@@ -471,9 +485,8 @@ bool Covers(const ListState& s)
 }
 
 // Our own rate calls go to the original functions: the hooked ones watch for the game's.
-void SetImage(ID3D12GraphicsCommandList* cl, ListState& s)
+void SetImage(ID3D12GraphicsCommandList* cl, ListState& s, Image* im)
 {
-    Image* im = s.cand;
     const int j = im->cur.load(std::memory_order_acquire);
     if (j < 0) return;
     auto* cl5 = reinterpret_cast<ID3D12GraphicsCommandList5*>(cl);  // (same object and vtable: checked at install)
@@ -502,14 +515,14 @@ void ClearImage(ID3D12GraphicsCommandList* cl, ListState& s)
 
 // The rate image goes on while the bound scene pass's viewport covers its target. A pass bound with
 // a viewport that does not is logged at the list's next bind if no covering viewport came between.
-void Decide(ID3D12GraphicsCommandList* cl, ListState& s, bool fromBind)
+void Decide(ID3D12GraphicsCommandList* cl, ListState& s, Image* im, bool fromBind)
 {
-    if (s.cand && g_on.load(std::memory_order_relaxed) && Covers(s)) {
-        SetImage(cl, s);
+    if (im && g_on.load(std::memory_order_relaxed) && Covers(s)) {
+        SetImage(cl, s, im);
         s.pending = false;
     } else {
         ClearImage(cl, s);
-        if (fromBind) s.pending = s.cand && s.vpKnown;
+        if (fromBind) s.pending = im && s.vpKnown;
     }
 }
 
@@ -550,7 +563,7 @@ bool IsBackbuffer(ID3D12Resource* r)
 // why: nullptr = foveated, else why a colour target with a same-size depth buffer stays at full rate
 void NoteTarget(const View& rt, const View& ds, UINT n, const char* why)
 {
-    if (!FirstTime(Key(why ? 1 : 0, rt.w, rt.h, n, rt.fmt, ds.fmt, (uintptr_t)why))) return;
+    if (!FirstTime(Key(why ? 1 : 0, rt.w, rt.h, n, rt.fmt, ds.fmt, (uintptr_t)why), g_seenTargets)) return;
     if (!why)
         Log("foveation: shading-rate image applied to %ux%u scene targets (%u colour target%s, format %d, depth format %d)",
             rt.w, rt.h, n, n == 1 ? "" : "s", (int)rt.fmt, (int)ds.fmt);
@@ -625,7 +638,11 @@ Image* SceneImage(const D3D12_CPU_DESCRIPTOR_HANDLE* rt0, UINT n, const D3D12_CP
 // After the game's bind: sets the rate image for a scene pass, resets it on a list that had one.
 void Bind(ID3D12GraphicsCommandList* cl, const D3D12_CPU_DESCRIPTOR_HANDLE* rt0, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* dsv)
 {
-    if (g_stopped.load(std::memory_order_relaxed)) return;
+    if (g_stopped.load(std::memory_order_relaxed)) {  // hands off, but a list that has our image loses it
+        if (g_applied.load(std::memory_order_relaxed))
+            if (ListState* s = FindList(cl)) s->cand = nullptr, ClearImage(cl, *s);
+        return;
+    }
     const bool on = g_on.load(std::memory_order_acquire);
     if (!on && !g_applied.load(std::memory_order_relaxed)) return;
     UINT w = 0, h = 0;
@@ -646,11 +663,14 @@ void Bind(ID3D12GraphicsCommandList* cl, const D3D12_CPU_DESCRIPTOR_HANDLE* rt0,
         if (t_vpList == cl) s->vpKnown = t_vn != 0, s->vpSame = t_vpSame, s->vn = t_vn, s->vp = t_vp;
     } else {
         const uint32_t now = g_frameNo.load(std::memory_order_relaxed);
-        if (s->stamp.load(std::memory_order_relaxed) != now) s->stamp.store(now, std::memory_order_relaxed);
+        if (s->stamp.load(std::memory_order_relaxed) != now) {
+            s->stamp.store(now, std::memory_order_relaxed);
+            s->used.store(false, std::memory_order_relaxed);  // (a flag from an earlier frame's recording)
+        }
         LogPending(*s);
     }
     s->cand = im, s->tw = w, s->th = h;
-    Decide(cl, *s, true);
+    Decide(cl, *s, im, true);
     if (s->applied) g_passes.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -681,7 +701,11 @@ void STDMETHODCALLTYPE Hook_BeginRenderPass(ID3D12GraphicsCommandList4* self, UI
 void STDMETHODCALLTYPE Hook_RSSetViewports(ID3D12GraphicsCommandList* self, UINT n, const D3D12_VIEWPORT* vps)
 {
     o_RSSetViewports(self, n, vps);
-    if (g_stopped.load(std::memory_order_relaxed)) return;
+    if (g_stopped.load(std::memory_order_relaxed)) {
+        if (g_applied.load(std::memory_order_relaxed))
+            if (ListState* s = FindList(self)) s->cand = nullptr, ClearImage(self, *s);
+        return;
+    }
     if (!g_on.load(std::memory_order_relaxed) && !g_applied.load(std::memory_order_relaxed)) return;
     const bool known = n && vps;
     bool same = known;
@@ -694,7 +718,7 @@ void STDMETHODCALLTYPE Hook_RSSetViewports(ID3D12GraphicsCommandList* self, UINT
     }
     s->vpKnown = known, s->vpSame = same, s->vn = known ? n : 0;
     if (known) s->vp = vps[0];
-    if (s->cand) Decide(self, *s, false);
+    if (Image* im = s->cand) Decide(self, *s, im, false);
 }
 
 // The game's own variable rate shading: left to the game (our calls go to the originals).
@@ -703,14 +727,19 @@ void STDMETHODCALLTYPE Hook_RSSetShadingRate(ID3D12GraphicsCommandList5* self, D
 {
     o_RSSetShadingRate(self, rate, comb);
     if (rate != D3D12_SHADING_RATE_1X1 ||
-        (comb && (comb[0] != D3D12_SHADING_RATE_COMBINER_PASSTHROUGH || comb[1] != D3D12_SHADING_RATE_COMBINER_PASSTHROUGH)))
+        (comb && (comb[0] != D3D12_SHADING_RATE_COMBINER_PASSTHROUGH || comb[1] != D3D12_SHADING_RATE_COMBINER_PASSTHROUGH))) {
+        if (ListState* s = FindList(self)) s->applied = false;  // (the game owns this list's rates now: no clearing)
         Stop("the game sets variable rate shading itself (RSSetShadingRate)");
+    }
 }
 
 void STDMETHODCALLTYPE Hook_RSSetShadingRateImage(ID3D12GraphicsCommandList5* self, ID3D12Resource* image)
 {
     o_RSSetShadingRateImage(self, image);
-    if (image) Stop("the game sets a shading-rate image itself (RSSetShadingRateImage)");
+    if (image) {
+        if (ListState* s = FindList(self)) s->applied = false;
+        Stop("the game sets a shading-rate image itself (RSSetShadingRateImage)");
+    }
 }
 
 // The rate images are written on the swap chain's queue, ordered with the scene passes there; a
@@ -722,7 +751,7 @@ void STDMETHODCALLTYPE Hook_ExecuteCommandLists(ID3D12CommandQueue* self, UINT n
         for (UINT i = 0; i < n; i++) {
             ListState* s = lists[i] ? FindList(lists[i]) : nullptr;  // (the same object pointer as its graphics list)
             if (s && s->used.load(std::memory_order_relaxed) && s->used.exchange(false, std::memory_order_relaxed) &&
-                self != main) {
+                self != main && lists[i]->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
                 Stop("a command list with a scene pass ran on another queue than the swap chain's (the rate images are "
                      "written on that one)");
                 break;
@@ -761,6 +790,7 @@ bool                       g_extraRates = false;
 bool                       g_checked = false;      // OnSwapChainCreated ran once
 bool                       g_installed = false;    // hooks in place
 bool                       g_failed = false;       // off for the rest of the run
+bool                       g_unsupportedNoted = false;  // (the "no tier 2" line was logged)
 bool                       g_unsupported = false;  // the GPU cannot (a restart would not help)
 int                        g_startMode = 0;        // foveation at the first swap chain
 bool                       g_restartNoted = false;
@@ -954,7 +984,9 @@ void Update(const float cu[2], const float cv[2])
     // On the game queue after this frame's work, before the next frame's: passes recorded from
     // now on bind the new texture and run after the copy (queue order).
     ID3D12CommandList* lists[] = {g_list};
+    prof::MarkOurs(true);  // (not the game's work: no GPU start timestamp before it)
     g_queue->ExecuteCommandLists(1, lists);
+    prof::MarkOurs(false);
     g_allocFence[k] = g_fenceValue + 1;
     g_ringIndex = (k + 1) % kRing;
     for (int i = 0; i < nPub; i++) {
@@ -1036,9 +1068,11 @@ void OnSwapChainCreated(ID3D12Device* device, ID3D12CommandQueue* queue)
         (int)o6.VariableShadingRateTier, o6.ShadingRateImageTileSize, o6.AdditionalShadingRatesSupported ? "yes" : "no");
     if (o6.VariableShadingRateTier < D3D12_VARIABLE_SHADING_RATE_TIER_2 || !o6.ShadingRateImageTileSize) {
         g_unsupported = true;
-        if (g_config.foveation)
+        if (g_config.foveation) {
+            g_unsupportedNoted = true;
             Log("foveation: off: needs variable rate shading tier 2 (a shading-rate image), the GPU or driver has tier %d",
                 (int)o6.VariableShadingRateTier);
+        }
         return;
     }
     if (!g_config.foveation) {
@@ -1142,6 +1176,10 @@ void OnPresent(IDXGISwapChain* swap, const FovFrame& f)
 {
     if (g_installed && !g_failed && g_stopped.load(std::memory_order_relaxed)) g_failed = true;
     if (!g_installed || g_failed) {
+        if (g_unsupported && g_config.foveation && !g_unsupportedNoted) {
+            g_unsupportedNoted = true;
+            Log("foveation: not available: the GPU has no variable rate shading tier 2 (a shading-rate image)");
+        }
         if (g_checked && !g_installed && !g_failed && !g_unsupported && g_config.foveation && !g_restartNoted) {
             g_restartNoted = true;
             Log("foveation: turned on while the game runs; it starts with the next game start (rendering is hooked at startup)");
