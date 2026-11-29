@@ -223,7 +223,7 @@ struct State {
     // 0 flat, 1 VR; any thread), applied at the next Present (ApplyVrMode). vrOff: flat, no session
     // is created (startInVr=0 starts so). exitAt: when our xrRequestExitSession went out (0: none).
     std::atomic<int> vrWant{-1};
-    bool           vrOff = false;
+    std::atomic<bool> vrOff{false};  // atomic: the compositor reads it (no Interact while flat)
     bool           vrOffInit = false;
     LARGE_INTEGER  exitAt{};
 
@@ -2355,7 +2355,7 @@ bool EndSessionNow(std::unique_lock<std::recursive_mutex>& lock, const char* why
     DestroySession();
     snprintf(S.status, sizeof(S.status), S.vrOff ? "off (flat screen)" : "session ended");
     if (!S.vrOff) S.nextInitAttempt = 0;
-    Log("VR mode: OpenXR session destroyed (%s)", why);
+    Log(S.fatal ? "VR mode: OpenXR session abandoned (%s); VR is off for this run" : "VR mode: OpenXR session destroyed (%s)", why);
     return true;
 }
 
@@ -2377,7 +2377,8 @@ void ApplyVrMode(std::unique_lock<std::recursive_mutex>& lock)
     const int want = S.vrWant.exchange(-1);
     if (want == 0 && !S.vrOff) {
         S.vrOff = true;
-        ctl::CancelInput();
+        // input is cancelled by the STOPPING handler (compositor thread) or EndSessionNow (compositor
+        // stopped); controller state belongs to the compositor, so not here
         Log("VR mode: switch to the flat screen requested");
         if (S.fatal) {
             // VR is already off for good; its objects may still be in use by a stuck thread or GPU
@@ -3317,7 +3318,10 @@ void CompositorFrame()
 
     // the controllers: pointing (cursor, clicks, HUD part moves; no lock held), then their layer,
     // drawn last over every panel
-    ctl::Interact(std::clamp((float)fs.predictedDisplayPeriod * 1e-9f, 0.001f, 0.05f));
+    // switching to the flat screen (also when VR is off for good): the session drains until STOPPING with no
+    // pointing, and nothing a controller holds stays pressed
+    if (S.vrOff) ctl::CancelInput();
+    else ctl::Interact(std::clamp((float)fs.predictedDisplayPeriod * 1e-9f, 0.001f, 0.05f));
     {
         std::lock_guard<std::recursive_mutex> lock(S.mtx);
         const uint32_t cap = std::min<uint32_t>(S.maxLayers, (uint32_t)(sizeof(layers) / sizeof(layers[0])));
