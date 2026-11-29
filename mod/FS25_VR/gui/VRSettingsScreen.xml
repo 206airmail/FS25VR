@@ -39,6 +39,12 @@
                     </MultiTextOption>
                     <Text profile="fs25_settingsMultiTextOptionTitle" id="label_menuSize" text="" />
                 </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_curvedPanels" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_curvedPanels" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_curvedPanels" text="" />
+                </Bitmap>
                 <Text profile="fs25_settingsSectionHeader" name="sectionHeader" id="header_hud" text="" />
                 <Bitmap profile="fs25_multiTextOptionContainer">
                     <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudLayer" onClick="onClickOption">

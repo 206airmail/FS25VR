@@ -26,6 +26,9 @@ struct Config {
     // panel, everything else on the centre panel. Each panel's placement: degrees right / up, turned
     // around the head from where it sits on the flat HUD panel (0, 0 = the flat layout).
     bool  hudSplit        = true;
+    // the menu screen and the HUD's centre panel (or single panel) curved around you, every point at
+    // its distance (cylinder layers, when the runtime has them); off or unsupported: flat panels
+    bool  curvedPanels    = true;
     float hudPanelYaw[5]   = {0, 0, 0, 0, 0};
     float hudPanelPitch[5] = {0, 0, 0, 0, 0};
     bool  fitWindow       = true;   // shrink a window taller than the screen, keep rendering at full size

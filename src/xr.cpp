@@ -162,6 +162,7 @@ struct State {
 
     XrInstance     instance = XR_NULL_HANDLE;
     XrVersion      apiVersion = 0;  // OpenXR core version the instance was created with
+    bool           hasCylinder = false;  // XR_KHR_composition_layer_cylinder enabled (curvedPanels)
     XrSystemId     system = XR_NULL_SYSTEM_ID;
     XrSession      session = XR_NULL_HANDLE;
     XrSpace        local = XR_NULL_HANDLE;
@@ -1084,14 +1085,43 @@ void ProcessSamples()
     }
 }
 
+// The runtime's instance extensions, logged once (without the XR_ prefix); true if `want` is one.
+bool LogInstanceExtensions(const char* want)
+{
+    static bool logged = false;
+    uint32_t n = 0;
+    if (XR_FAILED(xrEnumerateInstanceExtensionProperties(nullptr, 0, &n, nullptr)) || !n) return false;
+    std::vector<XrExtensionProperties> props(n, {XR_TYPE_EXTENSION_PROPERTIES});
+    if (XR_FAILED(xrEnumerateInstanceExtensionProperties(nullptr, n, &n, props.data()))) return false;
+    props.resize(n);
+    bool found = false;
+    std::string line;
+    for (const XrExtensionProperties& p : props) {
+        if (!strcmp(p.extensionName, want)) found = true;
+        if (logged) continue;
+        const char* name = strncmp(p.extensionName, "XR_", 3) ? p.extensionName : p.extensionName + 3;
+        if (line.size() + strlen(name) > 1800) {  // (the log's line buffer is 2 KB)
+            Log("OpenXR extensions:%s ...", line.c_str());
+            line.clear();
+        }
+        line += ' ';
+        line += name;
+    }
+    if (!logged) Log("OpenXR extensions (%u):%s", n, line.c_str());
+    logged = true;
+    return found;
+}
+
 bool InitInstance()
 {
-    const char* exts[] = {XR_KHR_D3D12_ENABLE_EXTENSION_NAME};
+    // the cylinder layer (curvedPanels) only when the runtime has it; quads otherwise
+    bool cylinder = LogInstanceExtensions(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
+    const char* exts[] = {XR_KHR_D3D12_ENABLE_EXTENSION_NAME, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME};
     XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
     strcpy(ci.applicationInfo.applicationName, "Farming Simulator 25 VR");
     ci.applicationInfo.applicationVersion = 1;
     strcpy(ci.applicationInfo.engineName, "GIANTS Engine 10 + fs25vr");
-    ci.enabledExtensionCount = 1;
+    ci.enabledExtensionCount = cylinder ? 2 : 1;
     ci.enabledExtensionNames = exts;
     // Ask for OpenXR 1.1; runtimes that only implement 1.0 reject it, so fall back to 1.0. Some
     // runtimes report that with another error than XR_ERROR_API_VERSION_UNSUPPORTED, so any
@@ -1106,9 +1136,23 @@ bool InitInstance()
         inst = XR_NULL_HANDLE;
         r = xrCreateInstance(&ci, &inst);
     }
+    // a runtime that lists the cylinder extension but refuses it: the same without it (flat panels)
+    if (XR_FAILED(r) && r != XR_ERROR_RUNTIME_UNAVAILABLE && cylinder) {
+        Log("OpenXR: creating the instance with the cylinder extension failed (%d), retrying without", (int)r);
+        cylinder = false;
+        ci.enabledExtensionCount = 1;
+        for (XrVersion v : {XR_API_VERSION_1_1, XR_API_VERSION_1_0}) {
+            ci.applicationInfo.apiVersion = v;
+            inst = XR_NULL_HANDLE;
+            r = xrCreateInstance(&ci, &inst);
+            if (XR_SUCCEEDED(r) || r == XR_ERROR_RUNTIME_UNAVAILABLE) break;
+        }
+    }
     XR_CHECK(r);
     S.instance = inst;
     S.apiVersion = ci.applicationInfo.apiVersion;
+    S.hasCylinder = cylinder;
+    if (!cylinder) Log("OpenXR: no cylinder layers (XR_KHR_composition_layer_cylinder), curvedPanels uses flat panels");
 
     XrInstanceProperties ip{XR_TYPE_INSTANCE_PROPERTIES};
     xrGetInstanceProperties(S.instance, &ip);
@@ -1418,6 +1462,7 @@ void PollEvents()
             xrDestroyInstance(S.instance);
             S.instance = XR_NULL_HANDLE;
             S.apiVersion = 0;
+            S.hasCylinder = false;
             S.nextInitAttempt = S.presentCount + 600;
             break;
         case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING:
@@ -2182,6 +2227,38 @@ void CopyFrame(IDXGISwapChain* swap)
     bb->Release();
 }
 
+// curvedPanels: cylinder layers when the runtime has them (S.hasCylinder), flat quads otherwise
+bool CurvedPanels() { return S.hasCylinder && g_config.curvedPanels; }
+
+// The menu screen in front of the recentred position: a flat quad menuDistance ahead, or
+// (curvedPanels) a cylinder of that radius around the recentred position, so every point is at that
+// distance. The cylinder spans menuSize degrees, like the flat panel; its height follows the image's
+// aspect at the same metres per pixel along the arc.
+XrCompositionLayerBaseHeader* MenuLayer(XrSpace local, XrCompositionLayerQuad& quad, XrCompositionLayerCylinderKHR& cyl)
+{
+    constexpr float kDeg = 3.14159265f / 180.0f;
+    const XrSwapchainSubImage sub{S.quad.handle, {{0, 0}, {(int32_t)S.quad.w, (int32_t)S.quad.h}}, 0};
+    if (CurvedPanels()) {
+        cyl = {XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
+        cyl.space = local;
+        cyl.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        cyl.subImage = sub;
+        cyl.pose = S.recenter;  // the cylinder's axis; its image is centred straight ahead (-z)
+        cyl.radius = g_config.menuDistance;
+        cyl.centralAngle = g_config.menuSize * kDeg;
+        cyl.aspectRatio = (float)S.quad.w / (float)S.quad.h;
+        return (XrCompositionLayerBaseHeader*)&cyl;
+    }
+    XrPosef offset{{0, 0, 0, 1}, {0, 0, -g_config.menuDistance}};
+    quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+    quad.space = local;
+    quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    quad.subImage = sub;
+    quad.pose = PoseCompose(S.recenter, offset);
+    quad.size = {g_config.menuWidth, g_config.menuWidth * (float)S.quad.h / (float)S.quad.w};
+    return (XrCompositionLayerBaseHeader*)&quad;
+}
+
 // Ends the current OpenXR frame with the newest images: both eyes (each with its own render pose)
 // while the game shows the 3D view, otherwise the flat menu screen.
 void SubmitFrame()
@@ -2191,6 +2268,7 @@ void SubmitFrame()
     XrCompositionLayerProjectionView pv[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
                                               {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
     XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
+    XrCompositionLayerCylinderKHR cyl{XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
     if (S.shouldRender || g_config.forceRender) {
         if (S.showStereo && S.eyeValid[0] && S.eyeValid[1]) {
             LARGE_INTEGER now = Now();
@@ -2205,14 +2283,7 @@ void SubmitFrame()
             proj.views = pv;
             layers.push_back((XrCompositionLayerBaseHeader*)&proj);
         } else if (!S.showStereo && S.quadValid && S.quad.handle) {
-            XrPosef offset{{0, 0, 0, 1}, {0, 0, -g_config.menuDistance}};
-            quad.space = S.local;
-            quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-            quad.subImage.swapchain = S.quad.handle;
-            quad.subImage.imageRect = {{0, 0}, {(int32_t)S.quad.w, (int32_t)S.quad.h}};
-            quad.pose = PoseCompose(S.recenter, offset);
-            quad.size = {g_config.menuWidth, g_config.menuWidth * (float)S.quad.h / (float)S.quad.w};
-            layers.push_back((XrCompositionLayerBaseHeader*)&quad);
+            layers.push_back(MenuLayer(S.local, quad, cyl));
         }
     }
     XrFrameEndInfo fe{XR_TYPE_FRAME_END_INFO};
@@ -2305,9 +2376,11 @@ int RecordStagingCopies(Chain* chains[kChains], const bool copy[kChains], const 
 // HUD panels (hudLayer): quads showing parts of the one HUD image. Poses are relative to the HUD's
 // base (the recentred position, its lazy-follow heading, or the head), sizes in metres.
 struct HudPanelQuad {
-    XrPosef     pose;
-    XrExtent2Df size;
-    XrRect2Di   rect;  // in the HUD image
+    XrPosef     pose;   // a cylinder's: its axis at the pivot, its image centred along -z
+    XrExtent2Df size;   // a cylinder's: arc length x height
+    XrRect2Di   rect;   // in the HUD image
+    float       angle;  // a cylinder segment's central angle (radius hudDistance)
+    bool        cylinder;
 };
 constexpr int kMaxHudQuads = 9;  // 4 elements + at most 5 bands of the centre panel
 
@@ -2316,26 +2389,52 @@ constexpr int kMaxHudQuads = 9;  // 4 elements + at most 5 bands of the centre p
 // is exactly where its part of the image is on the flat HUD panel; a panel's yaw/pitch turns it
 // around the pivot (hudHeight above the base), so it keeps its distance and metres per pixel (one
 // angular content size for all: hudSize spans the whole image's width at the flat panel's centre).
-int BuildHudPanels(UINT w, UINT h, const HudRects& rects, bool split, HudPanelQuad* out)
+// curved (curvedPanels): the centre panel's bands (the whole image when not split) are segments of
+// one cylinder of radius hudDistance around the pivot, spanning hudSize across the whole image. The
+// element panels stay flat, each touching that cylinder at its centre (where its part of the image
+// is on the cylinder, same metres per pixel vertically) and widened to span its arc's angle: at zero
+// yaw/pitch their side edges meet the bands exactly in angle, and their top and bottom edges within
+// a fraction of a degree (a flat panel's ends are a little further away), so no visible seam.
+int BuildHudPanels(UINT w, UINT h, const HudRects& rects, bool split, bool curved, HudPanelQuad* out)
 {
     if (!w || !h) return 0;
     constexpr float kDeg = 3.14159265f / 180.0f;
     const float d = g_config.hudDistance;
-    const float m = g_config.hudWidth / (float)w;  // metres per pixel
+    // metres per pixel: across the flat panel, or along the cylinder's arc
+    const float m = (curved ? d * g_config.hudSize * kDeg : g_config.hudWidth) / (float)w;
     struct Px { int32_t x0, y0, x1, y1; };
     int n = 0;
-    auto place = [&](int panel, const Px& r) {
+    auto place = [&](int panel, const Px& r, bool band) {
         const float yaw = g_config.hudPanelYaw[panel] * kDeg;      // + = right
         const float pitch = g_config.hudPanelPitch[panel] * kDeg;  // + = up
         const XrQuaternionf q = QMul(XrQuaternionf{0, sinf(-yaw * 0.5f), 0, cosf(-yaw * 0.5f)},
                                      XrQuaternionf{sinf(pitch * 0.5f), 0, 0, cosf(pitch * 0.5f)});
-        // the rectangle's centre on the flat panel, from the pivot
-        const XrVector3f c = QRot(q, {((float)(r.x0 + r.x1) * 0.5f - (float)w * 0.5f) * m,
-                                      ((float)h * 0.5f - (float)(r.y0 + r.y1) * 0.5f) * m, -d});
+        // the rectangle's centre on the flat panel (or the cylinder), from the pivot
+        const float cx = ((float)(r.x0 + r.x1) * 0.5f - (float)w * 0.5f) * m;
+        const float cy = ((float)h * 0.5f - (float)(r.y0 + r.y1) * 0.5f) * m;
         HudPanelQuad& o = out[n++];
-        o.pose = {q, {c.x, g_config.hudHeight + c.y, c.z}};
         o.size = {(float)(r.x1 - r.x0) * m, (float)(r.y1 - r.y0) * m};
         o.rect = {{r.x0, r.y0}, {r.x1 - r.x0, r.y1 - r.y0}};
+        o.angle = 0;
+        o.cylinder = false;
+        if (!curved) {
+            const XrVector3f c = QRot(q, {cx, cy, -d});
+            o.pose = {q, {c.x, g_config.hudHeight + c.y, c.z}};
+            return;
+        }
+        // on the cylinder a horizontal offset is an angle around its axis (+ = right)
+        const float a = cx / d;
+        const XrQuaternionf qa = QMul(q, XrQuaternionf{0, sinf(-a * 0.5f), 0, cosf(-a * 0.5f)});
+        const XrVector3f c = QRot(qa, {0, cy, band ? 0.0f : -d});
+        o.pose = {qa, {c.x, g_config.hudHeight + c.y, c.z}};
+        if (band) {
+            o.angle = o.size.width / d;
+            o.cylinder = true;
+        } else {
+            // a flat panel as wide (seen from the axis) as its arc on the cylinder: its edges meet
+            // the neighbouring bands' edges in angle
+            o.size.width = 2.0f * d * tanf(std::min(o.size.width / d * 0.5f, 80.0f * kDeg));
+        }
     };
     // the corner the game anchors each element at (vr::HudPanel order; it grows away from it): help
     // top left, map bottom left, vehicle bottom right, clock strip top right. Each element's rectangle
@@ -2365,7 +2464,7 @@ int BuildHudPanels(UINT w, UINT h, const HudRects& rects, bool split, HudPanelQu
         }
     }
     for (int i = 0; i < 4; i++)
-        if (has[i]) place(i, el[i]);
+        if (has[i]) place(i, el[i], false);
     // The centre panel: the image minus the elements' rectangles, cut into horizontal bands between the elements' edges, each band one quad in the centre panel's
     // plane. Nothing shows twice, and everything not on an element panel (notifications, chat,
     // dialogs, prompts, the crosshair, the mouse pointer) stays where it is on the centre panel.
@@ -2395,7 +2494,7 @@ int BuildHudPanels(UINT w, UINT h, const HudRects& rects, bool split, HudPanelQu
         else
             bands[nb++] = {l, y0, r, y1};
     }
-    for (int b = 0; b < nb; b++) place(kHudCentre, bands[b]);
+    for (int b = 0; b < nb; b++) place(kHudCentre, bands[b], true);
     return n;
 }
 
@@ -2482,8 +2581,11 @@ void CompositorFrame()
     XrCompositionLayerProjectionView pv[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
                                               {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
     XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
+    XrCompositionLayerCylinderKHR cyl{XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
     XrCompositionLayerQuad hudQuads[kMaxHudQuads];
     for (XrCompositionLayerQuad& q : hudQuads) q = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+    XrCompositionLayerCylinderKHR hudCyls[kMaxHudQuads];
+    for (XrCompositionLayerCylinderKHR& c : hudCyls) c = {XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
     XrCompositionLayerBaseHeader* layers[1 + kMaxHudQuads];
     uint32_t layerCount = 0;
     uint64_t gen;
@@ -2589,9 +2691,24 @@ void CompositorFrame()
                     // the HUD panels (one, or the split elements plus the centre panel's bands), all
                     // from the one HUD image, placed around the HUD's base pose
                     HudPanelQuad panels[kMaxHudQuads];
-                    const int n = std::min(BuildHudPanels(S.hud.w, S.hud.h, S.hudShownRects, g_config.hudSplit, panels),
+                    const int n = std::min(BuildHudPanels(S.hud.w, S.hud.h, S.hudShownRects, g_config.hudSplit,
+                                                          CurvedPanels(), panels),
                                            (int)S.maxLayers - (int)layerCount);
                     for (int i = 0; i < n; i++) {
+                        if (panels[i].cylinder) {  // a cylinder segment: same space and pose as a quad
+                            XrCompositionLayerCylinderKHR& c = hudCyls[i];
+                            c.space = follow ? view : local;
+                            c.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                            c.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                            c.subImage.swapchain = S.hud.handle;
+                            c.subImage.imageRect = panels[i].rect;
+                            c.pose = follow ? panels[i].pose : PoseCompose(base, panels[i].pose);
+                            c.radius = g_config.hudDistance;
+                            c.centralAngle = panels[i].angle;
+                            c.aspectRatio = (float)panels[i].rect.extent.width / (float)panels[i].rect.extent.height;
+                            layers[layerCount++] = (XrCompositionLayerBaseHeader*)&c;
+                            continue;
+                        }
                         XrCompositionLayerQuad& q = hudQuads[i];
                         q.space = follow ? view : local;
                         q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
@@ -2604,14 +2721,7 @@ void CompositorFrame()
                     }
                 }
             } else if (!S.showStereo && S.quadValid && S.quad.handle) {
-                XrPosef offset{{0, 0, 0, 1}, {0, 0, -g_config.menuDistance}};
-                quad.space = local;
-                quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-                quad.subImage.swapchain = S.quad.handle;
-                quad.subImage.imageRect = {{0, 0}, {(int32_t)S.quad.w, (int32_t)S.quad.h}};
-                quad.pose = PoseCompose(S.recenter, offset);
-                quad.size = {g_config.menuWidth, g_config.menuWidth * (float)S.quad.h / (float)S.quad.w};
-                layers[layerCount++] = (XrCompositionLayerBaseHeader*)&quad;
+                layers[layerCount++] = MenuLayer(local, quad, cyl);
             }
         }
     }
