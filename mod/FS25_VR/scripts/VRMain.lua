@@ -276,10 +276,21 @@ function VRMod:isStereoAllowed()
     if not self.enabled or self.api == nil or self.worldAnchor == nil then
         return false
     end
-    if g_gui ~= nil and g_gui:getIsGuiVisible() then
+    if g_gui ~= nil and g_gui:getIsGuiVisible() and not self:isConversationOnly() then
         return false
     end
     return true
+end
+
+-- True when the only GUI open is the NPC conversation dialog (no menu screen, no other dialog). The
+-- world camera stays the player camera then, so the view stays stereo; the dialog is drawn in the UI layer.
+function VRMod:isConversationOnly()
+    local gui = g_gui
+    if gui == nil or gui.currentGui ~= nil or ConversationDialog == nil or ConversationDialog.INSTANCE == nil then
+        return false
+    end
+    local dialogs = gui.dialogs
+    return dialogs ~= nil and #dialogs == 1 and dialogs[1].target == ConversationDialog.INSTANCE
 end
 
 ---------------------------------------------------------------------------------------------------
