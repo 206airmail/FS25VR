@@ -320,7 +320,7 @@ function VRMod:installRenderWrappers()
             return setTextVerticalAlignment(a, ...)
         end,
         setTextWrapWidth = function(w, ...)
-            textWrap = type(w) == "number" and w or 0
+            textWrap = type(w) == "number" and w == w and w > -huge and w < huge and w or 0
             return setTextWrapWidth(w, ...)
         end,
         setTextBold = function(b, ...)
@@ -402,9 +402,18 @@ local function finishPart(part, ...)
             VRMod.api.setHudRect(part.id, bx0, by0, bx1 - bx0, by1 - by0)
         end
     end
-    if part.game then
+    if part.game and g_currentMission ~= nil and g_currentMission.hud ~= nil and g_currentMission.hud.isVisible then
         hudParts.probeDraws = hudParts.probeDraws + 1
         hudParts.probeHits = hudParts.probeHits + hits
+    end
+    return ...
+end
+
+-- pcall's results: an error leaves attribution (depth 0) and is rethrown unchanged
+local function drawDone(ok, ...)
+    if not ok then
+        hudParts.depth = 0
+        error((...), 0)
     end
     return ...
 end
@@ -415,7 +424,7 @@ local function attributed(part, draw, obj, ...)
     end
     hudParts.depth = 1
     bx0, by0, bx1, by1, hits = huge, huge, -huge, -huge, 0
-    return finishPart(part, draw(obj, ...))
+    return finishPart(part, drawDone(pcall(draw, obj, ...)))
 end
 
 -- Wraps obj.draw (once per object) as part 'key'. game: a game display (for the self-check).
@@ -430,11 +439,15 @@ local function wrapDraw(obj, key, game, dynamic)
     hudParts.wrapped[obj] = part
     local own = rawget(obj, "draw")
     if dynamic and own == nil then
+        local base = obj.draw
         obj.draw = function(o, ...)
             local cls = getmetatable(o)
             local draw = type(cls) == "table" and cls.draw or nil
+            if type(draw) ~= "function" and type(cls) == "table" and type(cls.__index) == "table" then
+                draw = cls.__index.draw
+            end
             if type(draw) ~= "function" then
-                return
+                draw = base
             end
             return attributed(part, draw, o, ...)
         end
@@ -462,7 +475,8 @@ if HUDDisplay ~= nil and type(HUDDisplay.new) == "function" then
     local new = HUDDisplay.new
     HUDDisplay.new = function(...)
         local obj = new(...)
-        if type(obj) == "table" then
+        -- (no bridge: MP client, dedicated server, bridge missing: nothing is wrapped)
+        if type(obj) == "table" and VRMod.api ~= nil then
             local key = classKey(obj)
             if key ~= nil then
                 wrapDraw(obj, key, true, true)

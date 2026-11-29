@@ -547,6 +547,10 @@ bool LoadHudLayout(std::vector<HudLayoutEntry>& out)
         entry.pitch = pitch.empty() ? 0.0f : (float)atof(pitch.c_str());
         entry.scale = scale.empty() ? 1.0f : (float)atof(scale.c_str());
         if (entry.key.empty() || !std::isfinite(entry.yaw) || !std::isfinite(entry.pitch) || !std::isfinite(entry.scale)) continue;
+        // a key twice (hand-edited): the first entry wins, as SetHudPlacement updates the first
+        bool dup = false;
+        for (const HudLayoutEntry& o : out) dup = dup || o.key == entry.key;
+        if (dup) continue;
         out.push_back(entry);
     }
     return true;

@@ -232,7 +232,7 @@ struct State {
     float          hudYaw = 0;
     bool           hudYawSet = false;
     bool           hudTurning = false;
-    UINT           hudFailW = 0, hudFailH = 0, hudFailCopies = 0;  // size whose HUD swapchain build failed
+    UINT           hudFailW = 0, hudFailH = 0, hudFailMask = 0;  // size whose HUD swapchain build failed, and which copy counts (bit 1: one, bit 2: two) failed
     ID3D12DescriptorHeap* rtvHeap = nullptr;
     UINT           rtvInc = 0;
 
@@ -936,7 +936,7 @@ void DestroySwapchains()
     ReleaseHudRefs(true);
     S.hudWantW = S.hudWantH = 0;
     S.hudWantCopies = 1;
-    S.hudFailW = S.hudFailH = S.hudFailCopies = 0;
+    S.hudFailW = S.hudFailH = S.hudFailMask = 0;
     if (S.rtvHeap) S.rtvHeap->Release(), S.rtvHeap = nullptr;
 }
 
@@ -1383,7 +1383,7 @@ bool EnsureSwapchains(UINT w, UINT h, UINT eyeW)
 bool EnsureHudChain(UINT w, UINT h, UINT copies)
 {
     if (S.hud.handle && S.hud.w == w && S.hudImageH == h && S.hudCopies == copies) return true;
-    if ((w == S.hudFailW && h == S.hudFailH && copies == S.hudFailCopies) || !S.rtvHeap || !S.async) {
+    if ((w == S.hudFailW && h == S.hudFailH && (S.hudFailMask & copies)) || !S.rtvHeap || !S.async) {
         HudNote("HUD swapchain not built (failed before, no RTV heap or sync mode)");
         return false;
     }
@@ -1401,7 +1401,9 @@ bool EnsureHudChain(UINT w, UINT h, UINT copies)
         // dropped without bumping chainGen, which would blank the compositor's current frame.
         DestroyChain(S.hud, true);
         S.hudValid = false;
-        S.hudFailW = w, S.hudFailH = h, S.hudFailCopies = copies;
+        if (w != S.hudFailW || h != S.hudFailH) S.hudFailMask = 0;  // (another size: tried afresh)
+        S.hudFailW = w, S.hudFailH = h;
+        S.hudFailMask |= copies;
         return false;
     }
     S.hudImageH = h;
@@ -3193,7 +3195,9 @@ HudRects UpdateHudParts()
     const LARGE_INTEGER now = Now();
     HudRects out;
     // (a runtime that refused the split HUD's double-height swapchain for this overlay: one panel)
-    out.split = g_config.hudSplit && !(S.hudFailCopies == 2 && S.hudFailW == S.hudWantW && S.hudFailH == S.hudWantH);
+    // (and the saved centre placement applies with the split off too)
+    LoadHudRegistry();
+    out.split = g_config.hudSplit && !((S.hudFailMask & 2) && S.hudFailW == S.hudWantW && S.hudFailH == S.hudWantH);
     struct Group { int id; float r[4]; };
     Group g[vr::kMaxHudPartKeys];
     int ng = 0;
@@ -3329,7 +3333,10 @@ bool CaptureHud(ID3D12Resource* overlay, uint32_t state)
         return false;
     }
     S.hudUnsupported = false;
-    if ((UINT)d.Width == S.hudFailW && d.Height == S.hudFailH && copies == S.hudFailCopies) return false;
+    if ((UINT)d.Width == S.hudFailW && d.Height == S.hudFailH && (S.hudFailMask & copies)) {
+        S.hudWantW = (UINT)d.Width, S.hudWantH = d.Height, S.hudWantCopies = copies;  // (UpdateHudParts then falls back for this size)
+        return false;
+    }
     // stripped only once a HUD swapchain of this size exists (Present builds it when asked here),
     // so a stripped frame always has somewhere to go
     if (!S.hud.handle || S.hud.w != (UINT)d.Width || S.hudImageH != d.Height || S.hudCopies != copies) {
@@ -3463,7 +3470,7 @@ bool HudCaptureAllowed()
 {
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
     return g_config.hudLayer && S.async && S.lag == 0 && !(S.calibrating && S.readback) && !S.hudUnsupported &&
-           !(S.hudFailW && S.hudFailW == S.hudWantW && S.hudFailH == S.hudWantH && S.hudFailCopies == S.hudWantCopies);
+           !(S.hudFailW && S.hudFailW == S.hudWantW && S.hudFailH == S.hudWantH && (S.hudFailMask & S.hudWantCopies));
 }
 
 void CommitView(uint64_t frame)
