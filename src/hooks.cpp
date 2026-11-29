@@ -5,6 +5,7 @@
 #include "window.h"
 #include "game.h"
 #include "display.h"
+#include "upscaler.h"
 #include "sync.h"
 
 #include <windows.h>
@@ -156,6 +157,7 @@ void LateGameInit()
     InstallGamePatches(true);
     InstallEyeSync(true);
     InstallDisplayPlanes(true);
+    InstallUpscalerHooks(true);
     InstallWindowHooks();  // re-applies import hooks a wrapper may have overwritten
 }
 

@@ -6,6 +6,7 @@
 #include "window.h"
 #include "display.h"
 #include "sync.h"
+#include "upscaler.h"
 
 static void Startup(HMODULE self)
 {
@@ -25,6 +26,7 @@ static void Startup(HMODULE self)
     InstallWindowHooks();
     InstallEyeSync(false);
     InstallDisplayPlanes(false);
+    InstallUpscalerHooks(false);
 }
 
 BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID)

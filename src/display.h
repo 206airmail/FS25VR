@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+
 // Experimental (fs25vr.ini displayPlanes, default 0 = off, nothing installed).
 // Wraps the IDisplay object the engine renders each frame through (the leftover HMD/stereo path):
 //   1 = pass-through probe: every IDisplay call is forwarded unchanged and logged;
@@ -16,3 +18,9 @@ int DisplayPlanesActive();
 // Mode 4 with hudLayer=1 and the engine's overlay code found: two-plane frames show the HUD on its
 // own layer (not inside the eye images).
 bool HudLayerAvailable();
+
+// Helpers shared with upscaler.cpp: the one match of a byte pattern ("48 8B ?? ...") in the exe's
+// .text (null if none or ambiguous); a copy of fn's first n bytes (whole instructions, no
+// rip-relative operands) followed by a jump back to fn + n.
+unsigned char* FindTextPattern(const char* pattern);
+void* MakeTrampoline(unsigned char* fn, size_t n);

@@ -46,6 +46,7 @@ void LoadConfig()
     g_config.profile      = ReadInt(f, L"profile", 0) != 0;
     g_config.forceRender  = ReadInt(f, L"forceRender", 0) != 0;
     g_config.displayPlanes = std::clamp(ReadInt(f, L"displayPlanes", 0), 0, 4);
+    g_config.dlssStereo   = std::clamp(ReadInt(f, L"dlssStereo", 2), 0, 2);
     {
         wchar_t lockBuf[16];
         GetPrivateProfileStringW(L"vr", L"frameLock", L"auto", lockBuf, 16, f);
@@ -58,8 +59,8 @@ void LoadConfig()
     Log("config: hudLayer=%d hudFollow=%d (%.0f deg) hud=%.2fm away, %.2fm wide, %.2fm up", g_config.hudLayer,
         g_config.hudFollow, g_config.hudFollowAngle, g_config.hudDistance, g_config.hudWidth, g_config.hudHeight);
 
-    Log("config: enabled=%d forceNoVsync=%d presentLag=%d worldScale=%.2f menu=%.1fm/%.1fm fitWindow=%d syncEyes=%d/%d eyeOrder=%d symmetric=%d async=%d turn=%d displayPlanes=%d frameLock=%d eyeCant=%.1f debug=%d",
+    Log("config: enabled=%d forceNoVsync=%d presentLag=%d worldScale=%.2f menu=%.1fm/%.1fm fitWindow=%d syncEyes=%d/%d eyeOrder=%d symmetric=%d async=%d turn=%d displayPlanes=%d dlssStereo=%d frameLock=%d eyeCant=%.1f debug=%d",
         g_config.enabled, g_config.forceNoVsync, g_config.presentLag, g_config.worldScale,
         g_config.menuDistance, g_config.menuWidth, g_config.fitWindow, g_config.syncEyes, g_config.syncPhase,
-        g_config.eyeOrder, g_config.symmetricFrustum, g_config.asyncSubmit, g_config.turnReprojection, g_config.displayPlanes, g_config.frameLock, g_config.debugEyeCant, g_config.debugLog);
+        g_config.eyeOrder, g_config.symmetricFrustum, g_config.asyncSubmit, g_config.turnReprojection, g_config.displayPlanes, g_config.dlssStereo, g_config.frameLock, g_config.debugEyeCant, g_config.debugLog);
 }
