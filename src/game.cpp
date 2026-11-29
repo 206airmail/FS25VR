@@ -188,7 +188,7 @@ int L_setHudRect(lua_State* L)
 {
     double id, x, y, w, h;
     if (ArgNumber(L, 1, id) && ArgNumber(L, 2, x) && ArgNumber(L, 3, y) && ArgNumber(L, 4, w) && ArgNumber(L, 5, h) &&
-        id >= 0 && id < vr::kHudPanels && id == (double)(int)id)
+        id >= 0 && id < (double)vr::kHudPanels && id == (double)(int)id)
         vr::SetHudElementRect((int)id, (float)x, (float)y, (float)w, (float)h);
     return 0;
 }
@@ -198,7 +198,7 @@ int L_hudPlacement(lua_State* L)
 {
     double id;
     float yaw, pitch;
-    if (!ArgNumber(L, 1, id) || !(id >= 0 && id < vr::kHudPanels) || id != (double)(int)id || !HudPlacement((int)id, yaw, pitch)) return 0;
+    if (!ArgNumber(L, 1, id) || !(id >= 0 && id < (double)vr::kHudPanels) || id != (double)(int)id || !HudPlacement((int)id, yaw, pitch)) return 0;
     PushNumber(L, yaw);
     PushNumber(L, pitch);
     return 2;
@@ -208,7 +208,7 @@ int L_hudPlacement(lua_State* L)
 int L_setHudPlacement(lua_State* L)
 {
     double id, yaw, pitch;
-    PushBool(L, ArgNumber(L, 1, id) && ArgNumber(L, 2, yaw) && ArgNumber(L, 3, pitch) && id >= 0 && id < vr::kHudPanels &&
+    PushBool(L, ArgNumber(L, 1, id) && ArgNumber(L, 2, yaw) && ArgNumber(L, 3, pitch) && id >= 0 && id < (double)vr::kHudPanels &&
                     id == (double)(int)id &&
                     SetHudPlacement((int)id, (float)yaw, (float)pitch));
     return 1;
