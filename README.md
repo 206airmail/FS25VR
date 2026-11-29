@@ -169,7 +169,7 @@ Open an [issue](https://github.com/nick10180/FS25VR/issues) and attach `<game>\x
 
 Requirements: Visual Studio 2022 or later (C++ desktop workload), CMake 3.20+, Ninja.
 
-1. Download the OpenXR SDK loader package (`openxr_loader_windows-<ver>.zip` from https://github.com/KhronosGroup/OpenXR-SDK-Source/releases) and unpack it into `third_party/openxr/`.
+1. Download the OpenXR SDK loader package (`openxr_loader_windows-<ver>.zip`, 1.1.x or newer: the bridge requests OpenXR 1.1 from https://github.com/KhronosGroup/OpenXR-SDK-Source/releases) and unpack it into `third_party/openxr/`.
 2. Run `build.bat` (edit the `vcvars64.bat` path inside it for your Visual Studio). The output is `build/dinput8.dll`.
 3. `install.ps1` installs from the build. `package.ps1` creates `release/fs25vr-<version>.zip` with SHA-256 checksums.
 

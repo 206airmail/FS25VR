@@ -154,6 +154,7 @@ struct State {
     ID3D12CommandQueue*  queue = nullptr;
 
     XrInstance     instance = XR_NULL_HANDLE;
+    XrVersion      apiVersion = 0;  // OpenXR core version the instance was created with
     XrSystemId     system = XR_NULL_SYSTEM_ID;
     XrSession      session = XR_NULL_HANDLE;
     XrSpace        local = XR_NULL_HANDLE;
@@ -1078,15 +1079,25 @@ bool InitInstance()
     strcpy(ci.applicationInfo.applicationName, "Farming Simulator 25 VR");
     ci.applicationInfo.applicationVersion = 1;
     strcpy(ci.applicationInfo.engineName, "GIANTS Engine 10 + fs25vr");
-    ci.applicationInfo.apiVersion = XR_API_VERSION_1_0;
     ci.enabledExtensionCount = 1;
     ci.enabledExtensionNames = exts;
-    XR_CHECK(xrCreateInstance(&ci, &S.instance));
+    // Ask for OpenXR 1.1; runtimes that only implement 1.0 reject it, so fall back to 1.0.
+    ci.applicationInfo.apiVersion = XR_API_VERSION_1_1;
+    XrResult r = xrCreateInstance(&ci, &S.instance);
+    if (r == XR_ERROR_API_VERSION_UNSUPPORTED) {
+        Log("OpenXR: runtime does not support OpenXR 1.1, retrying with 1.0");
+        ci.applicationInfo.apiVersion = XR_API_VERSION_1_0;
+        r = xrCreateInstance(&ci, &S.instance);
+    }
+    XR_CHECK(r);
+    S.apiVersion = ci.applicationInfo.apiVersion;
 
     XrInstanceProperties ip{XR_TYPE_INSTANCE_PROPERTIES};
     xrGetInstanceProperties(S.instance, &ip);
-    Log("OpenXR runtime: %s %u.%u.%u", ip.runtimeName, XR_VERSION_MAJOR(ip.runtimeVersion),
-        XR_VERSION_MINOR(ip.runtimeVersion), XR_VERSION_PATCH(ip.runtimeVersion));
+    Log("OpenXR runtime: %s %u.%u.%u, API %u.%u", ip.runtimeName,
+        XR_VERSION_MAJOR(ip.runtimeVersion), XR_VERSION_MINOR(ip.runtimeVersion),
+        XR_VERSION_PATCH(ip.runtimeVersion), XR_VERSION_MAJOR(S.apiVersion),
+        XR_VERSION_MINOR(S.apiVersion));
     return true;
 }
 
@@ -1387,6 +1398,7 @@ void PollEvents()
             DestroySession();
             xrDestroyInstance(S.instance);
             S.instance = XR_NULL_HANDLE;
+            S.apiVersion = 0;
             S.nextInitAttempt = S.presentCount + 600;
             break;
         case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING:
