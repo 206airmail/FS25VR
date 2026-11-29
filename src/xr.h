@@ -8,13 +8,47 @@ struct EyeView {
     int   eye;           // 0 = left, 1 = right
     float pos[3];        // eye position in recentred tracking space (metres * worldScale), camera axes
     float quat[4];       // eye orientation x,y,z,w in recentred tracking space
+    // Two-plane frames (StereoPlanesWanted): pos/quat are the head pose (centre between the eyes),
+    // fovY encloses both eyes, offX/offY are 0; the eyes' own views come from BeginStereoFrame.
     float fovY;          // radians, for setFovY
     float offX, offY;    // for setProjectionOffset
     uint64_t frame;      // present index this view will be shown on
     bool  second;        // second frame of a stereo pair (the simulation is frozen on it)
 };
 
+// Two-plane stereo (displayPlanes=4): one game frame renders both eyes through the engine's display
+// planes. The mod places the camera at the head pose (centre between the eyes); each plane's view is
+// that camera times the eye's pose relative to the head.
+struct StereoPlane {
+    float    pos[3];     // eye position relative to the head, camera axes (+X right, +Y up, -Z forward), metres * worldScale
+    float    quat[4];    // eye orientation relative to the head, x,y,z,w
+    float    tan[4];     // projection tangents at unit distance: left, right, bottom, top (left/bottom negative)
+    uint32_t x, w, h;    // the plane's rectangle in the backbuffer (x, 0, w, h)
+};
+struct StereoFrame {
+    StereoPlane plane[2];
+    // One frustum enclosing both eyes' frusta, for the engine's single scene-wide culling pass:
+    // head orientation, apex moved back along +Z so it contains both eye positions.
+    float cullPos[3];
+    float cullTan[4];
+    // the culling far distance must reach every eye's far corners: far * cullFarScale + cullFarAdd
+    float cullFarScale = 1, cullFarAdd = 0;
+    float cullNearScale = 1;    // and the near distance must be nearer than every eye's near corners
+    bool  cullClipped = false;  // an eye view reaches past 90 degrees off the head axis (not fully held)
+};
+
 namespace vr {
+
+// Main thread, once per engine frame before the scene is updated (the display hook): true when this
+// frame renders both eyes (two-plane mode, the mod placed the camera at the head pose for it). Plane
+// rectangles split a backbuffer of bbW x bbH side by side.
+bool BeginStereoFrame(uint32_t bbW, uint32_t bbH, StereoFrame& out);
+// Lua thread: the mod placed the camera for the view GetView returned for 'frame'.
+void CommitView(uint64_t frame);
+// Lua thread: two-plane stereo is not possible right now (e.g. an upscaler is on); eyes alternate.
+void SetStereoBlocked(bool blocked);
+// True while GetView hands out head poses for two-plane frames (not alternating eyes).
+bool StereoPlanesWanted();
 
 // Render thread (called from the swap chain hooks).
 void OnSwapChainCreated(ID3D12CommandQueue* queue, IDXGISwapChain* swap);

@@ -4,6 +4,7 @@
 #include "hooks.h"
 #include "log.h"
 #include "window.h"
+#include "display.h"
 #include "sync.h"
 
 static void Startup(HMODULE self)
@@ -23,6 +24,7 @@ static void Startup(HMODULE self)
     if (!InstallDxgiHooks()) Log("dxgi hooks failed: no VR output");
     InstallWindowHooks();
     InstallEyeSync(false);
+    InstallDisplayPlanes(false);
 }
 
 BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID)

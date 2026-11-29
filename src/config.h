@@ -18,6 +18,10 @@ struct Config {
     int   turnReprojection = 1;     // headset smooths turns: 0 off, 1 on foot, 2 also vehicles/other cameras
     bool  profile         = false;  // GPU timestamps + per-frame CSV
     bool  forceRender     = false;  // debug: do the full VR copy even when the headset is idle
+    int   displayPlanes   = 0;      // experimental: 1 = IDisplay pass-through probe, 2 = two planes side by side, 3 = 2 + plane origin offset,
+                                    // 4 = headset: both eyes in one frame (falls back to alternating eyes)
+    int   frameLock       = -1;     // displayPlanes=4: game frame every N headset frames, phase-locked (-1 = auto N, 0 = off, 1..6 = fixed N)
+    float debugEyeCant    = 0;      // debug (displayPlanes=4): turn each eye outward by this many degrees, rendered and submitted
     bool  deferPatches    = false;  // debug: skip the load-time engine scan (simulates a DRM-wrapped exe)
     bool  debugLog        = false;  // verbose per-frame logging
 };

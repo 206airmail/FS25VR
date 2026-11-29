@@ -10,6 +10,7 @@
 #include "xr.h"
 #include "blit.h"
 #include "config.h"
+#include "display.h"
 #include "log.h"
 #include "profile.h"
 #include "window.h"
@@ -29,7 +30,12 @@
 namespace {
 
 constexpr int kRing = 16;
-constexpr int kAllocs = 3;
+// Game-thread command allocators in flight: three frames of two copies (two-plane frames copy each
+// eye half separately), so reusing one never waits for the GPU to finish the previous frame.
+constexpr int kAllocs = 6;
+// Largest presentLag: a frame record (ring slot target % kRing) must survive from GetView until its
+// Present, with room for the frames in between.
+constexpr int kMaxLag = kRing / 2;
 
 struct FrameRecord {
     uint64_t frame = ~0ull;
@@ -39,7 +45,39 @@ struct FrameRecord {
     float    yaw = 0;  // game heading of the camera anchor the image was rendered with (radians)
     bool     hasYaw = false;
     uint32_t turnGen = 0;  // turn history it belongs to (see State::turnGen)
+    // Two-plane frame: both eyes in this one image. 'pose' is then the head pose the camera is placed
+    // at; the eyes' raw LOCAL poses and rendered frusta are here (from one xrLocateViews).
+    bool     both = false;
+    bool     committed = false;  // the mod placed the camera for it (CommitView)
+    bool     latched = false;    // the engine renders it with two planes (BeginStereoFrame)
+    bool     rejected = false;   // a render of it was mono after all: never shown as a pair
+    XrPosef  eyePose[2]{};
+    XrFovf   eyeFov[2]{};
+    StereoFrame planes{};        // what the display planes were given (backbuffer rectangles)
+    EyeView  headView{};         // what GetView handed out for it
+    int64_t  slot = -1;          // frame lock: headset frame the game frame placing its camera started at
+    int64_t  target = -1;        // frame lock: headset frame its display time was predicted for
 };
+
+// Async mode: a stereo pair published to the compositor, one per staging set (the staging textures
+// both its eye images are in). The game invalidates a set before it draws into it again, so the
+// compositor can hold a pair back (frame lock) without ever copying a half-overwritten one.
+struct Published {
+    bool     valid = false;
+    uint64_t seq = 0;            // publication order (S.pubSeq)
+    int64_t  slot = -1;          // frame lock: headset frame its game frame started at (-1: not paced)
+    int64_t  target = -1;        // frame lock: headset frame it is shown at (its camera was predicted for)
+    int64_t  firstDone = -1;     // frame lock: first headset frame that found its GPU work complete
+    XrPosef  pose[2]{};
+    XrFovf   fov[2]{};
+    float    yaw[2]{};
+    bool     hasYaw[2]{};
+    uint32_t gen[2]{};
+};
+constexpr int kMaxAge = 64;
+// Staging sets per eye chain (async mode): the compositor can hold a pair back while the game draws
+// the next two, so a pair may wait up to three game frames (a slow frame is shown late, not dropped).
+constexpr int kSets = 3;      // frame lock: largest image age tracked (headset frames)
 
 // Turning by mouse, stick or vehicle (the camera anchor's heading in the game world) is invisible
 // to the OpenXR compositor, which only re-aligns images for head motion. Each eye image changes
@@ -60,12 +98,16 @@ struct Chain {
     uint32_t                                 w = 0, h = 0;
 
     // Async mode: the game thread draws into a staging texture (never touching the OpenXR
-    // swapchain); the compositor thread copies it into a swapchain image. Eye chains have two, so
-    // the game can draw the next stereo pair while the compositor still has the last one.
-    ID3D12Resource*                          staging[2] = {};     // rest in RENDER_TARGET
-    D3D12_CPU_DESCRIPTOR_HANDLE              stagingRtv[2]{};
+    // swapchain); the compositor thread copies it into a swapchain image. Eye chains have kSets, so
+    // the game can draw the next stereo pairs while the compositor still holds an earlier one.
+    ID3D12Resource*                          staging[3] = {};     // rest in RENDER_TARGET (kSets)
+    D3D12_CPU_DESCRIPTOR_HANDLE              stagingRtv[3]{};
     int                                      writeSet = 0;        // staging texture the game draws into
-    bool                                     staged = false;      // menu screen: new image not yet copied
+    // Async mode, per staging texture: S.fence value of the game-queue draw into it, and S.cFence
+    // value of the last compositor copy out of it (the two queues GPU-wait on each other's values)
+    UINT64                                   stagingWritten[3] = {};
+    UINT64                                   stagingRead[3] = {};
+    bool                                    staged = false;      // menu screen: new image not yet copied
     // Swapchain image checked out across calls: acquired but not yet waited on (the wait timed
     // out or failed: wait on the same image again, never release it or acquire another), or
     // waited on but not written (kept until written: releasing it would make the runtime show it)
@@ -79,7 +121,7 @@ struct State {
     std::mutex           chainMtx;  // swapchain acquire/release (game thread) vs xrEndFrame (compositor)
     uint64_t             chainGen = 0;  // bumped (under chainMtx) whenever swapchains are destroyed
     bool                 compUsingChains = false;  // compositor is between acquire and xrEndFrame
-    UINT                 chainFailW = 0, chainFailH = 0;  // size whose swapchain build failed
+    UINT                 chainFailW = 0, chainFailH = 0, chainFailEyeW = 0;  // size whose swapchain build failed
 
     // compositor thread GPU objects (staging -> swapchain copies)
     ID3D12CommandAllocator*    cAlloc[3] = {};
@@ -89,6 +131,12 @@ struct State {
     UINT64                     cFenceValue = 0;
     HANDLE                     cEvent = nullptr;
     int                        cIndex = 0;
+    // Async mode: the compositor's own high-priority queue (the session is bound to it), so a
+    // headset frame never waits behind the game's GPU backlog. Game-thread drain of that queue uses
+    // its own fence: cFenceValue belongs to the compositor thread.
+    ID3D12CommandQueue*        cQueue = nullptr;
+    ID3D12Fence*               cIdleFence = nullptr;
+    UINT64                     cIdleValue = 0;
 
     // compositor timing (seconds, summed over the stats window)
     double               cWait = 0, cBegin = 0, cAcquire = 0, cEnd = 0;
@@ -133,18 +181,41 @@ struct State {
     int            pairMask = 0;         // eyes of the pair being drawn (bit per eye)
     XrPosef        pairPose[2]{};
     XrFovf         pairFov[2]{};
-    bool           pairReady = false;    // a complete pair waits for the compositor
     XrView         pairViews[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};  // the pair's view query
     XrTime         pairTime = 0;         // display time it was made for
     uint64_t       pairViewFrame = ~0ull;
-    int            readySet = 0;         // staging textures holding it
-    XrPosef        readyPose[2]{};
-    XrFovf         readyFov[2]{};
+    Published      pub[kSets];           // complete pairs waiting for the compositor, by staging set
+    uint64_t       pubSeq = 0;           // pairs published so far
+    uint64_t       shownSeq = 0;         // newest pair the compositor has taken (older ones are obsolete)
 
     // heading each submitted image was rendered with (see TurnSample)
-    float          pairYaw[2]{}, readyYaw[2]{}, eyeYaw[2]{};
-    bool           pairHasYaw[2]{}, readyHasYaw[2]{}, eyeHasYaw[2]{};
-    uint32_t       pairGen[2]{}, readyGen[2]{}, eyeGen[2]{};
+    float          pairYaw[2]{}, eyeYaw[2]{};
+    bool           pairHasYaw[2]{}, eyeHasYaw[2]{};
+    uint32_t       pairGen[2]{}, eyeGen[2]{};
+
+    // Frame lock (displayPlanes=4, see OnPostPresent): the game starts a frame just after every Nth
+    // headset frame begins, and each pair is shown exactly D headset frames after its game frame
+    // started, so every image has the same age and the predicted display time is the real one.
+    int64_t        tick = -1;            // headset frames so far (skipped refreshes counted), compositor
+    LARGE_INTEGER  tickQpc{};            // when the newest one's xrWaitFrame returned
+    XrTime         tickPdt = 0;          // its predicted display time
+    double         tickPeriod = 0;       // measured headset frame interval (ns, smoothed)
+    int            periodOdd = 0;        // consecutive intervals far from it (a new rate after enough)
+    bool           lockOn = false;       // the current game frame is paced
+    int64_t        slot = -1;            // headset frame the current game frame started at
+    int            lockN = 1;            // a game frame every N headset frames
+    int            lockD = 2;            // image age: shown D headset frames after its frame started
+    int64_t        winStart = -1;        // controller window (headset frames)
+    int            winAge[kMaxAge + 1]{};  // pairs by the earliest age they could have been shown at
+    int            winPairs = 0, winDropped = 0, winFrames = 0, winOverruns = 0;
+    int            nDownStreak = 0, dDownStreak = 0;
+    int64_t        nHold[7] = {-1, -1, -1, -1, -1, -1, -1};  // per N: no try of it before this headset frame
+    double         nBackoff[7] = {30, 30, 30, 30, 30, 30, 30};  // per N: seconds to wait after its next failed try
+    bool           probing = false;      // trying a faster N
+    int            probeGood = 0;        // full windows the try has held
+    bool           probeGrace = false;   // window right after N changed: not evidence (pairs from before it)
+    uint64_t       statOnTime = 0, statLate = 0, statDropped = 0, statOverrun = 0, statLockFrames = 0;
+    double         tLockSleep = 0;       // game thread time paced away (seconds, stats window)
     // live heading reported by the mod every game frame, newest last
     TurnSample     turn[kTurnSamples]{};
     int            turnCount = 0;
@@ -192,6 +263,10 @@ struct State {
 
     // frame rate statistics
     uint64_t       statPresents = 0, statStereo = 0;
+    uint64_t       statBoth = 0;          // stereo frames that held both eyes (two-plane mode)
+    bool           curBoth = false;       // the frame being presented holds both eyes
+    double         statWorstFrame = 0;    // longest frame-to-frame interval in the window (seconds)
+    LARGE_INTEGER  statLastPresent{};
     uint64_t       statPairsAligned = 0;  // pairs that straddled a headset frame (shared view query)
     ULONGLONG      statStart = 0;
     // where frame time goes (seconds, summed over the stats window)
@@ -214,6 +289,12 @@ struct State {
     int                        allocIndex = 0;
     Blitter                    blit;
 
+    // two-plane stereo (displayPlanes=4): the mod reports when it cannot be used (upscaler on)
+    bool           stereoBlocked = false;
+    // the headset's views cannot share one culling frustum (a view edge 90 degrees or more off the
+    // head axis): eyes alternate for the rest of the session
+    bool           planesUnfit = false;
+
     char status[256] = "not started";
 };
 
@@ -222,6 +303,15 @@ State S;
 // Frames alternate between the eyes, and the simulation is frozen on the second frame of each pair.
 int  EyeOfFrame(uint64_t f) { return (int)((f + (uint64_t)g_config.eyeOrder) & 1); }
 bool IsSecondOfPair(uint64_t f) { return ((f + (uint64_t)g_config.syncPhase) & 1) == 1; }
+
+// Two-plane stereo: every game frame renders both eyes (no pairs of frames, no simulation freeze).
+// Needs displayPlanes=4 with the display hook live, and nothing blocking it. Caller holds S.mtx.
+// Needs asynchronous submission: only the staging textures let a pair be published at once
+// (synchronous mode writes the swapchain images directly, one eye at a time).
+bool PlanesMode()
+{
+    return g_config.displayPlanes == 4 && DisplayPlanesActive() == 4 && !S.stereoBlocked && !S.planesUnfit && S.async;
+}
 
 double Seconds(const LARGE_INTEGER& a, const LARGE_INTEGER& b)
 {
@@ -235,6 +325,242 @@ LARGE_INTEGER Now()
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
     return t;
+}
+
+// ---------------------------------------------------------------------------------------------
+// frame lock and pair publication (callers hold S.mtx)
+
+double QpcPerNs()
+{
+    static LARGE_INTEGER f{};
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    return (double)f.QuadPart / 1e9;
+}
+
+// expected QPC time at which headset frame t's xrWaitFrame returns, and its predicted display time
+LONGLONG TickQpc(int64_t t) { return S.tickQpc.QuadPart + (LONGLONG)((double)(t - S.tick) * S.tickPeriod * QpcPerNs()); }
+XrTime   TickPdt(int64_t t) { return S.tickPdt + (XrTime)((double)(t - S.tick) * S.tickPeriod); }
+
+bool FrameLockWanted(bool stereo)
+{
+    return g_config.frameLock != 0 && stereo && PlanesMode() && S.tick >= 0 && S.tickPeriod > 0 &&
+           Seconds(S.tickQpc, Now()) < 0.25;  // the compositor is ticking
+}
+
+// the pair's eye images (both chains' staging textures of this set) are complete on the GPU
+bool PairDone(int set)
+{
+    if (!S.fence) return false;
+    UINT64 c = S.fence->GetCompletedValue();  // UINT64_MAX: device lost, not completion
+    return c != UINT64_MAX && c >= std::max(S.eyes[0].stagingWritten[set], S.eyes[1].stagingWritten[set]);
+}
+
+// the game draws into a staging set again: a paced pair still in it that was never shown is dropped
+void InvalidateSet(int set)
+{
+    Published& p = S.pub[set];
+    if (p.valid && p.slot >= 0 && p.seq > S.shownSeq) {
+        S.winDropped++;
+        S.statDropped++;
+    }
+    p.valid = false;
+}
+
+void PublishPair(int set, const XrPosef pose[2], const XrFovf fov[2], const float yaw[2], const bool hasYaw[2],
+                 const uint32_t gen[2], int64_t slot, int64_t target)
+{
+    Published& p = S.pub[set];
+    p.valid = true;
+    p.seq = ++S.pubSeq;
+    p.slot = slot;
+    p.target = target;
+    p.firstDone = -1;
+    for (int e = 0; e < 2; e++) {
+        p.pose[e] = pose[e];
+        p.fov[e] = fov[e];
+        p.yaw[e] = yaw[e];
+        p.hasYaw[e] = hasYaw[e];
+        p.gen[e] = gen[e];
+    }
+}
+
+// The pair the compositor shows at headset frame 'tick' (-1: keep the current one): the newest not
+// yet shown. A paced pair waits until it is complete on the GPU (the copy never waits for the
+// game's GPU work, so the headset frame is never late) and until its target headset frame.
+int PickPair(int64_t tick)
+{
+    int best = -1;
+    for (int s = 0; s < kSets; s++) {
+        Published& p = S.pub[s];
+        if (!p.valid || p.seq <= S.shownSeq) continue;
+        if (p.slot >= 0 && (p.target > tick + kMaxAge || p.target < p.slot)) p.slot = p.target = -1;  // clock restarted
+        if (p.slot >= 0) {
+            if (p.firstDone < 0 && PairDone(s)) p.firstDone = tick;
+            if (p.firstDone < 0 || tick < p.target) continue;
+        }
+        if (best < 0 || p.seq > S.pub[best].seq) best = s;
+    }
+    return best;
+}
+
+// A paced pair was shown at headset frame 'tick' (skipped: pairs published since the last shown one)
+void LockSample(const Published& p, int64_t tick)
+{
+    int age = (int)std::clamp<int64_t>(p.firstDone - p.slot, 0, kMaxAge);
+    S.winAge[age]++;
+    S.winPairs++;
+    if (tick == p.target) S.statOnTime++;
+    else S.statLate++;
+}
+
+// largest image age (headset frames) at frame interval n before the game draws over a held pair
+// (exclusive: on the reuse tick itself the game may already be drawing over it)
+int StagingCap(int n) { return std::min(kMaxAge, (kSets + S.lag) * n - 1); }
+
+void ResetWindow(int64_t tick)
+{
+    S.winStart = tick;
+    std::fill(std::begin(S.winAge), std::end(S.winAge), 0);
+    S.winPairs = S.winDropped = S.winFrames = S.winOverruns = 0;
+}
+
+// Every ~2 s: the image age D that ~97% of pairs were ready for, and (frameLock=auto) the frame
+// interval N: up when the game overruns its slots or its pairs need more frames in flight than the
+// staging sets hold. Down by trying: after ~10 s without an overrun it tries N-1 (only if the pairs'
+// age fits that rate's staging sets). A try that overruns ends at once (a short stutter) and that
+// rate waits 30 s before the next try, doubling to 10 min; a climb back to another rate does not
+// reset it. A try that holds for ~10 s is kept. The window right after any change is not evidence.
+void LockControl(int64_t tick)
+{
+    if (S.winStart < 0) S.winStart = tick;
+    const bool abort = S.probing && S.winOverruns >= 4 && g_config.frameLock < 0;  // the try is failing
+    if (!abort && (double)(tick - S.winStart) * S.tickPeriod < 2e9) return;
+    if (S.probeGrace && !abort) {
+        S.probeGrace = false;
+        ResetWindow(tick);
+        return;
+    }
+    S.probeGrace = false;
+    const int n = S.winPairs + S.winDropped;
+    const int cap = StagingCap(S.lockN);
+    if (n < 10 && S.winFrames < 10) S.nDownStreak = 0;  // too little to judge (paused, loading): start over
+    if (abort || n >= 10 || S.winFrames >= 10) {
+        int need = n >= 10 ? kMaxAge + 1 : 0, sum = 0;  // dropped pairs count as never ready
+        for (int a = 0; a <= kMaxAge; a++) {
+            sum += S.winAge[a];
+            if (n < 10) break;  // too few pairs: game overruns alone decide
+            if (sum >= 0.97 * n) {
+                need = a;
+                break;
+            }
+        }
+        const double overrun = (double)S.winOverruns / std::max(1, S.winFrames);
+        const double hz = 1e9 / S.tickPeriod;
+        bool stepped = false;  // N went up: this window's ages belong to the rate it left
+        if (g_config.frameLock < 0) {
+            const bool bad = abort || (overrun > 0.05 && S.winOverruns > 1) || need > cap;  // one hitch is not a verdict
+            if (bad) S.nDownStreak = 0;
+            if (bad && S.lockN < 6) {
+                if (S.probing) {  // the faster rate did not hold: it waits longer before its next try
+                    const int t = S.lockN;
+                    S.nHold[t] = tick + (int64_t)(S.nBackoff[t] * 1e9 / S.tickPeriod);
+                    S.nBackoff[t] = std::min(600.0, S.nBackoff[t] * 2);
+                }
+                S.lockN++;
+                S.probing = false;
+                S.probeGrace = true;
+                stepped = true;
+                Log("frame lock: %.1f fps (every %d headset frames at %.1f Hz): game overran %d of %d slots, "
+                    "%.0f%% of pairs needed more than %d headset frames",
+                    hz / S.lockN, S.lockN, hz, S.winOverruns, S.winFrames,
+                    n ? 100.0 * (n - std::min(sum, n)) / n : 0.0, cap);
+            } else if (!bad) {
+                if (S.probing && n >= 10 && ++S.probeGood >= 5) {  // ~10 s of full windows
+                    S.probing = false;
+                    S.nBackoff[S.lockN] = 30;
+                    Log("frame lock: %.1f fps holds", hz / S.lockN);
+                }
+                const int t = S.lockN - 1;
+                if (!S.probing && n >= 10 && t >= 1 && S.winOverruns <= 1 && tick >= S.nHold[t] &&
+                    need <= StagingCap(t)) {
+                    if (++S.nDownStreak >= 5) {
+                        S.lockN = t;
+                        S.probing = true;
+                        S.probeGood = 0;
+                        S.probeGrace = true;
+                        S.nDownStreak = 0;
+                        Log("frame lock: trying %.1f fps (every %d headset frames at %.1f Hz)", hz / S.lockN, S.lockN,
+                            hz);
+                    }
+                } else {
+                    S.nDownStreak = 0;
+                }
+            }
+        }
+        const int capNow = StagingCap(S.lockN);
+        need = n >= 10 && !stepped ? std::clamp(need, 1, capNow) : S.lockD;
+        if (need > S.lockD) {
+            S.lockD = need;
+            S.dDownStreak = 0;
+            Log("frame lock: image age %d headset frames (%.1f ms)", S.lockD, S.lockD * S.tickPeriod / 1e6);
+        } else if (need < S.lockD && ++S.dDownStreak >= 5) {
+            S.lockD = need;
+            S.dDownStreak = 0;
+            Log("frame lock: image age %d headset frames (%.1f ms)", S.lockD, S.lockD * S.tickPeriod / 1e6);
+        } else if (need >= S.lockD) {
+            S.dDownStreak = 0;
+        }
+        S.lockD = std::min(S.lockD, capNow);
+    }
+    ResetWindow(tick);
+}
+
+// a new headset rate (SteamVR throttling on or off): the controller starts over
+void LockReset()
+{
+    S.lockN = g_config.frameLock > 0 ? g_config.frameLock : 1;
+    S.lockD = 2 * S.lockN;
+    S.winStart = -1;
+    std::fill(std::begin(S.winAge), std::end(S.winAge), 0);
+    S.winPairs = S.winDropped = S.winFrames = S.winOverruns = 0;
+    S.nDownStreak = S.dDownStreak = 0;
+    for (int i = 0; i < 7; i++) {
+        S.nHold[i] = -1;
+        S.nBackoff[i] = 30;
+    }
+    S.probing = false;
+    S.probeGood = 0;
+    S.probeGrace = false;
+}
+
+// Compositor, right after xrWaitFrame: advance the headset frame clock (refreshes the runtime
+// skipped count too, so tick numbers stay proportional to time). Returns the new tick.
+int64_t AdvanceTick(XrTime pdt, LARGE_INTEGER woke)
+{
+    if (S.tick < 0) {
+        S.tick = 0;
+        LockReset();
+    } else {
+        double d = (double)(pdt - S.tickPdt);
+        if (S.tickPeriod <= 0) {
+            if (d > 0) S.tickPeriod = d;
+        } else if (std::fabs(d - S.tickPeriod) < 0.25 * S.tickPeriod) {
+            S.tickPeriod += 0.05 * (d - S.tickPeriod);
+            S.periodOdd = 0;
+        } else {
+            S.periodOdd++;  // refreshes skipped (or a new rate, if it keeps up)
+        }
+        if (S.periodOdd >= 45 && d > 0) {
+            Log("headset frame interval now %.2f ms (was %.2f)", d / 1e6, S.tickPeriod / 1e6);
+            S.tickPeriod = d;
+            S.periodOdd = 0;
+            LockReset();
+        }
+        S.tick += S.tickPeriod > 0 ? std::max<int64_t>(1, std::llround(d / S.tickPeriod)) : 1;
+    }
+    S.tickQpc = woke;
+    S.tickPdt = pdt;
+    return S.tick;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -429,32 +755,51 @@ bool WaitFence(ID3D12Fence* fence, UINT64 v, HANDLE ev)
     return false;
 }
 
-// Waits until the queue has executed everything submitted so far (the compositor's copies go to
-// the same queue, so they are covered too). False if the GPU did not get there (device lost or
-// hung): the caller must not read results or free resources the queued work may still use.
+// Waits until the game queue and the compositor's queue have executed everything submitted so far
+// (the compositor submits only under the state lock, which the caller holds). False if the GPU did
+// not get there (device lost or hung): the caller must not read results or free resources the
+// queued work may still use.
 bool WaitGpuIdle()
 {
     if (!S.fence || !S.queue) return true;  // nothing was ever submitted
     UINT64 v = ++S.fenceValue;
     S.queue->Signal(S.fence, v);
-    if (WaitFence(S.fence, v, S.fenceEvent)) return true;
+    bool idle = WaitFence(S.fence, v, S.fenceEvent);
+    if (idle && S.cQueue && S.cIdleFence) {
+        UINT64 c = ++S.cIdleValue;
+        S.cQueue->Signal(S.cIdleFence, c);
+        idle = WaitFence(S.cIdleFence, c, S.fenceEvent);
+    }
+    if (idle) return true;
     Log("GPU did not go idle (device removed reason 0x%08lx)", (unsigned long)S.device->GetDeviceRemovedReason());
     return false;
 }
 
-void DestroySwapchains()
+// The eye chains and/or the menu quad chain. Their RTV heap stays (DestroySwapchains releases it).
+// drained: the caller has just drained the GPU (no second wait)
+void DestroyChains(bool eyes, bool quad, bool drained = false)
 {
-    bool idle = WaitGpuIdle();
+    bool idle = drained || WaitGpuIdle();
     std::lock_guard<std::mutex> chains(S.chainMtx);  // never while the compositor submits them
     S.chainGen++;
-    DestroyChain(S.eyes[0], idle);
-    DestroyChain(S.eyes[1], idle);
-    DestroyChain(S.quad, idle);
+    if (eyes) {
+        DestroyChain(S.eyes[0], idle);
+        DestroyChain(S.eyes[1], idle);
+        S.eyeValid[0] = S.eyeValid[1] = false;
+        for (Published& p : S.pub) p.valid = false;
+        S.shownSeq = S.pubSeq;  // nothing published so far is ever shown (or counted as dropped)
+        S.pairMask = 0;
+    }
+    if (quad) {
+        DestroyChain(S.quad, idle);
+        S.quadValid = false;
+    }
+}
+
+void DestroySwapchains()
+{
+    DestroyChains(true, true);
     if (S.rtvHeap) S.rtvHeap->Release(), S.rtvHeap = nullptr;
-    S.eyeValid[0] = S.eyeValid[1] = false;
-    S.pairReady = false;
-    S.pairMask = 0;
-    S.quadValid = false;
 }
 
 void DestroySession()
@@ -466,6 +811,11 @@ void DestroySession()
     S.chainFailW = S.chainFailH = 0;
     S.running = false;
     S.frameBegun = false;
+    S.tick = -1;  // the frame lock's headset clock restarts with the next session
+    S.slot = -1;
+    S.lockOn = false;
+    S.tickPeriod = 0;
+    S.periodOdd = 0;
     S.sessionState = XR_SESSION_STATE_UNKNOWN;
 }
 
@@ -494,8 +844,23 @@ bool InitGpu()
     if (FAILED(S.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
                                                  nullptr, IID_PPV_ARGS(&S.readback))))
         S.readback = nullptr;
-    S.lag = std::max(0, g_config.presentLag);
+    S.lag = std::clamp(g_config.presentLag, 0, kMaxLag);
     S.async = g_config.asyncSubmit;
+    if (S.async) {
+        D3D12_COMMAND_QUEUE_DESC qd = {D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_HIGH};
+        if (FAILED(S.device->CreateCommandQueue(&qd, IID_PPV_ARGS(&S.cQueue)))) {
+            S.cQueue = nullptr;
+            qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+            if (FAILED(S.device->CreateCommandQueue(&qd, IID_PPV_ARGS(&S.cQueue)))) {
+                S.cQueue = nullptr;
+                return false;
+            }
+        }
+        Log("compositor queue created (%s priority)", qd.Priority == D3D12_COMMAND_QUEUE_PRIORITY_HIGH ? "high" : "normal");
+        // made here, not lazily by the compositor: the game thread reads cFence under the lock
+        if (!S.cFence && FAILED(S.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&S.cFence)))) return false;
+        if (FAILED(S.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&S.cIdleFence)))) return false;
+    }
     return true;
 }
 
@@ -517,6 +882,8 @@ void ReleaseGpuObjects()
     for (auto*& a : S.cAlloc) drop(a);
     drop(S.cList);
     drop(S.cFence);
+    drop(S.cQueue);
+    drop(S.cIdleFence);
     S.blit.Shutdown();
     for (HANDLE* ev : {&S.fenceEvent, &S.cEvent}) {
         if (*ev) CloseHandle(*ev);
@@ -524,7 +891,7 @@ void ReleaseGpuObjects()
     }
     for (auto& v : S.allocFence) v = 0;
     for (auto& v : S.cAllocFence) v = 0;
-    S.fenceValue = S.cFenceValue = 0;
+    S.fenceValue = S.cFenceValue = S.cIdleValue = 0;
     S.allocIndex = S.cIndex = 0;
     S.sampleCount = 0;  // their fence values belong to the old fence
     S.nextSlot = 0;
@@ -596,6 +963,8 @@ void ProcessSamples()
             FinishCalibration("confirmed");
         } else if (++S.calibRounds > 4) {
             FinishCalibration("did not converge, keeping current value");
+        } else if (clear && S.lag + best > kMaxLag) {
+            FinishCalibration("measured latency out of range, keeping current value");
         } else if (clear) {
             S.lag += best;
             Log("latency calibration: adjusting presentLag by %d", best);
@@ -626,6 +995,7 @@ bool InitInstance()
 
 bool InitSession()
 {
+    S.planesUnfit = false;  // another headset may fit one culling frustum
     XrSystemGetInfo sgi{XR_TYPE_SYSTEM_GET_INFO};
     sgi.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
     XrResult r = xrGetSystem(S.instance, &sgi, &S.system);
@@ -662,7 +1032,7 @@ bool InitSession()
 
     XrGraphicsBindingD3D12KHR binding{XR_TYPE_GRAPHICS_BINDING_D3D12_KHR};
     binding.device = S.device;
-    binding.queue = S.queue;
+    binding.queue = S.async ? S.cQueue : S.queue;  // the queue that writes the swapchain images
     XrSessionCreateInfo sci{XR_TYPE_SESSION_CREATE_INFO};
     sci.next = &binding;
     sci.systemId = S.system;
@@ -764,29 +1134,49 @@ bool CreateChain(Chain& c, uint32_t w, uint32_t h, UINT rtvOffset, UINT stagingR
     return true;
 }
 
-bool EnsureSwapchains(UINT w, UINT h)
+// Eye chains are eyeW x h (half the backbuffer in two-plane mode), the menu quad is the whole w x h.
+// Only the chains whose size changed are rebuilt: switching between two-plane (half-width eyes) and
+// alternating (full-width eyes) frames keeps the menu quad and its last image.
+bool EnsureSwapchains(UINT w, UINT h, UINT eyeW)
 {
-    if (S.eyes[0].handle && S.eyes[1].handle && S.quad.handle && S.eyes[0].w == w && S.eyes[0].h == h)
-        return true;
+    const bool eyesOk = S.eyes[0].handle && S.eyes[1].handle && S.eyes[0].w == eyeW && S.eyes[1].w == eyeW &&
+                        S.eyes[0].h == h && S.eyes[1].h == h;
+    const bool quadOk = S.quad.handle && S.quad.w == w && S.quad.h == h;
+    if (eyesOk && quadOk) return true;
     // a failed build is not retried every frame for the same size (only after a new session)
-    if (w == S.chainFailW && h == S.chainFailH) return false;
+    if (w == S.chainFailW && h == S.chainFailH && eyeW == S.chainFailEyeW) return false;
     if (S.compUsingChains) return false;  // compositor is submitting them; rebuild on a later frame
-    DestroySwapchains();
-    D3D12_DESCRIPTOR_HEAP_DESC hd = {};
-    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-    hd.NumDescriptors = 29;  // 3 chains x 8 swapchain images + 2+2+1 staging textures
-    if (FAILED(S.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&S.rtvHeap)))) return false;
-    S.rtvInc = S.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-    int sets = S.async ? 2 : 0;
-    if (!CreateChain(S.eyes[0], w, h, 0, 24, sets) || !CreateChain(S.eyes[1], w, h, 8, 26, sets) ||
-        !CreateChain(S.quad, w, h, 16, 28, S.async ? 1 : 0)) {
-        Log("could not create the OpenXR swapchains %ux%u", w, h);
+    if (!S.rtvHeap) {
+        D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        hd.NumDescriptors = 31;  // 3 chains x 8 swapchain images + 3+3+1 staging textures
+        if (FAILED(S.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&S.rtvHeap)))) return false;
+        S.rtvInc = S.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    }
+    // Queued copies may still use the old images: nothing is changed unless the GPU drains (else a
+    // later frame tries again), and both sets are judged by that one drain.
+    const bool destroyEyes = !eyesOk && (S.eyes[0].handle || S.eyes[1].handle);
+    const bool destroyQuad = !quadOk && S.quad.handle;
+    if ((destroyEyes || destroyQuad) && !WaitGpuIdle()) return false;
+    int sets = S.async ? kSets : 0;
+    bool ok = true;
+    if (!eyesOk) {
+        if (destroyEyes) DestroyChains(true, false, true);
+        ok = CreateChain(S.eyes[0], eyeW, h, 0, 24, sets) && CreateChain(S.eyes[1], eyeW, h, 8, 27, sets);
+    }
+    if (ok && !quadOk) {
+        if (destroyQuad) DestroyChains(false, true, true);
+        ok = CreateChain(S.quad, w, h, 16, 30, S.async ? 1 : 0);
+    }
+    if (!ok) {
+        Log("could not create the OpenXR swapchains %ux%u (eyes %ux%u)", w, h, eyeW, h);
         DestroySwapchains();  // no half-built set (the size check above looks at every chain)
-        S.chainFailW = w, S.chainFailH = h;
+        S.chainFailW = w, S.chainFailH = h, S.chainFailEyeW = eyeW;
         return false;
     }
-    S.chainFailW = S.chainFailH = 0;
-    Log("OpenXR swapchains created %ux%u", w, h);
+    S.chainFailW = S.chainFailH = S.chainFailEyeW = 0;
+    if (!eyesOk) Log("OpenXR eye swapchains created %ux%u", eyeW, h);
+    if (!quadOk) Log("OpenXR menu swapchain created %ux%u", w, h);
     return true;
 }
 
@@ -941,7 +1331,7 @@ void RecordMirror(ID3D12Resource* bb, Mirror mode)
 }
 
 bool CopyToChain(Chain& chain, ID3D12Resource* bb, DXGI_FORMAT bbFormat, bool sampleMarker = false,
-                 Mirror mirror = Mirror::None, const CursorDraw* cursor = nullptr)
+                 Mirror mirror = Mirror::None, const CursorDraw* cursor = nullptr, UINT srcX = 0, UINT srcW = 0)
 {
     // Async mode draws into the chain's staging texture and never calls OpenXR here: on some
     // runtimes (Quest via Steam Link) swapchain calls block until the next headset refresh, which
@@ -995,7 +1385,7 @@ bool CopyToChain(Chain& chain, ID3D12Resource* bb, DXGI_FORMAT bbFormat, bool sa
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = chain.rtvBase;
     rtv.ptr += (SIZE_T)idx * S.rtvInc;
     if (S.async) rtv = chain.stagingRtv[chain.writeSet];
-    S.blit.Record(S.cl, bb, bbFormat, rtv, chain.w, chain.h, cursor);
+    S.blit.Record(S.cl, bb, bbFormat, rtv, chain.w, chain.h, cursor, srcX, srcW);
 
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
@@ -1006,10 +1396,15 @@ bool CopyToChain(Chain& chain, ID3D12Resource* bb, DXGI_FORMAT bbFormat, bool sa
         if (!S.async) HoldImage(chain, idx);
         return false;
     }
+    // Async: the compositor's copy out of this staging texture runs on its own queue; the game queue
+    // waits for it on the GPU before drawing over it (never the CPU: that would pace the game)
+    const int set = chain.writeSet;
+    if (S.async && S.cFence && chain.stagingRead[set]) S.queue->Wait(S.cFence, chain.stagingRead[set]);
     ID3D12CommandList* lists[] = {S.cl};
     S.queue->ExecuteCommandLists(1, lists);
     S.allocFence[a] = ++S.fenceValue;
     S.queue->Signal(S.fence, S.allocFence[a]);
+    if (S.async) chain.stagingWritten[set] = S.allocFence[a];
     if (markerSlot >= 0) S.samples[S.sampleCount++] = {S.presentCount, S.allocFence[a], markerSlot, bbFormat};
 
     if (!S.async) {
@@ -1022,6 +1417,30 @@ bool CopyToChain(Chain& chain, ID3D12Resource* bb, DXGI_FORMAT bbFormat, bool sa
 // Frustum that the game renders for an eye given the backbuffer aspect, plus the matching
 // setFovY / setProjectionOffset parameters. GIANTS builds its projection as
 //   t = tan(fovY/2), w = t*aspect, left/right = 2w*offX -/+ w, bottom/top = 2t*offY -/+ t
+// The frustum rendered for an eye on an image of the given aspect (width / height): the eye's field
+// of view, centred when symmetricFrustum is on, widened in one direction to the image's aspect (the
+// image is never stretched). t = tangents left, right, bottom, top; 'rendered' = the same as angles
+// (what is submitted to OpenXR).
+void FitTangents(const XrFovf& eye, float aspect, float t[4], XrFovf& rendered)
+{
+    float l = tanf(eye.angleLeft), r = tanf(eye.angleRight);
+    float d = tanf(eye.angleDown), u = tanf(eye.angleUp);
+    if (g_config.symmetricFrustum) {
+        // Centred frustum enclosing the eye's field of view. Some screen-space effects rebuild
+        // positions assuming a centred projection; costs some extra pixels at the edges.
+        float h = std::max(r, -l), v = std::max(u, -d);
+        l = -h, r = h, d = -v, u = v;
+    }
+    float cx = 0.5f * (r + l), cy = 0.5f * (u + d);
+    float halfH = std::max(0.5f * (u - d), 0.5f * (r - l) / aspect);
+    float halfW = halfH * aspect;
+    t[0] = cx - halfW, t[1] = cx + halfW, t[2] = cy - halfH, t[3] = cy + halfH;
+    rendered.angleLeft = atanf(t[0]);
+    rendered.angleRight = atanf(t[1]);
+    rendered.angleDown = atanf(t[2]);
+    rendered.angleUp = atanf(t[3]);
+}
+
 void ComputeProjection(const XrFovf& eye, float aspect, EyeView& out, XrFovf& rendered)
 {
     float l = tanf(eye.angleLeft), r = tanf(eye.angleRight);
@@ -1038,22 +1457,12 @@ void ComputeProjection(const XrFovf& eye, float aspect, EyeView& out, XrFovf& re
             Log("  recommended render size for the centred frustum: %ux%u (current %ux%u)", w, h, S.bbW, S.bbH);
         }
     }
-    if (g_config.symmetricFrustum) {
-        // Centred frustum enclosing the eye's field of view. Some screen-space effects rebuild
-        // positions assuming a centred projection; costs some extra pixels at the edges.
-        float h = std::max(r, -l), v = std::max(u, -d);
-        l = -h, r = h, d = -v, u = v;
-    }
-    float cx = 0.5f * (r + l), cy = 0.5f * (u + d);
-    float halfH = std::max(0.5f * (u - d), 0.5f * (r - l) / aspect);
-    float halfW = halfH * aspect;
+    float t[4];
+    FitTangents(eye, aspect, t, rendered);
+    float halfW = 0.5f * (t[1] - t[0]), halfH = 0.5f * (t[3] - t[2]);
     out.fovY = 2.0f * atanf(halfH);
-    out.offX = cx / (2.0f * halfW);
-    out.offY = cy / (2.0f * halfH);
-    rendered.angleLeft = atanf(cx - halfW);
-    rendered.angleRight = atanf(cx + halfW);
-    rendered.angleDown = atanf(cy - halfH);
-    rendered.angleUp = atanf(cy + halfH);
+    out.offX = 0.5f * (t[1] + t[0]) / (2.0f * halfW);
+    out.offY = 0.5f * (t[3] + t[2]) / (2.0f * halfH);
 }
 
 // Debug: writes the backbuffer (half resolution) to x64\fs25vr_dump_<frame>_eye<n>.bmp. Stalls the GPU.
@@ -1148,6 +1557,192 @@ void DumpBackbuffer(ID3D12Resource* bb, int eye)
     buf->Release();
 }
 
+// ---------------------------------------------------------------------------------------------
+// two-plane stereo (displayPlanes=4)
+
+// Normalised average of two orientations along the shortest arc.
+XrQuaternionf QAverage(const XrQuaternionf& a, XrQuaternionf b)
+{
+    if (a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w < 0) b = {-b.x, -b.y, -b.z, -b.w};
+    XrQuaternionf q{a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w};
+    float n = sqrtf(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    if (n < 1e-6f) return a;
+    return {q.x / n, q.y / n, q.z / n, q.w / n};
+}
+
+// GetView for a two-plane frame: ONE xrLocateViews gives both eyes for one display time (one head
+// pose, like a stereo camera); the camera goes to the head pose between them and each display plane
+// adds its eye's pose relative to it (BeginStereoFrame). Caller holds S.mtx.
+bool GetHeadView(uint64_t target, EyeView& out)
+{
+
+    XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
+    li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    li.displayTime = S.predictedTime + (XrTime)(S.lag + (S.async ? 1 : 0)) * S.predictedPeriod;
+    // frame lock: the pair is shown exactly lockD headset frames after this frame's slot (the age
+    // is measured from here, so it includes presentLag)
+    const bool paced = S.lockOn && S.slot >= 0;
+    const int64_t lockTarget = paced ? S.slot + S.lockD : -1;
+    if (paced) li.displayTime = TickPdt(lockTarget);
+    li.space = S.local;
+    XrViewState vs{XR_TYPE_VIEW_STATE};
+    XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+    uint32_t n = 0;
+    if (XR_FAILED(xrLocateViews(S.session, &li, &vs, 2, &n, views)) || n != 2) return false;
+    if (!(vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT)) return false;
+
+    if (g_config.debugEyeCant != 0) {
+        // Test of the canted-display path on any headset: each eye turned outward about its own up
+        // axis, both for rendering and in the submitted pose, so the image must still look right
+        // (with less overlap). A wrong rotation convention shows as double vision.
+        for (int e = 0; e < 2; e++) {
+            float a = (e == 0 ? 0.5f : -0.5f) * g_config.debugEyeCant / 57.2958f;  // left eye turns left (+Y)
+            views[e].pose.orientation = QMul(views[e].pose.orientation, {0, sinf(a), 0, cosf(a)});
+        }
+    }
+    FrameRecord& rec = S.ring[target % kRing];
+    rec = FrameRecord{};
+    rec.frame = target;
+    rec.both = true;
+    rec.slot = paced ? S.slot : -1;
+    rec.target = lockTarget;
+    for (int e = 0; e < 2; e++) {
+        rec.eyePose[e] = views[e].pose;
+        rec.eyeFov[e] = views[e].fov;
+    }
+    const XrVector3f& a = views[0].pose.position;
+    const XrVector3f& b = views[1].pose.position;
+    rec.pose.position = {0.5f * (a.x + b.x), 0.5f * (a.y + b.y), 0.5f * (a.z + b.z)};
+    rec.pose.orientation = QAverage(views[0].pose.orientation, views[1].pose.orientation);
+
+    // the camera's own field of view (anything in the engine that reads it, e.g. LOD): vertical,
+    // enclosing both eyes; the planes override the projection itself
+    float up = std::max(tanf(views[0].fov.angleUp), tanf(views[1].fov.angleUp));
+    float down = std::max(-tanf(views[0].fov.angleDown), -tanf(views[1].fov.angleDown));
+    out.fovY = 2.0f * atanf(std::max(up, down));
+    out.offX = out.offY = 0;
+
+    XrPosef p = PoseCompose(PoseInverse(S.recenter), rec.pose);
+    float s = g_config.worldScale;
+    out.eye = 0;
+    out.pos[0] = p.position.x * s;
+    out.pos[1] = p.position.y * s;
+    out.pos[2] = p.position.z * s;
+    out.quat[0] = p.orientation.x;
+    out.quat[1] = p.orientation.y;
+    out.quat[2] = p.orientation.z;
+    out.quat[3] = p.orientation.w;
+    out.frame = target;
+    out.second = false;
+    rec.headView = out;
+    S.cached = out;
+    S.cachedFrame = target;
+    return true;
+}
+
+// The two planes' views for a committed two-plane frame: eye poses relative to the head pose, each
+// eye's frustum fitted to its plane, and one culling frustum enclosing both. Caller holds S.mtx.
+void BuildStereoFrame(FrameRecord& rec, uint32_t bbW, uint32_t bbH, StereoFrame& f)
+{
+    f = StereoFrame{};
+    const uint32_t half = bbW / 2;  // equal halves side by side (an odd last column stays unused)
+    const XrPosef invHead = PoseInverse(rec.pose);
+    const float s = g_config.worldScale;
+    XrQuaternionf rel[2];
+    XrVector3f relPos[2];
+    float recScale[2] = {1, 1};
+    for (int e = 0; e < 2; e++) {
+        StereoPlane& pl = f.plane[e];
+        pl.x = e == 0 ? 0 : half;
+        pl.w = half;
+        pl.h = bbH;
+        XrPosef r = PoseCompose(invHead, rec.eyePose[e]);
+        rel[e] = r.orientation;
+        relPos[e] = {r.position.x * s, r.position.y * s, r.position.z * s};
+        pl.pos[0] = relPos[e].x, pl.pos[1] = relPos[e].y, pl.pos[2] = relPos[e].z;
+        pl.quat[0] = r.orientation.x, pl.quat[1] = r.orientation.y;
+        pl.quat[2] = r.orientation.z, pl.quat[3] = r.orientation.w;
+        XrFovf rendered;
+        const XrFovf& raw = rec.eyeFov[e];
+        FitTangents(raw, (float)pl.w / (float)pl.h, pl.tan, rendered);
+        if (e == 0) {
+            // the frustum's span before fitting it to the plane / the eye's own span (which the
+            // runtime's recommended size covers): independent of the current plane shape
+            float l = tanf(raw.angleLeft), r = tanf(raw.angleRight), d = tanf(raw.angleDown), u = tanf(raw.angleUp);
+            float sw = g_config.symmetricFrustum ? 2.0f * std::max(r, -l) : r - l;
+            float sh = g_config.symmetricFrustum ? 2.0f * std::max(u, -d) : u - d;
+            recScale[0] = sw / std::max(1e-4f, r - l);
+            recScale[1] = sh / std::max(1e-4f, u - d);
+        }
+        rec.eyeFov[e] = rendered;  // submitted with the image
+    }
+
+    // Culling frustum in head axes: the tangents of every eye frustum edge (eye rotation applied),
+    // then the apex moved back (+Z) until both eye positions are inside. A cone that contains a
+    // point and all of that point's ray directions contains that point's whole frustum. Depth: an
+    // eye's far corner (eye + far * d, d = (tx, ty, -1) rotated) lies at head depth far * -d.z plus
+    // the eye's own depth, which a rotated eye makes more than far: the display hook scales the
+    // culling far distance by cullFarScale and adds cullFarAdd. The near plane, measured from the
+    // apex behind the eyes, is nearer than the eyes' own (conservative).
+    // The near distance is scaled by the smallest such forward component: an eye's near corner lies
+    // at head depth (from the apex) >= near * -d.z, as the apex is behind both eyes.
+    constexpr float kMinFwd = 0.001f;  // tangent 1000
+    float maxFwd = 1.0f, minFwd = 1.0f;
+    float t[4] = {1e9f, -1e9f, 1e9f, -1e9f};
+    for (int e = 0; e < 2; e++) {
+        const float* et = f.plane[e].tan;
+        for (int i = 0; i < 4; i++) {
+            XrVector3f d = QRot(rel[e], {et[i & 1], et[2 + (i >> 1)], -1.0f});
+            float fwd = -d.z;
+            maxFwd = std::max(maxFwd, fwd);
+            if (fwd < kMinFwd) {
+                // an edge at or beyond ~89.9 degrees off the head's forward axis: no frustum holds
+                // it (BeginStereoFrame then falls back to alternating eyes)
+                f.cullClipped = true;
+                fwd = kMinFwd;
+            }
+            minFwd = std::min(minFwd, fwd);
+            t[0] = std::min(t[0], d.x / fwd), t[1] = std::max(t[1], d.x / fwd);
+            t[2] = std::min(t[2], d.y / fwd), t[3] = std::max(t[3], d.y / fwd);
+        }
+    }
+    t[0] = std::min(t[0], -0.01f), t[1] = std::max(t[1], 0.01f);
+    t[2] = std::min(t[2], -0.01f), t[3] = std::max(t[3], 0.01f);
+    float back = 0;
+    for (int e = 0; e < 2; e++) {
+        const XrVector3f& q = relPos[e];
+        // forward distance from the apex (0,0,back) to q is back - q.z; need t0 <= q.x/(back-q.z) <= t1
+        back = std::max(back, q.z + (q.x < 0 ? q.x / t[0] : q.x / t[1]));
+        back = std::max(back, q.z + (q.y < 0 ? q.y / t[2] : q.y / t[3]));
+    }
+    f.cullPos[0] = 0, f.cullPos[1] = 0, f.cullPos[2] = back;
+    memcpy(f.cullTan, t, sizeof(t));
+    f.cullFarScale = maxFwd;
+    f.cullNearScale = minFwd;
+    float eyeDepth = 0;
+    for (int e = 0; e < 2; e++) eyeDepth = std::max(eyeDepth, -relPos[e].z);
+    f.cullFarAdd = back + eyeDepth;
+
+    static ULONGLONG lastLog = 0;
+    if (GetTickCount64() - lastLog > 10000) {
+        lastLog = GetTickCount64();
+        for (int e = 0; e < 2; e++) {
+            const StereoPlane& pl = f.plane[e];
+            float angle = 2.0f * acosf(std::min(1.0f, fabsf(pl.quat[3]))) * 57.2958f;
+            Log("two-plane eye %d: offset %.1f %.1f %.1f mm, rotation %.2f deg, tangents l %.4f r %.4f b %.4f t %.4f, plane %u,0 %ux%u",
+                e, pl.pos[0] * 1000, pl.pos[1] * 1000, pl.pos[2] * 1000, angle, pl.tan[0], pl.tan[1], pl.tan[2],
+                pl.tan[3], pl.x, pl.w, pl.h);
+        }
+        Log("two-plane cull frustum: apex +%.1f mm back, tangents l %.4f r %.4f b %.4f t %.4f, near x%.4f, far x%.4f + %.1f mm",
+            back * 1000, t[0], t[1], t[2], t[3], f.cullNearScale, f.cullFarScale, f.cullFarAdd * 1000);
+        if (S.recW && S.recH) {
+            // backbuffer giving the runtime's recommended pixel density over the rendered frusta
+            UINT w = ((UINT)(S.recW * recScale[0]) + 7) & ~7u, h = ((UINT)(S.recH * recScale[1]) + 7) & ~7u;
+            Log("  recommended game resolution for two planes: %ux%u (current %ux%u)", 2 * w, h, bbW, bbH);
+        }
+    }
+}
+
 bool TryInit()
 {
     if (S.fatal || !S.device || !S.queue) return false;
@@ -1179,8 +1774,8 @@ void OnSwapChainCreated(ID3D12CommandQueue* queue, IDXGISwapChain* swap)
     ID3D12Device* dev = nullptr;  // a new reference: S.device keeps one, any other is released
     if (FAILED(queue->GetDevice(IID_PPV_ARGS(&dev)))) return;
     const bool newDevice = S.device && S.device != dev;
-    // the session is bound to the queue it was created with, and the runtime waits on that queue
-    // for our copies: a new queue needs a new session too
+    // sync mode binds the session to the game queue, and the runtime waits on that queue for our
+    // copies: a new queue needs a new session too (async binds our own queue; restarted anyway)
     const bool newQueue = S.queue && S.queue != queue;
     if (newDevice || newQueue) {
         Log(newDevice ? "swap chain created on a new device; restarting VR"
@@ -1276,22 +1871,66 @@ void CopyFrame(IDXGISwapChain* swap)
     S.bbW = (UINT)desc.Width;
     S.bbH = desc.Height;
 
-    if ((S.shouldRender || g_config.forceRender || S.async) && EnsureSwapchains(S.bbW, S.bbH)) {
+    // Each presented frame is routed by the layout it was RENDERED with (latched in the display hook),
+    // never by the current mode: with presentLag > 0 a mode change reaches Present frames later.
+    // A head view the engine did not render with two planes (the mod did not confirm placing the
+    // camera, or the frame was not two-plane after all) is one centred image: shown flat.
+    const FrameRecord& rec = S.ring[S.presentCount % kRing];
+    const bool current = rec.frame == S.presentCount;
+    const StereoPlane* pl = rec.planes.plane;
+    const bool both = current && rec.both && rec.latched && pl[0].w == S.bbW / 2 && pl[0].w > 0 &&
+                      pl[1].w == pl[0].w && pl[1].x == pl[0].w && pl[0].h == S.bbH && pl[1].h == S.bbH;
+    const bool stereo = current && (!rec.both || both);
+    // eye swapchains: half the backbuffer for two-plane frames, all of it for alternating eyes; flat
+    // frames keep whatever eye chains exist (no rebuild on every menu)
+    UINT eyeW = both ? pl[0].w : stereo ? S.bbW : (PlanesMode() ? S.bbW / 2 : S.bbW);
+    if (!stereo && S.eyes[0].handle && S.eyes[0].h == S.bbH) eyeW = S.eyes[0].w;  // flat: eyes untouched
+    if ((S.shouldRender || g_config.forceRender || S.async) && EnsureSwapchains(S.bbW, S.bbH, eyeW)) {
         // the game draws the OS cursor, which is not part of the backbuffer; draw one into the copy
         CursorDraw cursor;
         if (g_config.showCursor && CursorInBackbuffer(S.bbW, S.bbH, cursor.x, cursor.y)) {
             cursor.visible = true;
             cursor.unit = std::max(1.0f, (float)S.bbH / 1080.0f * 1.25f);
         }
-        const FrameRecord& rec = S.ring[S.presentCount % kRing];
-        bool stereo = rec.frame == S.presentCount;
         S.cur.shouldRender = S.shouldRender;
         S.cur.eye = stereo ? rec.eye : -1;
+        S.curBoth = both;
         if (stereo && S.dumpRemaining > 0) {
             DumpBackbuffer(bb, rec.eye);
             S.dumpRemaining--;
         }
-        if (stereo) {
+        if (both) {
+            if (S.calibrating && !IsCalibFormat(desc.Format))
+                FinishCalibration("backbuffer format cannot be sampled, keeping configured value");
+            S.pairMask = 0;  // nothing from alternating frames carries over
+            if (!S.lastWasStereo) S.eyeValid[0] = S.eyeValid[1] = false;  // stale images from before a menu
+            // Both halves, then the pair is published at once (async: the compositor takes it with its
+            // poses under the lock; a failed copy publishes nothing and the previous pair stays shown).
+            // The cursor is drawn only into the flat menu screen: in one eye it would not fuse.
+            bool ok = true;
+            if (S.async) InvalidateSet(S.eyes[0].writeSet);  // drawn over now
+            for (int e = 0; e < 2 && ok; e++) {
+                ok = CopyToChain(S.eyes[e], bb, desc.Format, e == 0 && S.calibrating, Mirror::None, nullptr, pl[e].x, pl[e].w);
+            }
+            if (ok && S.async) {
+                int set = S.eyes[0].writeSet;
+                const float yaw[2] = {rec.yaw, rec.yaw};
+                const bool hasYaw[2] = {rec.hasYaw, rec.hasYaw};
+                const uint32_t gen[2] = {rec.turnGen, rec.turnGen};
+                PublishPair(set, rec.eyePose, rec.eyeFov, yaw, hasYaw, gen, rec.slot, rec.target);
+                for (int e = 0; e < 2; e++) S.eyes[e].writeSet = (set + 1) % kSets;  // the next pair goes into the next textures
+            } else if (ok) {
+                for (int e = 0; e < 2; e++) {
+                    S.eyeValid[e] = true;
+                    S.eyePose[e] = rec.eyePose[e];
+                    S.eyeFov[e] = rec.eyeFov[e];
+                    S.eyeYaw[e] = rec.yaw;
+                    S.eyeHasYaw[e] = rec.hasYaw;
+                    S.eyeGen[e] = rec.turnGen;
+                }
+            }
+            S.mirrorValid = false;
+        } else if (stereo) {
             if (S.calibrating && !IsCalibFormat(desc.Format))
                 FinishCalibration("backbuffer format cannot be sampled, keeping configured value");
             Mirror m = EnsureMirror(bb) ? (rec.eye == 0 ? Mirror::Save : Mirror::Restore) : Mirror::None;
@@ -1302,6 +1941,7 @@ void CopyFrame(IDXGISwapChain* swap)
             }
             const bool closer = IsSecondOfPair(rec.frame);  // completes a pair
             if (S.async && !closer) S.pairMask = 0;  // a new pair starts
+            if (S.async) InvalidateSet(S.eyes[rec.eye].writeSet);  // drawn over now
             if (CopyToChain(S.eyes[rec.eye], bb, desc.Format, S.calibrating, m, &cursor)) {
                 if (S.async) {  // the compositor submits complete pairs (and sets eyeValid/eyePose)
                     S.pairMask |= 1 << rec.eye;
@@ -1313,16 +1953,8 @@ void CopyFrame(IDXGISwapChain* swap)
                     if (closer) {
                         if (S.pairMask == 3) {
                             int set = S.eyes[rec.eye].writeSet;
-                            S.readySet = set;
-                            for (int e = 0; e < 2; e++) {
-                                S.readyPose[e] = S.pairPose[e];
-                                S.readyFov[e] = S.pairFov[e];
-                                S.readyYaw[e] = S.pairYaw[e];
-                                S.readyHasYaw[e] = S.pairHasYaw[e];
-                                S.readyGen[e] = S.pairGen[e];
-                                S.eyes[e].writeSet = set ^ 1;  // the next pair goes into the other textures
-                            }
-                            S.pairReady = true;
+                            PublishPair(set, S.pairPose, S.pairFov, S.pairYaw, S.pairHasYaw, S.pairGen, -1, -1);
+                            for (int e = 0; e < 2; e++) S.eyes[e].writeSet = (set + 1) % kSets;  // the next pair goes into the next textures
                         }
                         S.pairMask = 0;
                     }
@@ -1345,7 +1977,8 @@ void CopyFrame(IDXGISwapChain* swap)
         S.lastWasStereo = stereo;
         if (!stereo) S.mirrorValid = false;
         if (g_config.debugLog)
-            Log("present %llu: %s eye %d", S.presentCount, stereo ? "stereo" : "flat", stereo ? rec.eye : -1);
+            Log("present %llu: %s eye %d", S.presentCount, both ? "two-plane" : stereo ? "stereo" : "flat",
+                stereo && !both ? rec.eye : -1);
     }
     bb->Release();
 }
@@ -1416,9 +2049,10 @@ bool PrepareStagingCopies(ID3D12Device* device)
 }
 
 // Compositor thread: copies each marked staging texture into its acquired swapchain image. Only
-// after PrepareStagingCopies succeeded. Called with the state lock held, so the game thread cannot
-// draw into a staging texture until the copy has been submitted (the GPU executes the queue in
-// submission order).
+// after PrepareStagingCopies succeeded. Runs on the compositor's own queue, called with the state
+// lock held: the copy GPU-waits for the game-queue draws into the staging textures it reads, and
+// records its own fence value on them before the game thread can draw into them again (CopyToChain
+// makes the game queue wait for it).
 int RecordStagingCopies(Chain* chains[3], const bool copy[3], const uint32_t idx[3], const int set[3])
 {
     int a = S.cIndex;
@@ -1426,8 +2060,10 @@ int RecordStagingCopies(Chain* chains[3], const bool copy[3], const uint32_t idx
     S.cAlloc[a]->Reset();
     S.cList->Reset(S.cAlloc[a], nullptr);
     int n = 0;
+    UINT64 written = 0;
     for (int i = 0; i < 3; i++) {
         if (!copy[i]) continue;
+        written = std::max(written, chains[i]->stagingWritten[set[i]]);
         ID3D12Resource* img = chains[i]->images[idx[i]];
         ID3D12Resource* src = chains[i]->staging[set[i]];
         D3D12_RESOURCE_BARRIER b[2] = {};
@@ -1449,10 +2085,13 @@ int RecordStagingCopies(Chain* chains[3], const bool copy[3], const uint32_t idx
         n++;
     }
     if (FAILED(S.cList->Close())) return 0;  // recording failed (device lost): nothing copied
+    if (written) S.cQueue->Wait(S.fence, written);
     ID3D12CommandList* lists[] = {S.cList};
-    S.queue->ExecuteCommandLists(1, lists);
+    S.cQueue->ExecuteCommandLists(1, lists);
     S.cAllocFence[a] = ++S.cFenceValue;
-    S.queue->Signal(S.cFence, S.cAllocFence[a]);
+    S.cQueue->Signal(S.cFence, S.cAllocFence[a]);
+    for (int i = 0; i < 3; i++)
+        if (copy[i]) chains[i]->stagingRead[set[i]] = S.cAllocFence[a];
     return n;
 }
 
@@ -1502,11 +2141,14 @@ void CompositorFrame()
     Chain* chains[3] = {&S.eyes[0], &S.eyes[1], &S.quad};
     bool copy[3] = {false, false, false};
     ID3D12Device* device;
+    int64_t tick;
     {
         std::lock_guard<std::recursive_mutex> lock(S.mtx);
         S.compUsingChains = true;
         device = S.device;  // changes only with this thread stopped
-        for (int i = 0; i < 2; i++) copy[i] = S.pairReady && chains[i]->handle && chains[i]->staging[1];
+        tick = AdvanceTick(fs.predictedDisplayTime, w1);
+        const bool pair = PickPair(tick) >= 0;
+        for (int i = 0; i < 2; i++) copy[i] = pair && chains[i]->handle && chains[i]->staging[kSets - 1];
         copy[2] = chains[2]->staged && chains[2]->handle && chains[2]->staging[0];
     }
 
@@ -1539,23 +2181,35 @@ void CompositorFrame()
     bool written[3] = {false, false, false};
     {
         std::lock_guard<std::recursive_mutex> lock(S.mtx);
-        // the newest pair: the game may have published another since step 1 (into the other
-        // staging textures), which is read together with its poses here under the lock
-        const int set[3] = {S.readySet, S.readySet, 0};
-        if (canRecord) copied = RecordStagingCopies(chains, copy, idx, set);
-        // nothing recorded (GPU wait gave up): the images stay checked out unwritten (step 4) and
-        // the previous images and poses stay in use
-        for (int i = 0; i < 3; i++) written[i] = copy[i] && copied > 0;
-        for (int e = 0; e < 2; e++)
-            if (written[e]) {
-                S.eyePose[e] = S.readyPose[e];
-                S.eyeFov[e] = S.readyFov[e];
-                S.eyeYaw[e] = S.readyYaw[e];
-                S.eyeHasYaw[e] = S.readyHasYaw[e];
-                S.eyeGen[e] = S.readyGen[e];
+        // the pair to show, picked again: the game may have published another since step 1 (into
+        // the other staging textures) or started drawing over the one picked then; it is read
+        // together with its poses here under the lock
+        const int ps = PickPair(tick);
+        bool record[3] = {copy[0] && ps >= 0, copy[1] && ps >= 0, copy[2]};
+        const int set[3] = {std::max(ps, 0), std::max(ps, 0), 0};
+        if (canRecord) copied = RecordStagingCopies(chains, record, idx, set);
+        // nothing recorded (GPU wait gave up, or no pair to show after all): the images stay
+        // checked out unwritten (step 4) and the previous images and poses stay in use
+        for (int i = 0; i < 3; i++) written[i] = record[i] && copied > 0;
+        if (written[0] || written[1]) {
+            const Published& p = S.pub[ps];
+            for (int e = 0; e < 2; e++) {
+                S.eyePose[e] = p.pose[e];
+                S.eyeFov[e] = p.fov[e];
+                S.eyeYaw[e] = p.yaw[e];
+                S.eyeHasYaw[e] = p.hasYaw[e];
+                S.eyeGen[e] = p.gen[e];
                 S.eyeValid[e] = true;
             }
-        if (written[0] || written[1]) S.pairReady = false;
+            for (const Published& o : S.pub)  // still-valid older paced pairs it overtakes are never shown
+                if (&o != &p && o.valid && o.slot >= 0 && o.seq > S.shownSeq && o.seq < p.seq) {
+                    S.winDropped++;
+                    S.statDropped++;
+                }
+            if (p.slot >= 0) LockSample(p, tick);
+            S.shownSeq = p.seq;
+        }
+        LockControl(tick);
         if (written[2]) {
             S.quadValid = true;
             chains[2]->staged = false;
@@ -1704,13 +2358,21 @@ void LogStats()
 {
     S.statPresents++;
     if (S.cur.eye >= 0) S.statStereo++;
+    if (S.cur.eye >= 0 && S.curBoth) S.statBoth++;
+    S.curBoth = false;
+    LARGE_INTEGER t = Now();
+    if (S.statLastPresent.QuadPart) S.statWorstFrame = std::max(S.statWorstFrame, Seconds(S.statLastPresent, t));
+    S.statLastPresent = t;
     ULONGLONG now = GetTickCount64();
     if (!S.statStart) S.statStart = now;
     if (now - S.statStart < 10000) return;
     double sec = (now - S.statStart) / 1000.0;
     double n = (double)std::max<uint64_t>(1, S.statPresents);
-    Log("frame rate: %.1f fps (%.1f stereo frames/s = %.1f updates per eye/s), render %ux%u%s", S.statPresents / sec,
-        S.statStereo / sec, S.statStereo / sec / 2, S.bbW, S.bbH, S.shouldRender ? "" : " [headset not rendering]");
+    // a two-plane frame updates both eyes, an alternating one only its own eye
+    double eyeUpdates = (S.statBoth + (S.statStereo - S.statBoth) / 2.0) / sec;
+    Log("frame rate: %.1f fps, slowest frame %.1f ms (%.1f stereo frames/s, %.1f of them both eyes = %.1f updates per eye/s), render %ux%u%s",
+        S.statPresents / sec, S.statWorstFrame * 1000, S.statStereo / sec, S.statBoth / sec, eyeUpdates, S.bbW, S.bbH,
+        S.shouldRender ? "" : " [headset not rendering]");
     Log("  per frame CPU: game %.1f ms, VR submit %.1f ms, Present %.1f ms, waiting for headset %.1f ms%s",
         S.tGame / n * 1000, S.tSubmit / n * 1000, S.tPresent / n * 1000, S.async ? 0.0 : S.tWait / n * 1000,
         S.async ? " (async: headset paced separately)" : "");
@@ -1722,14 +2384,24 @@ void LogStats()
             "begin %.2f ms, image acquire %.2f ms, end %.2f ms",
             S.compFrames / sec, S.cEyeImages / sec, S.cWait / cn * 1000, S.cBegin / cn * 1000,
             S.cAcquire / cn * 1000, S.cEnd / cn * 1000);
-        if (S.statStereo)
+        if (S.statStereo > S.statBoth)
             Log("  stereo pairs straddling a headset frame (both eyes from one head pose): %.0f%%",
-                100.0 * S.statPairsAligned / std::max(1.0, S.statStereo / 2.0));
+                100.0 * S.statPairsAligned / std::max(1.0, (S.statStereo - S.statBoth) / 2.0));
         if (S.statStereo && g_config.turnReprojection)
             Log("  turn correction: largest %.1f deg (%s)", S.statTurnMax * 57.2958,
                 S.turnCount ? "mod reports the camera heading" : "no heading from the mod");
         S.statPairsAligned = 0;
         S.statTurnMax = 0;
+        if (S.statLockFrames) {
+            const double hz = S.tickPeriod > 0 ? 1e9 / S.tickPeriod : 0;
+            Log("  frame lock: %.1f fps (every %d headset frames at %.1f Hz), image age %d headset frames (%.1f ms); "
+                "pairs on time %llu, late %llu, dropped %llu; game overran its slot %llu times; paced %.1f ms per frame",
+                hz / S.lockN, S.lockN, hz, S.lockD, S.lockD * S.tickPeriod / 1e6, (unsigned long long)S.statOnTime,
+                (unsigned long long)S.statLate, (unsigned long long)S.statDropped, (unsigned long long)S.statOverrun,
+                S.tLockSleep / n * 1000);
+        }
+        S.statOnTime = S.statLate = S.statDropped = S.statOverrun = S.statLockFrames = 0;
+        S.tLockSleep = 0;
         S.compFrames = 0;
         S.cWait = S.cBegin = S.cAcquire = S.cEnd = 0;
         S.cEyeImages = 0;
@@ -1739,16 +2411,94 @@ void LogStats()
         Log("  per frame GPU: game %.2f ms (left eye %.2f, right eye %.2f), VR copy %.2f ms; main loop CPU left %.2f / right %.2f ms",
             g.gpuFrame, g.gpuFrameL, g.gpuFrameR, g.gpuVr, g.runFrameL, g.runFrameR);
     }
-    S.statPresents = S.statStereo = 0;
+    S.statPresents = S.statStereo = S.statBoth = 0;
+    S.statWorstFrame = 0;
     S.tGame = S.tWait = S.tSubmit = S.tPresent = S.tLockWait = S.tChainWait = 0;
     S.statStart = now;
 }
 
+void PostPresentLocked();
+
+// Frame lock (game thread, right after Present, state lock held): the next game frame starts just
+// after headset frame slot + N begins (or, after an overrun, just after the next headset frame
+// that has not begun yet). Returns the QPC time to sleep until (0: not paced).
+LONGLONG NextSlot(bool stereo)
+{
+    const bool want = FrameLockWanted(stereo);
+    if (want != S.lockOn) {
+        Log("frame lock %s", want ? "on" : g_config.frameLock == 0 ? "off" : "paused (two-plane stereo frames only)");
+        S.lockOn = want;
+    }
+    if (!want) {
+        S.slot = -1;
+        return 0;
+    }
+    const double perTick = S.tickPeriod * QpcPerNs();
+    const LONGLONG phase = (LONGLONG)(1e6 * QpcPerNs());  // 1 ms after the compositor's xrWaitFrame returns
+    const LONGLONG now = Now().QuadPart;
+    int64_t t = S.slot >= 0 ? S.slot + S.lockN : S.tick + 1;
+    if (t > S.tick + 2 * S.lockN + 2) t = S.tick + 1;  // stale (e.g. the clock restarted)
+    if (TickQpc(t) + phase < now) {
+        if (S.slot >= 0) {
+            S.winOverruns++;
+            S.statOverrun++;
+        }
+        int64_t ahead = (int64_t)std::ceil((double)(now - phase - S.tickQpc.QuadPart) / perTick);
+        t = S.tick + std::max<int64_t>(0, ahead);
+    }
+    S.slot = t;
+    S.winFrames++;
+    S.statLockFrames++;
+    return TickQpc(t) + phase;
+}
+
+void SleepUntil(LONGLONG qpc)
+{
+    static HANDLE timer = [] {
+        HANDLE h = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */,
+                                          TIMER_ALL_ACCESS);
+        return h ? h : CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+    }();
+    LONGLONG left = qpc - Now().QuadPart;
+    if (left <= 0) return;
+    double ns = std::min((double)left / QpcPerNs(), 100e6);  // never more than 100 ms
+    if (timer) {
+        LARGE_INTEGER due;
+        due.QuadPart = -(LONGLONG)(ns / 100);  // relative, 100 ns units
+        if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+            WaitForSingleObject(timer, 200);
+            return;
+        }
+    }
+    Sleep(std::max<DWORD>(1, (DWORD)(ns / 1e6)));
+}
+
 void OnPostPresent()
 {
-    LARGE_INTEGER lockStart = Now();
+    LONGLONG wake = 0;
+    {
+        LARGE_INTEGER lockStart = Now();
+        std::lock_guard<std::recursive_mutex> lock(S.mtx);
+        S.tLockWait += Seconds(lockStart, Now());
+        const bool stereo = S.cur.eye >= 0 && S.curBoth;  // the frame just presented (LogStats resets it)
+        PostPresentLocked();
+        wake = NextSlot(stereo);
+        if (!wake) {
+            S.tFrameStart = Now();
+            return;
+        }
+    }
+    // paced: wait without the state lock (the compositor and the mod's view queries need it)
+    LARGE_INTEGER s0 = Now();
+    for (int i = 0; i < 8 && Now().QuadPart < wake; i++) SleepUntil(wake);
+    LARGE_INTEGER s1 = Now();
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
-    S.tLockWait += Seconds(lockStart, Now());
+    S.tLockSleep += Seconds(s0, s1);
+    S.tFrameStart = s1;
+}
+
+void PostPresentLocked()
+{
     if (S.tPresentStart.QuadPart) {
         S.cur.present = Seconds(S.tPresentStart, Now());
         S.tPresent += S.cur.present;
@@ -1767,7 +2517,6 @@ void OnPostPresent()
             Log("dump: saving the next 4 stereo frames");
         }
     }
-    S.tFrameStart = Now();
 }
 
 void OnResizeBuffers()
@@ -1793,6 +2542,18 @@ bool GetView(EyeView& out)
         out = S.cached;
         return true;
     }
+
+    // A view asked again for the same frame (cache reset in between, e.g. the mode changed) after
+    // the engine already rendered or rejected it as a two-plane frame: the record must stay as
+    // rendered, so the same head pose is returned whatever the mode is now.
+    const FrameRecord& used = S.ring[target % kRing];
+    if (used.frame == target && used.both && (used.latched || used.rejected)) {
+        out = used.headView;
+        S.cached = out;
+        S.cachedFrame = target;
+        return true;
+    }
+    if (PlanesMode()) return GetHeadView(target, out);
 
     int eye = EyeOfFrame(target);
     XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
@@ -1825,6 +2586,7 @@ bool GetView(EyeView& out)
     rec.eye = eye;
     rec.pose = views[eye].pose;
     rec.hasYaw = false;  // set by SetTurn once the mod has placed the camera
+    rec.both = rec.committed = rec.latched = false;
     ComputeProjection(views[eye].fov, (float)S.bbW / (float)S.bbH, out, rec.fov);
 
     XrPosef p = PoseCompose(PoseInverse(S.recenter), views[eye].pose);
@@ -1844,6 +2606,56 @@ bool GetView(EyeView& out)
     return true;
 }
 
+bool BeginStereoFrame(uint32_t bbW, uint32_t bbH, StereoFrame& out)
+{
+    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    if (!S.running || !PlanesMode() || bbW < 2 || bbH == 0) return false;
+    // the view the mod placed the camera for this frame (GetView's target)
+    uint64_t target = S.presentCount + (uint64_t)S.lag;
+    FrameRecord& rec = S.ring[target % kRing];
+    if (rec.frame != target || !rec.both || !rec.committed || rec.rejected) return false;
+    if (!rec.latched) {
+        BuildStereoFrame(rec, bbW, bbH, rec.planes);
+        if (rec.planes.cullClipped) {
+            S.planesUnfit = true;
+            rec.rejected = true;
+            Log("two-plane: an eye view reaches 90 degrees or more off the head axis, which one culling frustum cannot hold; eyes alternate");
+            return false;
+        }
+        rec.latched = true;
+    } else if (rec.planes.plane[0].w != bbW / 2 || rec.planes.plane[0].h != bbH) {
+        // a second render with another backbuffer size in the same frame renders mono: this
+        // frame is then not shown as a pair (for good: later renders do not re-arm it)
+        rec.latched = false;
+        rec.rejected = true;
+        return false;
+    }
+    out = rec.planes;
+    return true;
+}
+
+void CommitView(uint64_t frame)
+{
+    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    FrameRecord& rec = S.ring[frame % kRing];
+    if (rec.frame == frame && rec.both) rec.committed = true;
+}
+
+void SetStereoBlocked(bool blocked)
+{
+    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    if (blocked == S.stereoBlocked) return;
+    S.stereoBlocked = blocked;
+    S.cachedFrame = ~0ull;  // the next view is of the other kind
+    Log("two-plane stereo %s", blocked ? "blocked by the mod (upscaler or frame generation on): eyes alternate" : "allowed again");
+}
+
+bool StereoPlanesWanted()
+{
+    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    return S.running && PlanesMode();
+}
+
 void SetSymmetricFrustum(bool on)
 {
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
@@ -1857,7 +2669,7 @@ void SetTurn(double renderYaw, double liveYaw, double key, int context)
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
     if (!S.running) return;
     // the live heading, unwrapped against the previous sample
-    bool second = S.cachedFrame != ~0ull && IsSecondOfPair(S.cachedFrame);
+    bool second = !PlanesMode() && S.cachedFrame != ~0ull && IsSecondOfPair(S.cachedFrame);
     if (S.turnCount > 0) {
         const TurnSample& prev = S.turn[S.turnCount - 1];
         double yaw = prev.yaw + WrapAngle(liveYaw - prev.yaw);
@@ -1902,7 +2714,7 @@ void RequestRecenter()
 bool NextFrameIsSecondEye()
 {
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
-    if (!S.running || !S.lastWasStereo) return false;
+    if (!S.running || !S.lastWasStereo || PlanesMode()) return false;  // two planes: no frozen frames
     uint64_t next = S.presentCount + (uint64_t)S.lag;
     return IsSecondOfPair(next);
 }
