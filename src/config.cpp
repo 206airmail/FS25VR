@@ -50,6 +50,7 @@ const Key kKeys[] = {
     {L"hudWidth", kFloat, &C.hudWidth, 0.1f, 40.0f, true, 0, true},  // old: hudSize when that is not set
     {L"hudHeight", kFloat, &C.hudHeight, -10.0f, 10.0f, true, kLive},
     {L"hudSplit", kBool, &C.hudSplit, 0, 1, true, kLive},
+    {L"curvedPanels", kBool, &C.curvedPanels, 0, 1, true, kLive},
     // HUD panel placements (index = vr::HudPanel; HudPlacement finds them by these names)
     {L"hudHelpYaw", kFloat, &C.hudPanelYaw[0], -90.0f, 90.0f, true, kLive},
     {L"hudHelpPitch", kFloat, &C.hudPanelPitch[0], -90.0f, 90.0f, true, kLive},
