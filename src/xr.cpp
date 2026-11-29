@@ -11,6 +11,7 @@
 #include "blit.h"
 #include "config.h"
 #include "controllers.h"
+#include "depth.h"
 #include "display.h"
 #include "foveation.h"
 #include "log.h"
@@ -33,9 +34,10 @@
 namespace {
 
 constexpr int kRing = 16;
-// Game-thread command allocators in flight: three frames of three copies (two-plane frames copy each
-// eye half separately, and the HUD), so reusing one never waits for the GPU to finish the previous frame.
-constexpr int kAllocs = 9;
+// Game-thread command allocators in flight: three frames of five copies (two-plane frames copy each
+// eye half separately, the HUD, and each eye's depth), so reusing one never waits for the GPU to
+// finish the previous frame.
+constexpr int kAllocs = 15;
 // Largest presentLag: a frame record (ring slot target % kRing) must survive from GetView until its
 // Present, with room for the frames in between.
 constexpr int kMaxLag = kRing / 2;
@@ -113,6 +115,10 @@ struct Published {
     bool     hasYaw[2]{};
     uint32_t gen[2]{};
     bool     hud = false;        // its HUD is not in the eye images (shown on the HUD layer)
+    // submitDepth: both eyes' depth is in the depth chains' staging textures of this set
+    bool     depth = false;
+    float    depthNear[2]{}, depthFar[2]{};  // XrCompositionLayerDepthInfoKHR nearZ / farZ (metres)
+    XrRect2Di depthRect[2]{};
 };
 constexpr int kMaxAge = 64;
 // Staging sets per eye chain (async mode): the compositor can hold a pair back while the game draws
@@ -154,6 +160,11 @@ struct Chain {
     bool                                     waitPending = false;
     bool                                     held = false;
     uint32_t                                 pendingIndex = 0;
+    // a depth chain (submitDepth): staging textures rest in COPY_SOURCE (no RTVs), images are
+    // handed out in DEPTH_WRITE; 'format' is the swapchain's, 'stagingFormat' the staging textures'
+    bool                                     isDepth = false;
+    DXGI_FORMAT                              format = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT                              stagingFormat = DXGI_FORMAT_UNKNOWN;
 };
 
 struct State {
@@ -192,6 +203,8 @@ struct State {
     bool           hasCylinder = false;  // XR_KHR_composition_layer_cylinder enabled (curvedPanels)
     bool           hasEyeGaze = false;   // XR_EXT_eye_gaze_interaction enabled (foveation=2 at start)
     bool           hasRenderModels = false;  // XR_EXT_render_model + XR_EXT_interaction_render_model enabled (controllerModel)
+    bool           hasDepth = false;     // XR_KHR_composition_layer_depth enabled (submitDepth=1 at start)
+    std::vector<int64_t> swapFormats;    // the session's swapchain formats
     const char*    gazeNote = nullptr;   // why eye-tracked foveation has no gaze (nullptr: it has)
     FovFrame       fovFrame;             // the frame CopyFrame just routed, for fov::OnPresent
     XrSystemId     system = XR_NULL_SYSTEM_ID;
@@ -209,6 +222,18 @@ struct State {
 
     DXGI_FORMAT    chainFormat = DXGI_FORMAT_UNKNOWN;
     Chain          eyes[2];
+    // submitDepth (async): each eye's depth swapchain, at the scene depth's own size (the DLSS input)
+    Chain          depthChain[2];
+    UINT           depthFailW = 0, depthFailH = 0;  // size whose depth swapchain build failed
+    DXGI_FORMAT    depthFailFormat = DXGI_FORMAT_UNKNOWN;
+    bool           depthValid = false;   // the depth chains hold the shown pair's depth (compositor)
+    float          depthNear[2]{}, depthFar[2]{};
+    XrRect2Di      depthRect[2]{};
+    bool           depthSubmitLogged = false;
+    // alternating eyes: the depth of the pair being drawn, per eye
+    bool           pairDepth[2]{};
+    float          pairDepthNear[2]{}, pairDepthFar[2]{};
+    XrRect2Di      pairDepthRect[2]{};
     Chain          quad;
     // HUD layer (async two-plane mode): the engine's UI overlay on its own quad in front of the view
     Chain          hud;
@@ -433,7 +458,10 @@ bool PairDone(int set)
 {
     if (!S.fence) return false;
     UINT64 c = S.fence->GetCompletedValue();  // UINT64_MAX: device lost, not completion
-    return c != UINT64_MAX && c >= std::max(S.eyes[0].stagingWritten[set], S.eyes[1].stagingWritten[set]);
+    UINT64 w = std::max(S.eyes[0].stagingWritten[set], S.eyes[1].stagingWritten[set]);
+    if (S.pub[set].depth)  // (and its depth, copied right after: the compositor's copy waits for it too)
+        w = std::max(w, std::max(S.depthChain[0].stagingWritten[set], S.depthChain[1].stagingWritten[set]));
+    return c != UINT64_MAX && c >= w;
 }
 
 // the game draws into a staging set again: a paced pair still in it that was never shown is dropped
@@ -923,6 +951,9 @@ void DestroyChains(bool eyes, bool quad, bool drained = false, bool hud = false)
     if (eyes) {
         DestroyChain(S.eyes[0], idle);
         DestroyChain(S.eyes[1], idle);
+        DestroyChain(S.depthChain[0], idle);  // (their pairs go with the eyes' pairs)
+        DestroyChain(S.depthChain[1], idle);
+        S.depthValid = false;
         S.eyeValid[0] = S.eyeValid[1] = false;
         for (Published& p : S.pub) p.valid = false;
         S.shownSeq = S.pubSeq;  // nothing published so far is ever shown (or counted as dropped)
@@ -970,6 +1001,10 @@ void DestroySession()
     if (S.view) xrDestroySpace(S.view), S.view = XR_NULL_HANDLE;
     if (S.session) xrDestroySession(S.session), S.session = XR_NULL_HANDLE;
     S.chainFailW = S.chainFailH = 0;
+    S.depthFailW = S.depthFailH = 0;
+    S.depthFailFormat = DXGI_FORMAT_UNKNOWN;
+    depth::SetWanted(false);
+    depth::ReleaseRetired();  // (DestroySwapchains waited for the GPU)
     S.running = false;
     S.frameBegun = false;
     S.tick = -1;  // the frame lock's headset clock restarts with the next session
@@ -1169,6 +1204,14 @@ bool InitInstance()
     bool cylinder = LogInstanceExtensions(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
     // eye gaze (eye-tracked foveation, foveation=2) only when the runtime lists it
     const bool gazeListed = LogInstanceExtensions(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
+    // depth with the eye images (submitDepth=1) only when the runtime lists it
+    const bool depthListed = LogInstanceExtensions(XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME);
+    bool depthExt = depthListed && g_config.submitDepth;
+    static bool depthLogged = false;
+    if (!depthLogged)
+        Log("OpenXR: depth layers (XR_KHR_composition_layer_depth): %s",
+            !depthListed ? "not offered by the runtime" : depthExt ? "offered, enabled" : "offered, not enabled (submitDepth=0)");
+    depthLogged = true;
     bool gaze = gazeListed && g_config.foveation == 2;
     static bool gazeLogged = false;  // (InitInstance runs again while no headset runtime answers)
     if (!gazeLogged)
@@ -1182,7 +1225,7 @@ bool InitInstance()
     // XR_EXT_render_model needs XrUuid: core in 1.1, XR_EXT_uuid under 1.0 (the third name, when listed)
     const bool rmUuid = rmCount == 3;
     bool rmOn = false;  // the controller model extensions are in this attempt
-    const char* exts[6] = {};
+    const char* exts[7] = {};
     uint32_t extCount = 0;
     XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
     auto buildExts = [&](XrVersion version) {
@@ -1198,6 +1241,7 @@ bool InitInstance()
         if (rmOn)
             for (uint32_t i = 0; i < rmCount; i++) exts[extCount++] = rmExts[i];
         if (gaze) exts[extCount++] = XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME;
+        if (depthExt) exts[extCount++] = XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME;
         ci.enabledExtensionCount = extCount;
     };
     buildExts(XR_API_VERSION_1_1);
@@ -1219,19 +1263,22 @@ bool InitInstance()
         inst = XR_NULL_HANDLE;
         r = xrCreateInstance(&ci, &inst);
     }
-    // a runtime that lists an optional extension but refuses it: first the same without eye gaze
-    // (fixed foveation), then without the controller models too (the built-in mesh), then without
-    // the cylinder too (flat panels)
-    for (int drop = 0; drop < 3 && XR_FAILED(r) && r != XR_ERROR_RUNTIME_UNAVAILABLE; drop++) {
-        if (drop == 0 && !gaze) continue;
-        if (drop == 1 && !rmCount) continue;
-        if (drop == 2 && !cylinder) break;
+    // a runtime that lists an optional extension but refuses it: first the same without depth (images
+    // only), then without eye gaze too (fixed foveation), then without the controller models too (the
+    // built-in mesh), then without the cylinder too (flat panels)
+    for (int drop = 0; drop < 4 && XR_FAILED(r) && r != XR_ERROR_RUNTIME_UNAVAILABLE; drop++) {
+        if (drop == 0 && !depthExt) continue;
+        if (drop == 1 && !gaze) continue;
+        if (drop == 2 && !rmCount) continue;
+        if (drop == 3 && !cylinder) break;
         Log("OpenXR: creating the instance failed (%d), retrying without %s", (int)r,
-            drop == 0   ? "XR_EXT_eye_gaze_interaction"
-            : drop == 1 ? "XR_EXT_render_model / XR_EXT_interaction_render_model (the built-in controller mesh is drawn)"
+            drop == 0   ? "XR_KHR_composition_layer_depth (no depth with the eye images)"
+            : drop == 1 ? "XR_EXT_eye_gaze_interaction"
+            : drop == 2 ? "XR_EXT_render_model / XR_EXT_interaction_render_model (the built-in controller mesh is drawn)"
                         : "XR_KHR_composition_layer_cylinder");
-        if (drop == 0) gaze = false;
-        else if (drop == 1) rmCount = 0;
+        if (drop == 0) depthExt = false;
+        else if (drop == 1) gaze = false;
+        else if (drop == 2) rmCount = 0;
         else cylinder = false;
         for (XrVersion v : {XR_API_VERSION_1_1, XR_API_VERSION_1_0}) {
             ci.applicationInfo.apiVersion = v;
@@ -1247,6 +1294,7 @@ bool InitInstance()
     S.hasCylinder = cylinder;
     S.hasEyeGaze = gaze;
     S.hasRenderModels = rmOn;
+    S.hasDepth = depthExt;
     S.gazeNote = gaze                         ? nullptr
                  : !gazeListed                ? "the headset runtime has no XR_EXT_eye_gaze_interaction"
                  : g_config.foveation != 2    ? "eye gaze is enabled only when foveation is 2 at game start"
@@ -1329,6 +1377,8 @@ bool InitSession()
     XR_CHECK(xrEnumerateSwapchainFormats(S.session, 0, &fc, nullptr));
     std::vector<int64_t> formats(fc);
     XR_CHECK(xrEnumerateSwapchainFormats(S.session, fc, &fc, formats.data()));
+    formats.resize(fc);
+    S.swapFormats = formats;
     const DXGI_FORMAT preferred[] = {DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
                                      DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM};
     S.chainFormat = DXGI_FORMAT_UNKNOWN;
@@ -1348,6 +1398,13 @@ bool InitSession()
     }
     snprintf(S.status, sizeof(S.status), "session created, waiting for headset");
     Log("OpenXR session created (swapchain format %d)", S.chainFormat);
+    if (S.hasDepth) {
+        const bool on = S.async;
+        Log("depth: %s", on ? "each eye's depth goes with its image while the game renders with DLSS / DLAA through the "
+                              "displayPlanes=4 DLSS hook (the DLSS depth input; \"depth:\" lines follow once it is seen)"
+                            : "not submitted: needs asyncSubmit=1");
+        depth::SetWanted(on);
+    }
     // (a failure is logged: no controllers / gaze / controller models then)
     ctl::InitSession(S.instance, S.session, S.async, eyeGaze, S.hasRenderModels);
     return true;
@@ -1493,6 +1550,149 @@ bool EnsureHudChain(UINT w, UINT h, UINT copies)
     S.hudImageH = h;
     S.hudCopies = copies;
     Log("OpenXR HUD swapchain created %ux%u (%u HUD image%s)", w, h * copies, copies, copies > 1 ? "s: as drawn, and the centre panel's" : "");
+    return true;
+}
+
+// --- submitDepth (async): each eye's depth (depth.h) -------------------------------------------
+
+// The depth swapchain format for a depth texture's format family (copies keep the family).
+DXGI_FORMAT DepthSwapFormat(DXGI_FORMAT staging)
+{
+    switch (staging) {
+    case DXGI_FORMAT_R32_TYPELESS: return DXGI_FORMAT_D32_FLOAT;
+    case DXGI_FORMAT_R32G8X24_TYPELESS: return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    case DXGI_FORMAT_R24G8_TYPELESS: return DXGI_FORMAT_D24_UNORM_S8_UINT;
+    case DXGI_FORMAT_R16_TYPELESS: return DXGI_FORMAT_D16_UNORM;
+    default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+// A depth chain: the swapchain (written by copies) and kSets staging textures like 'sd' (in COPY_SOURCE).
+bool CreateDepthChain(Chain& c, DXGI_FORMAT swapFormat, const D3D12_RESOURCE_DESC& sd)
+{
+    c.isDepth = true;
+    c.format = swapFormat;
+    c.stagingFormat = sd.Format;
+    D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
+    for (int i = 0; i < kSets; i++)
+        if (FAILED(S.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &sd, D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr,
+                                                     IID_PPV_ARGS(&c.staging[i]))))
+            return false;
+    XrSwapchainCreateInfo ci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    ci.usageFlags = XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+    ci.format = swapFormat;
+    ci.sampleCount = 1;
+    ci.width = (uint32_t)sd.Width;
+    ci.height = sd.Height;
+    ci.faceCount = 1;
+    ci.arraySize = 1;
+    ci.mipCount = 1;
+    XR_CHECK(xrCreateSwapchain(S.session, &ci, &c.handle));
+    uint32_t n = 0;
+    XR_CHECK(xrEnumerateSwapchainImages(c.handle, 0, &n, nullptr));
+    std::vector<XrSwapchainImageD3D12KHR> imgs(n, {XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR});
+    XR_CHECK(xrEnumerateSwapchainImages(c.handle, n, &n, (XrSwapchainImageBaseHeader*)imgs.data()));
+    for (uint32_t i = 0; i < n; i++) c.images.push_back(imgs[i].texture);
+    c.w = (uint32_t)sd.Width;
+    c.h = sd.Height;
+    return !c.images.empty();
+}
+
+// Game thread: eye e's depth chain at the capture's size and format. Rebuilding one waits for the
+// GPU (queued copies may use the old images) and never happens while the compositor uses the chains.
+bool EnsureDepthChain(int e, const depth::Capture& cap)
+{
+    Chain& c = S.depthChain[e];
+    const UINT w = (UINT)cap.desc.Width, h = cap.desc.Height;
+    if (c.handle && c.w == w && c.h == h && c.stagingFormat == cap.desc.Format) return true;
+    if (w == S.depthFailW && h == S.depthFailH && cap.desc.Format == S.depthFailFormat) return false;
+    const DXGI_FORMAT want = DepthSwapFormat(cap.desc.Format);
+    bool offered = false;
+    for (int64_t f : S.swapFormats) offered |= want != DXGI_FORMAT_UNKNOWN && f == (int64_t)want;
+    if (!offered) {
+        Log("depth: the runtime offers no depth swapchain format %d (for the game's depth format family %d); no depth",
+            (int)want, (int)cap.desc.Format);
+        S.depthFailW = w, S.depthFailH = h, S.depthFailFormat = cap.desc.Format;
+        return false;
+    }
+    // A first depth chain can be built while the compositor is mid-frame (the frame lock puts Present
+    // there): it uses chains 4/5 only if they had a handle at its snapshot (step 1), and submits depth
+    // only once both were written. Only replacing one must wait until the compositor is not using it.
+    if (c.handle) {
+        if (S.compUsingChains) return false;
+        if (!WaitGpuIdle()) return false;
+        std::lock_guard<std::mutex> chains(S.chainMtx);  // never while the compositor submits it
+        S.chainGen++;
+        DestroyChain(c, true);
+        S.depthValid = false;
+        for (Published& p : S.pub) p.depth = false;
+        S.pairDepth[0] = S.pairDepth[1] = false;
+    }
+    if (!CreateDepthChain(c, want, cap.desc)) {
+        // never seen by the compositor (built and dropped under this one lock hold)
+        Log("depth: could not create the depth swapchain %ux%u (format %d); no depth at this size", w, h, (int)want);
+        DestroyChain(c, true);
+        S.depthFailW = w, S.depthFailH = h, S.depthFailFormat = cap.desc.Format;
+        return false;
+    }
+    Log("OpenXR depth swapchain %d created %ux%u (format %d, %u images; the game's depth family %d)", e, w, h, (int)want,
+        (unsigned)c.images.size(), (int)cap.desc.Format);
+    return true;
+}
+
+// Game thread: the capture into eye e's depth staging texture of 'set' (on the game queue, after the
+// engine's copy into the capture texture), and its depth info for the layer. False: no depth.
+bool CopyDepth(int e, int set, const depth::Capture& cap, float& nearZ, float& farZ, XrRect2Di& rect)
+{
+    {
+        // a copy texture of another device (the game changed devices) is never copied from
+        ID3D12Device* dev = nullptr;
+        const bool same = SUCCEEDED(cap.tex->GetDevice(IID_PPV_ARGS(&dev))) && dev == S.device;
+        if (dev) dev->Release();
+        if (!same) {
+            static bool logged = false;
+            if (!logged) Log("depth: the DLSS depth copy is on another D3D12 device than the bridge's; not submitted");
+            logged = true;
+            return false;
+        }
+    }
+    if (!EnsureDepthChain(e, cap)) return false;
+    Chain& c = S.depthChain[e];
+    if (!c.staging[set]) return false;
+    int a = S.allocIndex;
+    S.allocIndex = (S.allocIndex + 1) % kAllocs;
+    if (!WaitFence(S.fence, S.allocFence[a], S.fenceEvent)) return false;
+    S.alloc[a]->Reset();
+    S.cl->Reset(S.alloc[a], nullptr);
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = c.staging[set];
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    S.cl->ResourceBarrier(1, &b);
+    S.cl->CopyResource(c.staging[set], cap.tex);  // (the capture texture rests in COPY_SOURCE)
+    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    S.cl->ResourceBarrier(1, &b);
+    if (FAILED(S.cl->Close())) return false;
+    // the compositor's copy out of this staging texture first (as for the eye images)
+    if (S.cFence && c.stagingRead[set]) S.queue->Wait(S.cFence, c.stagingRead[set]);
+    ID3D12CommandList* lists[] = {S.cl};
+    S.queue->ExecuteCommandLists(1, lists);
+    S.allocFence[a] = ++S.fenceValue;
+    S.queue->Signal(S.fence, S.allocFence[a]);
+    c.stagingWritten[set] = S.allocFence[a];
+    // game units -> tracking-space metres (the eyes are worldScale game units per metre apart)
+    const float ws = g_config.worldScale > 0 ? g_config.worldScale : 1.0f;
+    nearZ = cap.nearZ / ws;
+    farZ = cap.farZ / ws;
+    rect = {{(int32_t)cap.x, (int32_t)cap.y}, {(int32_t)cap.w, (int32_t)cap.h}};
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        Log("depth: eye depth %ux%u region (%u,%u) %ux%u, nearZ %.3f m, farZ %.3f m (%s, worldScale %.2f), minDepth 0, maxDepth 1",
+            c.w, c.h, cap.x, cap.y, cap.w, cap.h, nearZ, farZ, nearZ > farZ ? "reversed-Z" : "standard Z", ws);
+    }
     return true;
 }
 
@@ -2241,6 +2441,24 @@ void CopyFrame(IDXGISwapChain* swap)
     // camera, or the frame was not two-plane after all) is one centred image: shown flat.
     const FrameRecord& rec = S.ring[S.presentCount % kRing];
     const bool current = rec.frame == S.presentCount;
+    // submitDepth: the planes' depth copies the engine recorded for this frame (taken at every Present,
+    // so a copy from an earlier frame is never paired with a later image)
+    depth::Capture dcap[2];
+    const bool dhave[2] = {depth::Take(0, dcap[0]), depth::Take(1, dcap[1])};
+    const bool depthOn = S.async && S.hasDepth && g_config.submitDepth;
+    // pairing check (one copy texture per plane: each Present should find exactly one new copy per
+    // plane in use); once, and for the first frames with debugLog
+    if (depthOn && (dhave[0] || dhave[1])) {
+        static int pairLogs = 0;
+        if (pairLogs < (g_config.debugLog ? 10 : 1)) {
+            pairLogs++;
+            Log("depth: present %llu takes plane 0 copy %llu (%llu new), plane 1 copy %llu (%llu new)%s",
+                (unsigned long long)S.presentCount, (unsigned long long)(dhave[0] ? dcap[0].seq : 0),
+                (unsigned long long)(dhave[0] ? dcap[0].since : 0), (unsigned long long)(dhave[1] ? dcap[1].seq : 0),
+                (unsigned long long)(dhave[1] ? dcap[1].since : 0),
+                g_config.profile ? "" : " (profile=1 also logs which queue runs the copies)");
+        }
+    }
     const StereoPlane* pl = rec.planes.plane;
     const bool both = current && rec.both && rec.latched && pl[0].w == S.bbW / 2 && pl[0].w > 0 &&
                       pl[1].w == pl[0].w && pl[1].x == pl[0].w && pl[0].h == S.bbH && pl[1].h == S.bbH;
@@ -2306,7 +2524,15 @@ void CopyFrame(IDXGISwapChain* swap)
                 const float yaw[2] = {rec.yaw, rec.yaw};
                 const bool hasYaw[2] = {rec.hasYaw, rec.hasYaw};
                 const uint32_t gen[2] = {rec.turnGen, rec.turnGen};
+                // each plane's depth (plane e is eye e), both or none
+                float dn[2] = {}, df[2] = {};
+                XrRect2Di dr[2] = {};
+                bool dok = depthOn && dhave[0] && dhave[1];
+                for (int e = 0; e < 2 && dok; e++) dok = CopyDepth(e, set, dcap[e], dn[e], df[e], dr[e]);
                 PublishPair(set, rec.eyePose, rec.eyeFov, yaw, hasYaw, gen, rec.slot, rec.target, rec.hud != nullptr);
+                Published& pd = S.pub[set];
+                pd.depth = dok;
+                for (int e = 0; e < 2; e++) pd.depthNear[e] = dn[e], pd.depthFar[e] = df[e], pd.depthRect[e] = dr[e];
                 for (int e = 0; e < 2; e++) S.eyes[e].writeSet = (set + 1) % kSets;  // the next pair goes into the next textures
             } else if (ok) {
                 for (int e = 0; e < 2; e++) {
@@ -2376,6 +2602,7 @@ void CopyFrame(IDXGISwapChain* swap)
             if (S.async && !closer) {  // a new pair starts
                 S.pairMask = 0;
                 S.pairLiveGen = rec.liveGen;
+                S.pairDepth[0] = S.pairDepth[1] = false;
             }
             if (S.async) InvalidateSet(S.eyes[rec.eye].writeSet);  // drawn over now
             if (CopyToChain(S.eyes[rec.eye], bb, desc.Format, S.calibrating, m, &cursor)) {
@@ -2386,12 +2613,22 @@ void CopyFrame(IDXGISwapChain* swap)
                     S.pairYaw[rec.eye] = rec.yaw;
                     S.pairHasYaw[rec.eye] = rec.hasYaw;
                     S.pairGen[rec.eye] = rec.turnGen;
+                    // this frame's depth (one plane: plane 0) goes with this eye
+                    const int de = rec.eye;
+                    S.pairDepth[de] = depthOn && dhave[0] &&
+                                      CopyDepth(de, S.eyes[de].writeSet, dcap[0], S.pairDepthNear[de], S.pairDepthFar[de],
+                                                S.pairDepthRect[de]);
                     if (closer) {
                         // not a pair whose eyes were rendered with different live settings (dropped:
                         // the previous pair stays up one frame longer)
                         if (S.pairMask == 3 && S.pairLiveGen == rec.liveGen) {
                             int set = S.eyes[rec.eye].writeSet;
                             PublishPair(set, S.pairPose, S.pairFov, S.pairYaw, S.pairHasYaw, S.pairGen, -1, -1, false);
+                            Published& pd = S.pub[set];
+                            pd.depth = S.pairDepth[0] && S.pairDepth[1];
+                            for (int e = 0; e < 2; e++)
+                                pd.depthNear[e] = S.pairDepthNear[e], pd.depthFar[e] = S.pairDepthFar[e],
+                                pd.depthRect[e] = S.pairDepthRect[e];
                             for (int e = 0; e < 2; e++) S.eyes[e].writeSet = (set + 1) % kSets;  // the next pair goes into the next textures
                         }
                         S.pairMask = 0;
@@ -2517,7 +2754,7 @@ bool PrepareStagingCopies(ID3D12Device* device)
 // lock held: the copy GPU-waits for the game-queue draws into the staging textures it reads, and
 // records its own fence value on them before the game thread can draw into them again (CopyToChain
 // makes the game queue wait for it).
-constexpr int kChains = 4;  // compositor copies: both eyes, the menu quad, the HUD
+constexpr int kChains = 6;  // compositor copies: both eyes, the menu quad, the HUD, both eyes' depth
 
 int RecordStagingCopies(Chain* chains[kChains], const bool copy[kChains], const uint32_t idx[kChains],
                         const int set[kChains])
@@ -2533,22 +2770,26 @@ int RecordStagingCopies(Chain* chains[kChains], const bool copy[kChains], const 
         written = std::max(written, chains[i]->stagingWritten[set[i]]);
         ID3D12Resource* img = chains[i]->images[idx[i]];
         ID3D12Resource* src = chains[i]->staging[set[i]];
+        const bool dep = chains[i]->isDepth;
         D3D12_RESOURCE_BARRIER b[2] = {};
         for (auto& x : b) {
             x.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             x.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         }
-        b[0].Transition.pResource = src;
-        b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-        b[1].Transition.pResource = img;  // swapchain images are handed out in RENDER_TARGET
+        // swapchain images are handed out in RENDER_TARGET (colour) or DEPTH_WRITE (depth); depth
+        // staging textures rest in COPY_SOURCE already
+        b[0].Transition.pResource = img;
+        b[0].Transition.StateBefore = dep ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
+        b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+        b[1].Transition.pResource = src;
         b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-        S.cList->ResourceBarrier(2, b);
+        b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        const UINT nb = dep ? 1 : 2;
+        S.cList->ResourceBarrier(nb, b);
         S.cList->CopyResource(img, src);
         std::swap(b[0].Transition.StateBefore, b[0].Transition.StateAfter);
         std::swap(b[1].Transition.StateBefore, b[1].Transition.StateAfter);
-        S.cList->ResourceBarrier(2, b);
+        S.cList->ResourceBarrier(nb, b);
         n++;
     }
     if (FAILED(S.cList->Close())) return 0;  // recording failed (device lost): nothing copied
@@ -2708,8 +2949,8 @@ void CompositorFrame()
 
     // 1. which chains have a new image from the game? Mark the chains in use so the game thread
     //    does not rebuild them until this frame has been submitted.
-    Chain* chains[kChains] = {&S.eyes[0], &S.eyes[1], &S.quad, &S.hud};
-    bool copy[kChains] = {false, false, false, false};
+    Chain* chains[kChains] = {&S.eyes[0], &S.eyes[1], &S.quad, &S.hud, &S.depthChain[0], &S.depthChain[1]};
+    bool copy[kChains] = {};
     ID3D12Device* device;
     int64_t tick;
     DXGI_FORMAT chainFormat;
@@ -2721,8 +2962,11 @@ void CompositorFrame()
         chainFormat = S.chainFormat;
         recW = S.recW, recH = S.recH;
         tick = AdvanceTick(fs.predictedDisplayTime, w1);
-        const bool pair = PickPair(tick) >= 0;
+        const int pp = PickPair(tick);
+        const bool pair = pp >= 0;
         for (int i = 0; i < 2; i++) copy[i] = pair && chains[i]->handle && chains[i]->staging[kSets - 1];
+        // the pair's depth, when it has some (submitDepth)
+        for (int i = 4; i < 6; i++) copy[i] = pair && S.pub[pp].depth && chains[i]->handle && chains[i]->staging[kSets - 1];
         copy[2] = chains[2]->staged && chains[2]->handle && chains[2]->staging[0];
         copy[3] = chains[3]->handle && chains[3]->staging[1] && PickHudSet() >= 0;
     }
@@ -2733,13 +2977,19 @@ void CompositorFrame()
     for (int i = 0; i < kChains; i++) {
         if (!copy[i]) continue;
         // HUD: 1 ms, it is not worth delaying the eyes for (tried again next headset frame)
-        if (!AcquireWritable(*chains[i], idx[i], i == 3 ? 1000000 : 100000000)) copy[i] = false;
+        // HUD and depth: 1 ms, they are not worth delaying the eyes for (the HUD is tried again next
+        // headset frame; a pair whose depth is not writable is shown without depth)
+        if (!AcquireWritable(*chains[i], idx[i], i >= 3 ? 1000000 : 100000000)) copy[i] = false;
     }
     // a stereo pair is copied only when both eyes are writable (no mixing of two pairs); an eye
     // whose image is ready alone keeps it for the next frame
     if (copy[0] != copy[1])
         for (int e = 0; e < 2; e++)
             if (copy[e]) HoldImage(*chains[e], idx[e]), copy[e] = false;
+    // depth only with the pair's eye images, and for both eyes or neither
+    if (!copy[0] || copy[4] != copy[5])
+        for (int i = 4; i < 6; i++)
+            if (copy[i]) HoldImage(*chains[i], idx[i]), copy[i] = false;
     ctl::Acquire(device, session, chainFormat, recW, recH);  // the controllers' layer image, if any is drawn
     // the GPU wait for the copy's command allocator, before taking the lock in step 3
     const bool canRecord = (copy[0] || copy[1] || copy[2] || copy[3]) && PrepareStagingCopies(device);
@@ -2750,6 +3000,8 @@ void CompositorFrame()
     XrCompositionLayerProjection proj{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     XrCompositionLayerProjectionView pv[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
                                               {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
+    XrCompositionLayerDepthInfoKHR depthInfo[2] = {{XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR},
+                                                   {XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR}};
     XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
     XrCompositionLayerCylinderKHR cyl{XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
     XrCompositionLayerQuad hudQuads[kMaxHudQuads];
@@ -2760,7 +3012,7 @@ void CompositorFrame()
     uint32_t layerCount = 0;
     uint64_t gen;
     int copied = 0;
-    bool written[kChains] = {false, false, false, false};
+    bool written[kChains] = {};
     {
         std::lock_guard<std::recursive_mutex> lock(S.mtx);
         // the pair to show, picked again: the game may have published another since step 1 (into
@@ -2770,8 +3022,9 @@ void CompositorFrame()
         ctl::BeginPanels();  // the panels submitted below, for the controllers' rays
         // the HUD texture picked again too: the game may have started drawing over it since step 1
         const int hs = PickHudSet();
-        bool record[kChains] = {copy[0] && ps >= 0, copy[1] && ps >= 0, copy[2], copy[3] && hs >= 0};
-        const int set[kChains] = {std::max(ps, 0), std::max(ps, 0), 0, std::max(hs, 0)};
+        const bool pd = ps >= 0 && S.pub[ps].depth;
+        bool record[kChains] = {copy[0] && ps >= 0, copy[1] && ps >= 0, copy[2], copy[3] && hs >= 0, copy[4] && pd, copy[5] && pd};
+        const int set[kChains] = {std::max(ps, 0), std::max(ps, 0), 0, std::max(hs, 0), std::max(ps, 0), std::max(ps, 0)};
         if (canRecord) copied = RecordStagingCopies(chains, record, idx, set);
         // nothing recorded (GPU wait gave up, or no pair to show after all): the images stay
         // checked out unwritten (step 4) and the previous images and poses stay in use
@@ -2785,7 +3038,11 @@ void CompositorFrame()
                 S.eyeHasYaw[e] = p.hasYaw[e];
                 S.eyeGen[e] = p.gen[e];
                 S.eyeValid[e] = true;
+                S.depthNear[e] = p.depthNear[e];
+                S.depthFar[e] = p.depthFar[e];
+                S.depthRect[e] = p.depthRect[e];
             }
+            S.depthValid = written[4] && written[5];  // (else this pair shows without depth)
             S.eyeHud = p.hud;
             for (const Published& o : S.pub)  // still-valid older paced pairs it overtakes are never shown
                 if (&o != &p && o.valid && o.slot >= 0 && o.seq > S.shownSeq && o.seq < p.seq) {
@@ -2825,6 +3082,27 @@ void CompositorFrame()
                     pv[e].fov = S.eyeFov[e];
                     pv[e].subImage.swapchain = S.eyes[e].handle;
                     pv[e].subImage.imageRect = {{0, 0}, {(int32_t)S.eyes[e].w, (int32_t)S.eyes[e].h}};
+                }
+                // submitDepth: each eye's depth (the scene depth at its own size, the DLSS input: its
+                // rectangle maps onto the whole eye image)
+                if (S.depthValid && S.depthChain[0].handle && S.depthChain[1].handle) {
+                    for (int e = 0; e < 2; e++) {
+                        XrCompositionLayerDepthInfoKHR& d = depthInfo[e];
+                        d.subImage.swapchain = S.depthChain[e].handle;
+                        d.subImage.imageRect = S.depthRect[e];
+                        d.subImage.imageArrayIndex = 0;
+                        d.minDepth = 0.0f;
+                        d.maxDepth = 1.0f;
+                        d.nearZ = S.depthNear[e];
+                        d.farZ = S.depthFar[e];
+                        pv[e].next = &d;
+                    }
+                    if (!S.depthSubmitLogged) {
+                        S.depthSubmitLogged = true;
+                        Log("depth submitted: first projection layer with depth (%dx%d and %dx%d, nearZ %.3f farZ %.3f m)",
+                            S.depthRect[0].extent.width, S.depthRect[0].extent.height, S.depthRect[1].extent.width,
+                            S.depthRect[1].extent.height, S.depthNear[0], S.depthFar[0]);
+                    }
                 }
                 proj.space = local;
                 proj.viewCount = 2;
