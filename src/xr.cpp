@@ -806,7 +806,7 @@ bool AcquireWritable(Chain& c, uint32_t& idx, XrDuration timeout = 100000000 /* 
 // Resetting the chain also clears its held / waitPending image (the swapchain is destroyed with it).
 void DestroyChain(Chain& c, bool gpuIdle)
 {
-    if (c.handle) xrDestroySwapchain(c.handle);
+    if (c.handle && !rm::LoaderStuck()) xrDestroySwapchain(c.handle);  // (stuck: leaked, see DestroySession)
     for (auto* t : c.staging)
         if (t && gpuIdle) t->Release();
     c = Chain{};
@@ -952,8 +952,20 @@ void DestroySwapchains()
 
 void DestroySession()
 {
+    // the controller model loaders first (bounded wait): if one is stuck in the runtime, no OpenXR
+    // object of this session is destroyed below (each is leaked), as the runtime may not answer
+    rm::ShutdownSession();
     DestroySwapchains();
     ctl::ShutdownSession();  // its swapchain, action spaces and action set (the GPU drained above)
+    if (rm::LoaderStuck()) {
+        // a controller model loader is still inside an OpenXR call on this session (the runtime
+        // stopped answering): the session is not destroyed under it but kept (leaked), with its
+        // spaces, and VR stays off (the instance too is never destroyed, see the instance loss)
+        if (!S.fatal) Log("VR is off for this session: the OpenXR session is kept (leaked), a controller model loader is stuck in the runtime");
+        S.fatal = true;
+        S.local = S.view = XR_NULL_HANDLE;
+        S.session = XR_NULL_HANDLE;
+    }
     if (S.local) xrDestroySpace(S.local), S.local = XR_NULL_HANDLE;
     if (S.view) xrDestroySpace(S.view), S.view = XR_NULL_HANDLE;
     if (S.session) xrDestroySession(S.session), S.session = XR_NULL_HANDLE;
@@ -1167,18 +1179,28 @@ bool InitInstance()
     // XR_EXT_uuid) only when the runtime lists them and controllerModel=1
     const char* rmExts[3] = {};
     uint32_t rmCount = rm::InstanceExtensions(LogInstanceExtensions, rmExts);
+    // XR_EXT_render_model needs XrUuid: core in 1.1, XR_EXT_uuid under 1.0 (the third name, when listed)
+    const bool rmUuid = rmCount == 3;
+    bool rmOn = false;  // the controller model extensions are in this attempt
     const char* exts[6] = {};
     uint32_t extCount = 0;
     XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
-    auto buildExts = [&]() {
+    auto buildExts = [&](XrVersion version) {
         extCount = 0;
         exts[extCount++] = XR_KHR_D3D12_ENABLE_EXTENSION_NAME;
         if (cylinder) exts[extCount++] = XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME;
-        for (uint32_t i = 0; i < rmCount; i++) exts[extCount++] = rmExts[i];
+        rmOn = rmCount && (version != XR_API_VERSION_1_0 || rmUuid);
+        static bool uuidLogged = false;
+        if (rmCount && !rmOn && !uuidLogged) {
+            Log("OpenXR: a 1.0 instance without XR_EXT_uuid: the controller models are left out (the built-in mesh is drawn)");
+            uuidLogged = true;
+        }
+        if (rmOn)
+            for (uint32_t i = 0; i < rmCount; i++) exts[extCount++] = rmExts[i];
         if (gaze) exts[extCount++] = XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME;
         ci.enabledExtensionCount = extCount;
     };
-    buildExts();
+    buildExts(XR_API_VERSION_1_1);
     strcpy(ci.applicationInfo.applicationName, "Farming Simulator 25 VR");
     ci.applicationInfo.applicationVersion = 1;
     strcpy(ci.applicationInfo.engineName, "GIANTS Engine 10 + fs25vr");
@@ -1193,6 +1215,7 @@ bool InitInstance()
     if (XR_FAILED(r) && r != XR_ERROR_RUNTIME_UNAVAILABLE) {
         Log("OpenXR: creating a 1.1 instance failed (%d), retrying with 1.0", (int)r);
         ci.applicationInfo.apiVersion = XR_API_VERSION_1_0;
+        buildExts(XR_API_VERSION_1_0);
         inst = XR_NULL_HANDLE;
         r = xrCreateInstance(&ci, &inst);
     }
@@ -1210,9 +1233,9 @@ bool InitInstance()
         if (drop == 0) gaze = false;
         else if (drop == 1) rmCount = 0;
         else cylinder = false;
-        buildExts();
         for (XrVersion v : {XR_API_VERSION_1_1, XR_API_VERSION_1_0}) {
             ci.applicationInfo.apiVersion = v;
+            buildExts(v);
             inst = XR_NULL_HANDLE;
             r = xrCreateInstance(&ci, &inst);
             if (XR_SUCCEEDED(r) || r == XR_ERROR_RUNTIME_UNAVAILABLE) break;
@@ -1223,7 +1246,7 @@ bool InitInstance()
     S.apiVersion = ci.applicationInfo.apiVersion;
     S.hasCylinder = cylinder;
     S.hasEyeGaze = gaze;
-    S.hasRenderModels = rmCount > 0;
+    S.hasRenderModels = rmOn;
     S.gazeNote = gaze                         ? nullptr
                  : !gazeListed                ? "the headset runtime has no XR_EXT_eye_gaze_interaction"
                  : g_config.foveation != 2    ? "eye gaze is enabled only when foveation is 2 at game start"
@@ -1553,7 +1576,7 @@ void PollEvents()
         }
         case XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING:
             DestroySession();
-            xrDestroyInstance(S.instance);
+            if (!rm::LoaderStuck()) xrDestroyInstance(S.instance);  // (else kept, leaked: see DestroySession)
             S.instance = XR_NULL_HANDLE;
             S.apiVersion = 0;
             S.hasCylinder = false;
@@ -2124,7 +2147,8 @@ void OnSwapChainCreated(ID3D12CommandQueue* queue, IDXGISwapChain* swap)
             return;
         }
         DestroySession();
-        if (newDevice) ReleaseGpuObjects();  // everything made on the old device
+        // (a stuck controller model loader: VR is off and the old objects are kept, see DestroySession)
+        if (newDevice && !rm::LoaderStuck()) ReleaseGpuObjects();  // everything made on the old device
         S.nextInitAttempt = 0;
     }
     if (S.device == dev) {

@@ -805,7 +805,7 @@ void DestroyChain()
     // its images only once the drawing into them is done (the session's queue drain covers it too;
     // this wait does not depend on that one succeeding)
     if (G.chain && !PointerGpuIdle()) Log("controllers: pointer drawing still queued on the GPU at swapchain teardown");
-    if (G.chain) xrDestroySwapchain(G.chain);
+    if (G.chain && !rm::LoaderStuck()) xrDestroySwapchain(G.chain);  // (stuck: leaked, see rm::LoaderStuck)
     G.chain = XR_NULL_HANDLE;
     G.images.clear();
     if (G.rtvHeap) G.rtvHeap->Release();
@@ -1083,12 +1083,14 @@ void ShutdownSession()
     rm::ShutdownSession();  // (its loaders use the session: stopped first)
     CancelInput();
     DestroyChain();
+    // a loader stuck in the runtime (rm::LoaderStuck): the session's objects are leaked, not destroyed
+    const bool destroy = !rm::LoaderStuck();
     for (Hand& h : I.hand) {
-        if (h.aimSpace) xrDestroySpace(h.aimSpace);
-        if (h.gripSpace) xrDestroySpace(h.gripSpace);
+        if (h.aimSpace && destroy) xrDestroySpace(h.aimSpace);
+        if (h.gripSpace && destroy) xrDestroySpace(h.gripSpace);
     }
-    if (I.gazeSpace) xrDestroySpace(I.gazeSpace);
-    if (I.set) xrDestroyActionSet(I.set);  // its actions with it
+    if (I.gazeSpace && destroy) xrDestroySpace(I.gazeSpace);
+    if (I.set && destroy) xrDestroyActionSet(I.set);  // its actions with it
     I = Input{};
     SetGaze(false);
 }

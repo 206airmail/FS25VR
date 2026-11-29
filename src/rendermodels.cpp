@@ -17,6 +17,7 @@
 
 #include <d3dcompiler.h>
 #include <wincodec.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <atomic>
@@ -153,7 +154,7 @@ struct Asset {
     XrUuidEXT        uuid{};
     std::atomic<int> state{kLoading};
     std::atomic<bool> cancel{false};
-    std::atomic<bool> inXr{false};  // its loader is (or is about to be) inside an OpenXR call
+    std::atomic<bool> inXr{false};  // its loader is inside an OpenXR call (or checking cancel to make one)
     // written by the loader before state = kParsed, read only by the compositor after it
     std::vector<Vertex>   verts;
     std::vector<uint32_t> idx;
@@ -209,7 +210,6 @@ struct State {
     Fn         fn;
     std::vector<Model> models;
     uint64_t   frame = 0;
-    bool       handsDirty = true;
     XrRenderModelIdEXT logged[2] = {~0ull, ~0ull};  // the model each hand was last logged with (0: mesh)
     bool       loggedNone = false;
 } R;
@@ -218,6 +218,14 @@ std::atomic<bool> g_refresh{false};
 // assets by UUID (kept across sessions while the device lives)
 std::vector<std::shared_ptr<Asset>> g_cache;
 std::vector<std::pair<HANDLE, std::shared_ptr<Asset>>> g_threads;
+// a loader was still inside an OpenXR call when its session shut down (see ReapThreads)
+bool g_stuck = false;
+
+// limits on what an (untrusted) asset may make us allocate; past them: untextured, or the built-in mesh
+constexpr uint32_t kMaxTextureSide = 4096;
+constexpr size_t   kMaxTextureBytes = 96u << 20;  // per asset, decoded with the mip chains (one 4096^2 fits)
+constexpr size_t   kMaxVertices = 4000000;
+constexpr size_t   kMaxIndices = 12000000;
 
 // ---------------------------------------------------------------------------------------------
 // Loading (loader thread)
@@ -256,8 +264,10 @@ void InitSrgbTables()
     std::call_once(once, FillSrgbTables);
 }
 
-bool Decode(IWICImagingFactory* wic, const uint8_t* data, size_t size, Image& out)
+// budget: the bytes this asset's textures may still take (with mips); why: the reason on failure
+bool Decode(IWICImagingFactory* wic, const uint8_t* data, size_t size, size_t budget, Image& out, const char*& why)
 {
+    why = "not decodable";
     if (!wic || !data || !size || size > 0x7fffffff) return false;
     IWICStream* stream = nullptr;
     IWICBitmapDecoder* dec = nullptr;
@@ -273,7 +283,8 @@ bool Decode(IWICImagingFactory* wic, const uint8_t* data, size_t size, Image& ou
         hr = conv->Initialize(frame, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0,
                               WICBitmapPaletteTypeCustom);
     if (SUCCEEDED(hr)) hr = conv->GetSize(&w, &h);
-    if (SUCCEEDED(hr) && (w == 0 || h == 0 || w > 8192 || h > 8192)) hr = E_FAIL;
+    if (SUCCEEDED(hr) && (w == 0 || h == 0)) hr = E_FAIL;
+    if (SUCCEEDED(hr) && (w > kMaxTextureSide || h > kMaxTextureSide)) hr = E_FAIL, why = "larger than 4096 on a side";
     // the mip chain: (4/3 of the base level at most)
     uint32_t mips = 1;
     size_t total = 0;
@@ -282,6 +293,7 @@ bool Decode(IWICImagingFactory* wic, const uint8_t* data, size_t size, Image& ou
         if (mw == 1 && mh == 1) break;
         mw = std::max(mw / 2, 1u), mh = std::max(mh / 2, 1u);
     }
+    if (SUCCEEDED(hr) && total > budget) hr = E_FAIL, why = "over the asset's 96 MB texture budget";
     if (SUCCEEDED(hr)) {
         try {
             out.rgba.resize(total);
@@ -350,8 +362,12 @@ bool Parse(Asset& a, const std::vector<uint8_t>& glb, const std::vector<XrRender
         // materials
         a.mats.resize(d->materials_count);
         unsigned emissiveTex = 0;
-        std::vector<int> imageSlot(d->images_count, -2);  // -2: not decoded yet, -1: failed
-        IWICImagingFactory* wic = nullptr;
+        // decoded textures by their data (buffer view): images sharing one decode once; per image,
+        // its slot once tried (-2: not yet, -1: failed), so each image is tried and logged once
+        std::vector<std::pair<const cgltf_buffer_view*, int>> decoded;
+        std::vector<int> imageSlot(d->images_count, -2);
+        size_t texBytes = 0;
+        Microsoft::WRL::ComPtr<IWICImagingFactory> wic;  // (released on every path out, a throw included)
         HRESULT whr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic));
         if (FAILED(whr)) Log("render models: WIC unavailable (hr 0x%08x); models untextured", (unsigned)whr);
         for (size_t i = 0; i < d->materials_count && !a.cancel; i++) {
@@ -362,20 +378,30 @@ bool Parse(Asset& a, const std::vector<uint8_t>& glb, const std::vector<XrRender
                 const cgltf_texture* t = m.pbr_metallic_roughness.base_color_texture.texture;
                 if (t && t->image) {
                     const size_t ii = cgltf_image_index(d, t->image);
-                    if (imageSlot[ii] == -2) {
-                        imageSlot[ii] = -1;
-                        const cgltf_buffer_view* bv = t->image->buffer_view;
+                    const cgltf_buffer_view* bv = t->image->buffer_view;
+                    auto it = decoded.end();  // (looked up once per image)
+                    if (imageSlot[ii] == -2 && bv)
+                        it = std::find_if(decoded.begin(), decoded.end(), [&](const auto& e) { return e.first == bv; });
+                    if (imageSlot[ii] != -2) {
+                        o.image = imageSlot[ii];
+                    } else if (!bv || it == decoded.end()) {
+                        int slot = -1;
                         const uint8_t* p = bv ? cgltf_buffer_view_data(bv) : nullptr;
+                        const char* why = "not embedded";
                         Image img;
-                        if (p && Decode(wic, p, bv->size, img)) {
-                            imageSlot[ii] = (int)a.images.size();
+                        if (p && Decode(wic.Get(), p, bv->size, kMaxTextureBytes - texBytes, img, why)) {
+                            slot = (int)a.images.size();
+                            texBytes += img.rgba.size();
                             a.images.push_back(std::move(img));
                         } else {
-                            Log("render models: asset %s: texture %zu could not be decoded (%s); that material is untextured",
-                                UuidText(a.uuid).c_str(), ii, bv ? (t->image->mime_type ? t->image->mime_type : "?") : "not embedded");
+                            Log("render models: asset %s: texture %zu (%s) %s; that material is untextured", UuidText(a.uuid).c_str(),
+                                ii, t->image->mime_type ? t->image->mime_type : "?", why);
                         }
+                        if (bv) decoded.push_back({bv, slot});
+                        o.image = imageSlot[ii] = slot;
+                    } else {
+                        o.image = imageSlot[ii] = it->second;
                     }
-                    o.image = imageSlot[ii];
                 }
             }
             // emissive is factor x emissiveTexture: without that texture sampled, a factor meant to
@@ -387,7 +413,7 @@ bool Parse(Asset& a, const std::vector<uint8_t>& glb, const std::vector<XrRender
             if (m.alpha_mode == cgltf_alpha_mode_mask) o.cutoff = m.alpha_cutoff;
             else if (m.alpha_mode == cgltf_alpha_mode_blend) o.cutoff = 0.1f;  // (not blended: cut out what is nearly clear)
         }
-        if (wic) wic->Release();
+        wic.Reset();
         if (emissiveTex)
             Log("render models: asset %s: %u materials have an emissive texture (not drawn: no emission for them)",
                 UuidText(a.uuid).c_str(), emissiveTex);
@@ -411,7 +437,7 @@ bool Parse(Asset& a, const std::vector<uint8_t>& glb, const std::vector<XrRender
                 }
                 if (!pos || pos->type != cgltf_type_vec3 || !pos->count) continue;
                 const size_t n = pos->count, base = a.verts.size();
-                if (base + n > 4000000) throw std::length_error("too many vertices");
+                if (base + n > kMaxVertices) throw std::length_error("too many vertices");
                 a.verts.resize(base + n);
                 for (size_t v = 0; v < n; v++) {
                     Vertex& o = a.verts[base + v];
@@ -436,10 +462,11 @@ bool Parse(Asset& a, const std::vector<uint8_t>& glb, const std::vector<XrRender
                 if (uv && uv->type == cgltf_type_vec2) unpack(uv, 2, [](Vertex& o, const float* f, size_t) { std::copy(f, f + 2, o.uv); });
                 if (col && (col->type == cgltf_type_vec3 || col->type == cgltf_type_vec4)) unpack(col, 4, [](Vertex& o, const float* f, size_t nc) { std::copy(f, f + nc, o.c); });
                 Prim p;
-                p.first = (uint32_t)a.idx.size();
+                p.first = (uint32_t)a.idx.size();  // (at most kMaxIndices, as the vertex indices: no truncation)
                 p.material = pr.material ? (int)cgltf_material_index(d, pr.material) : -1;
                 if (pr.indices) {
                     const size_t ic = pr.indices->count - pr.indices->count % 3;
+                    if (ic > kMaxIndices - a.idx.size()) throw std::length_error("too many indices");
                     std::vector<uint32_t> ind(ic);
                     bool inRange = !ic || cgltf_accessor_unpack_indices(pr.indices, ind.data(), 4, ic) == ic;
                     for (uint32_t& i : ind) {
@@ -452,6 +479,7 @@ bool Parse(Asset& a, const std::vector<uint8_t>& glb, const std::vector<XrRender
                     }
                     a.idx.insert(a.idx.end(), ind.begin(), ind.end());
                 } else {
+                    if (n > kMaxIndices - a.idx.size()) throw std::length_error("too many indices");
                     for (size_t i = 0; i < n - n % 3; i++) a.idx.push_back((uint32_t)(base + i));
                 }
                 p.count = (uint32_t)(a.idx.size() - p.first);
@@ -548,22 +576,37 @@ void Load(Job& j)
 {
     Asset& a = *j.asset;
     const LARGE_INTEGER t0 = Now();
-    // the OpenXR part: the session's shutdown waits while it runs (inXr); cancel is checked before
-    // each call, and the asset handle goes on every path out
+    // the OpenXR part: each call is bracketed by Enter/Leave (inXr), which the session's shutdown
+    // waits on. Enter sets inXr, then checks cancel (both seq_cst): a shutdown that set cancel either
+    // sees inXr and waits, or this sees cancel and makes no call. The asset handle goes on every path
+    // out (unless cancelled: then the session's destruction takes it).
     struct XrPhase {
         Asset& a;
         const Fn& fn;
         XrRenderModelAssetEXT h = XR_NULL_HANDLE;
-        ~XrPhase()
+        bool Enter()
         {
-            if (h) fn.destroyAsset(h);
+            a.inXr = true;
+            if (!a.cancel) return true;
             a.inXr = false;
+            return false;
         }
+        void Leave() { a.inXr = false; }
+        void Destroy()
+        {
+            if (h && Enter()) {
+                fn.destroyAsset(h);
+                Leave();
+            }
+            h = XR_NULL_HANDLE;
+        }
+        ~XrPhase() { Destroy(); }
     } phase{a, j.fn};
-    if (a.cancel) return a.state.store(kFailed);
+    if (!phase.Enter()) return a.state.store(kFailed);
     XrRenderModelAssetCreateInfoEXT ci{XR_TYPE_RENDER_MODEL_ASSET_CREATE_INFO_EXT};
     ci.cacheId = a.uuid;
     XrResult r = j.fn.createAsset(j.session, &ci, &phase.h);
+    phase.Leave();
     if (XR_FAILED(r)) {
         phase.h = XR_NULL_HANDLE;
         return (void)Fail(a, "xrCreateRenderModelAssetEXT failed", r), a.state.store(kFailed);
@@ -572,8 +615,9 @@ void Load(Job& j)
     std::vector<XrRenderModelAssetNodePropertiesEXT> names(j.animCount);
     XrRenderModelAssetDataGetInfoEXT gi{XR_TYPE_RENDER_MODEL_ASSET_DATA_GET_INFO_EXT};
     XrRenderModelAssetDataEXT data{XR_TYPE_RENDER_MODEL_ASSET_DATA_EXT};
-    if (a.cancel) return a.state.store(kFailed);
+    if (!phase.Enter()) return a.state.store(kFailed);
     r = j.fn.assetData(phase.h, &gi, &data);
+    phase.Leave();
     const uint32_t size = data.bufferCountOutput;
     if (XR_SUCCEEDED(r) && (size < 20 || size > (256u << 20))) r = XR_ERROR_VALIDATION_FAILURE;
     if (XR_SUCCEEDED(r)) {
@@ -584,26 +628,26 @@ void Load(Job& j)
         }
     }
     if (XR_SUCCEEDED(r)) {
-        if (a.cancel) return a.state.store(kFailed);
         data = {XR_TYPE_RENDER_MODEL_ASSET_DATA_EXT};
         data.bufferCapacityInput = size;
         data.buffer = glb.data();
+        if (!phase.Enter()) return a.state.store(kFailed);
         r = j.fn.assetData(phase.h, &gi, &data);
+        phase.Leave();
         if (XR_SUCCEEDED(r)) glb.resize(std::min<size_t>(data.bufferCountOutput, glb.size()));
     }
     const char* what = "xrGetRenderModelAssetDataEXT failed";
     if (XR_SUCCEEDED(r)) {
-        if (a.cancel) return a.state.store(kFailed);
         XrRenderModelAssetPropertiesGetInfoEXT pi{XR_TYPE_RENDER_MODEL_ASSET_PROPERTIES_GET_INFO_EXT};
         XrRenderModelAssetPropertiesEXT ap{XR_TYPE_RENDER_MODEL_ASSET_PROPERTIES_EXT};
         ap.nodePropertyCount = j.animCount;
         ap.nodeProperties = names.data();
+        if (!phase.Enter()) return a.state.store(kFailed);
         r = j.fn.assetProps(phase.h, &pi, &ap);
+        phase.Leave();
         what = "xrGetRenderModelAssetPropertiesEXT failed";
     }
-    j.fn.destroyAsset(phase.h);  // (the data is copied)
-    phase.h = XR_NULL_HANDLE;
-    a.inXr = false;  // (no OpenXR call from here on)
+    phase.Destroy();  // (the data is copied; no OpenXR call from here on)
     if (XR_FAILED(r)) return (void)Fail(a, what, r), a.state.store(kFailed);
     if (a.cancel) return a.state.store(kFailed);
     const LARGE_INTEGER t1 = Now();
@@ -638,12 +682,10 @@ std::shared_ptr<Asset> FindOrLoad(const Model& m)
         if (memcmp(a->uuid.data, m.uuid.data, 16) == 0) return a;
     auto a = std::make_shared<Asset>();
     a->uuid = m.uuid;
-    a->inXr = true;  // (before the thread starts: a shutdown right after must wait for it)
     Job* j = new Job{a, R.session, R.fn, m.animCount};
     HANDLE t = CreateThread(nullptr, 0, LoaderThread, j, 0, nullptr);
     if (!t) {
         delete j;
-        a->inXr = false;
         Fail(*a, "the loader thread could not be started", (long)GetLastError());
         a->state = kFailed;
     } else {
@@ -654,15 +696,25 @@ std::shared_ptr<Asset> FindOrLoad(const Model& m)
 }
 
 // Finished loader threads' handles. shutdown: every loader is told to stop and waited for while it
-// is inside an OpenXR call (they use the session; those calls are short); one that is only parsing
-// touches no OpenXR object and is let go (its handle closed, it ends by itself).
-void ReapThreads(bool shutdown)
+// is inside an OpenXR call (they use the session; those calls are short), ~2 s at most in all (this
+// runs under the state lock, from the session's teardown). False: one is still inside such a call
+// after that (e.g. the runtime's server died under it); the caller must then never destroy the
+// session or the instance (they are leaked, VR stops).
+// A loader that is only parsing touches no OpenXR object and is let go (detached: its handle is
+// closed and it ends by itself). It holds its own references to its job and its asset and touches
+// nothing shared but the sRGB tables (filled once, under a once_flag) and the log; an asset it
+// finishes after its session or device went is simply never used (no longer in the cache).
+bool ReapThreads(bool shutdown)
 {
-    for (auto& [t, a] : g_threads) {
-        if (!shutdown) continue;
-        a->cancel = true;
-        for (int waited = 0; a->inXr && WaitForSingleObject(t, 100) == WAIT_TIMEOUT;)
-            if (++waited % 50 == 0) Log("render models: waiting for a loader inside an OpenXR call (%d s)", waited / 10);
+    bool ok = true;
+    if (shutdown) {
+        const ULONGLONG deadline = GetTickCount64() + 2000;
+        for (auto& [t, a] : g_threads) {
+            a->cancel = true;
+            while (a->inXr && GetTickCount64() < deadline)
+                if (WaitForSingleObject(t, 50) != WAIT_TIMEOUT) break;
+            if (a->inXr) ok = false;
+        }
     }
     for (size_t i = 0; i < g_threads.size();) {
         if (shutdown || WaitForSingleObject(g_threads[i].first, 0) == WAIT_OBJECT_0) {
@@ -672,6 +724,7 @@ void ReapThreads(bool shutdown)
             i++;
         }
     }
+    return ok;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -754,7 +807,6 @@ void Enumerate()
     Log("render models: %u enumerated (%.2f ms)", n, Ms(t0, Now()));
     if (!n && !R.loggedNone) Log("render models: none enumerated yet; the controllers use the built-in mesh until one is");
     R.loggedNone = n == 0;
-    R.handsDirty = true;
 }
 
 void UpdateHands()
@@ -857,9 +909,38 @@ struct Consts {
 constexpr UINT kConsts = sizeof(Consts) / 4;
 constexpr UINT kSlots = 256;  // SRV heap: slot 0 the null descriptor
 
+constexpr size_t kUploadBudget = 4u << 20;  // bytes copied into an upload buffer per frame
+
 struct Staging {
     ID3D12Resource* res;
     UINT64          fence;
+};
+
+struct TexPlan {
+    D3D12_RESOURCE_DESC desc;
+    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> fp;
+};
+
+// the upload in progress (at most one)
+struct Pending {
+    struct Copy {
+        const uint8_t* src;
+        size_t         srcPitch;
+        UINT64         dst;  // into the upload buffer
+        UINT64         dstPitch;
+        size_t         rowBytes;
+        uint32_t       rows;
+    };
+    std::shared_ptr<Asset> asset;  // (null: none)
+    ID3D12Resource*   stage = nullptr;
+    uint8_t*          map = nullptr;
+    UINT64            vbBytes = 0, ibBytes = 0, ibOff = 0, total = 0;
+    std::vector<TexPlan> plans;
+    std::vector<Copy> copies;
+    size_t            next = 0;  // the copy in progress
+    uint32_t          row = 0;   // its next row
+    int               frames = 0;
+    double            cpuMs = 0, maxMs = 0;
 };
 
 struct Gpu {
@@ -877,6 +958,7 @@ struct Gpu {
     ID3D12Fence*               fence = nullptr;
     UINT64                     fenceValue = 0;
     std::vector<Staging>       staging;
+    Pending                    up;
 } G;
 
 template <class T> void Drop(T*& p)
@@ -888,18 +970,57 @@ template <class T> void Drop(T*& p)
 using PFN_D3DCompile = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR,
                                         LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
 
-bool MakePso(DXGI_FORMAT format)
+// The shaders compile once per process on a thread of their own (loading d3dcompiler and an O3
+// compile take long enough to drop a compositor frame); until they are ready the built-in mesh is
+// drawn. The blobs do not depend on the device and are kept for the process.
+enum : int { kShadersNone = 0, kShadersCompiling = 1, kShadersReady = 2, kShadersFailed = 3 };
+std::atomic<int> g_shaders{kShadersNone};
+ID3DBlob* g_vs = nullptr;  // written by the compile thread before g_shaders = kShadersReady
+ID3DBlob* g_ps = nullptr;
+
+DWORD WINAPI CompileThread(void*)
 {
+    const LARGE_INTEGER t0 = Now();
     HMODULE dc = LoadLibraryW(L"d3dcompiler_47.dll");
     auto compile = dc ? (PFN_D3DCompile)GetProcAddress(dc, "D3DCompile") : nullptr;
-    if (!compile) return false;
     ID3DBlob *vs = nullptr, *ps = nullptr, *err = nullptr;
+    if (!compile) Log("render models: d3dcompiler_47.dll not found");
     for (auto [entry, target, out] : {std::tuple{"vs", "vs_5_0", &vs}, std::tuple{"ps", "ps_5_0", &ps}}) {
+        if (!compile) break;
         HRESULT hr = compile(kModelShader, strlen(kModelShader), "fs25vr_rendermodel", nullptr, nullptr, entry, target,
                              D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, out, &err);
         if (FAILED(hr)) Log("render models: shader %s failed: %s", entry, err ? (const char*)err->GetBufferPointer() : "?");
         Drop(err);
     }
+    if (vs && ps) {
+        g_vs = vs, g_ps = ps;
+        Log("render models: shaders compiled in %.1f ms (their own thread, once)", Ms(t0, Now()));
+        g_shaders.store(kShadersReady);
+    } else {
+        Drop(vs);
+        Drop(ps);
+        g_shaders.store(kShadersFailed);
+    }
+    return 0;
+}
+
+void StartShaderCompile()
+{
+    int expected = kShadersNone;
+    if (!g_shaders.compare_exchange_strong(expected, kShadersCompiling)) return;
+    // (detached: it touches only the blobs, g_shaders and the log)
+    HANDLE t = CreateThread(nullptr, 0, CompileThread, nullptr, 0, nullptr);
+    if (t) {
+        CloseHandle(t);
+    } else {
+        Log("render models: the shader thread could not be started (%lu)", GetLastError());
+        g_shaders.store(kShadersFailed);
+    }
+}
+
+bool MakePso(DXGI_FORMAT format)
+{
+    ID3DBlob *vs = g_vs, *ps = g_ps;  // (only called once g_shaders is kShadersReady)
     bool ok = vs && ps;
     if (ok) {
         static const D3D12_INPUT_ELEMENT_DESC il[] = {
@@ -934,8 +1055,6 @@ bool MakePso(DXGI_FORMAT format)
         }
         ok = SUCCEEDED(G.device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&G.pso)));
     }
-    Drop(vs);
-    Drop(ps);
     return ok;
 }
 
@@ -949,6 +1068,12 @@ void DropGpuObjects()
     Drop(G.fence);
     for (Staging& s : G.staging) Drop(s.res);
     G.staging.clear();
+    if (G.up.asset) {  // (an upload not submitted yet: nothing of it reached the GPU)
+        if (G.up.map) G.up.stage->Unmap(0, nullptr);
+        Drop(G.up.stage);
+        G.up.asset->DropGpu();
+        G.up = Pending{};
+    }
     G.fenceValue = 0;
     G.next = 1;
     G.ready = false;
@@ -959,8 +1084,19 @@ bool InitGpu(ID3D12Device* device, DXGI_FORMAT format)
     if (G.device == device && G.ready && G.format == format) return true;
     if (G.device == device && G.failed) return false;
     if (G.device != device) {  // (normally ReleaseGpu ran first)
-        rm::ReleaseGpu();
+        if (G.device) rm::ReleaseGpu();
         G.device = device;
+    }
+    switch (g_shaders.load()) {
+    case kShadersReady:
+        break;
+    case kShadersFailed:
+        G.failed = true;
+        Log("render models: the shaders could not be compiled; the built-in mesh is drawn");
+        return false;
+    default:
+        StartShaderCompile();  // (normally started with the session)
+        return false;          // (the built-in mesh until they are ready)
     }
     if (G.ready) {  // another swapchain format: only the pipeline (the pointer pass waited for the GPU)
         Drop(G.pso);
@@ -1004,7 +1140,7 @@ bool InitGpu(ID3D12Device* device, DXGI_FORMAT format)
     Drop(rsErr);
     const LARGE_INTEGER tc = Now();
     ok = ok && MakePso(format);
-    if (ok) Log("render models: pipeline made in %.1f ms (compositor thread, once)", Ms(tc, Now()));
+    if (ok) Log("render models: pipeline made in %.1f ms (compositor thread, once per device)", Ms(tc, Now()));
     D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSlots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     ok = ok && SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&G.heap)));
     ok = ok && SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&G.alloc)));
@@ -1031,24 +1167,43 @@ bool InitGpu(ID3D12Device* device, DXGI_FORMAT format)
 
 UINT64 Align(UINT64 v, UINT64 a) { return (v + a - 1) / a * a; }
 
-// One parsed asset onto the GPU (recorded and submitted on 'queue'); its CPU data is freed after.
-bool Upload(Asset& a, ID3D12CommandQueue* queue)
+// One parsed asset onto the GPU, over several frames: BeginUpload makes its buffers and textures and
+// a mapped upload buffer; StepUpload copies at most kUploadBudget bytes of its data into that each
+// frame (compositor thread) and, once all is there, records the copies and submits them on 'queue'.
+// Its CPU data is freed after.
+bool FailUpload(Asset& a, const char* what, HRESULT hr)
+{
+    Pending& u = G.up;
+    const std::shared_ptr<Asset> keep = u.asset;  // (a stays alive while u is cleared)
+    if (u.map) u.stage->Unmap(0, nullptr);
+    Drop(u.stage);
+    u = Pending{};
+    a.DropGpu();
+    Log("render models: asset %s: %s (hr 0x%08x); its hands use the built-in mesh", UuidText(a.uuid).c_str(), what,
+        (unsigned)hr);
+    a.state = kFailed;
+    return false;
+}
+
+bool BeginUpload(const std::shared_ptr<Asset>& asset)
 {
     const LARGE_INTEGER t0 = Now();
+    Asset& a = *asset;
     ID3D12Device* dev = G.device;
     const UINT64 vbBytes = a.verts.size() * sizeof(Vertex), ibBytes = a.idx.size() * sizeof(uint32_t);
-    UINT64 total = Align(vbBytes, 512) + Align(ibBytes, 512);
-    const UINT64 ibOff = Align(vbBytes, 512);
-    struct TexPlan {
-        D3D12_RESOURCE_DESC desc;
-        std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> fp;
-        std::vector<UINT> rows;
-        std::vector<UINT64> rowBytes;
-    };
-    std::vector<TexPlan> plans(a.images.size());
+    // (the parse limits keep both far below this; the buffer views take 32-bit sizes)
+    if (vbBytes > UINT32_MAX || ibBytes > UINT32_MAX || !vbBytes || !ibBytes)
+        return FailUpload(a, "the vertex or index data is too large for a buffer view", E_INVALIDARG);
+    Pending& u = G.up;
+    u = Pending{};
+    u.asset = asset;
+    u.vbBytes = vbBytes, u.ibBytes = ibBytes;
+    u.ibOff = Align(vbBytes, 512);
+    u.total = u.ibOff + Align(ibBytes, 512);
+    u.plans.resize(a.images.size());
     for (size_t i = 0; i < a.images.size(); i++) {
         const Image& im = a.images[i];
-        TexPlan& p = plans[i];
+        TexPlan& p = u.plans[i];
         p.desc = {};
         p.desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         p.desc.Width = im.w;
@@ -1058,11 +1213,9 @@ bool Upload(Asset& a, ID3D12CommandQueue* queue)
         p.desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;  // base colour is sRGB encoded
         p.desc.SampleDesc.Count = 1;
         p.fp.resize(im.mips);
-        p.rows.resize(im.mips);
-        p.rowBytes.resize(im.mips);
         UINT64 bytes = 0;
-        dev->GetCopyableFootprints(&p.desc, 0, im.mips, total, p.fp.data(), p.rows.data(), p.rowBytes.data(), &bytes);
-        total = Align(total + bytes, 512);
+        dev->GetCopyableFootprints(&p.desc, 0, im.mips, u.total, p.fp.data(), nullptr, nullptr, &bytes);
+        u.total = Align(u.total + bytes, 512);
     }
     D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD}, def = {D3D12_HEAP_TYPE_DEFAULT};
     auto bufDesc = [](UINT64 n) {
@@ -1076,13 +1229,12 @@ bool Upload(Asset& a, ID3D12CommandQueue* queue)
         d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         return d;
     };
-    ID3D12Resource* stage = nullptr;
-    uint8_t* map = nullptr;
     const D3D12_RANGE none = {0, 0};
-    D3D12_RESOURCE_DESC sd = bufDesc(total), vd = bufDesc(vbBytes), id = bufDesc(ibBytes);
+    D3D12_RESOURCE_DESC sd = bufDesc(u.total), vd = bufDesc(vbBytes), id = bufDesc(ibBytes);
     HRESULT hr = dev->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &sd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                              IID_PPV_ARGS(&stage));
-    if (SUCCEEDED(hr)) hr = stage->Map(0, &none, (void**)&map);
+                                              IID_PPV_ARGS(&u.stage));
+    if (SUCCEEDED(hr)) hr = u.stage->Map(0, &none, (void**)&u.map);
+    if (FAILED(hr)) u.map = nullptr;
     if (SUCCEEDED(hr))
         hr = dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &vd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&a.vb));
     if (SUCCEEDED(hr))
@@ -1090,41 +1242,79 @@ bool Upload(Asset& a, ID3D12CommandQueue* queue)
     a.tex.assign(a.images.size(), nullptr);
     a.slot.assign(a.images.size(), 0);
     for (size_t i = 0; SUCCEEDED(hr) && i < a.images.size(); i++)
-        hr = dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &plans[i].desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+        hr = dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &u.plans[i].desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                           IID_PPV_ARGS(&a.tex[i]));
-    if (SUCCEEDED(hr)) hr = G.alloc->Reset();
-    if (SUCCEEDED(hr)) hr = G.list->Reset(G.alloc, nullptr);
-    if (FAILED(hr)) {
-        if (map) stage->Unmap(0, nullptr);
-        Drop(stage);
-        a.DropGpu();
-        Log("render models: asset %s: GPU upload failed (hr 0x%08x); its hands use the built-in mesh",
-            UuidText(a.uuid).c_str(), (unsigned)hr);
-        return false;
-    }
-    memcpy(map, a.verts.data(), vbBytes);
-    memcpy(map + ibOff, a.idx.data(), ibBytes);
-    ID3D12GraphicsCommandList* cl = G.list;
-    cl->CopyBufferRegion(a.vb, 0, stage, 0, vbBytes);
-    cl->CopyBufferRegion(a.ib, 0, stage, ibOff, ibBytes);
-    std::vector<D3D12_RESOURCE_BARRIER> bars;
+    if (FAILED(hr)) return FailUpload(a, "GPU upload failed", hr);
+    // the copies into the upload buffer, as rows (the buffers in 64 KB rows, each texture level by its rows)
+    auto addBuffer = [&](const void* src, UINT64 bytes, UINT64 dst) {
+        constexpr size_t kRow = 64u << 10;
+        const uint8_t* s = (const uint8_t*)src;
+        if (bytes >= kRow) u.copies.push_back({s, kRow, dst, kRow, kRow, (uint32_t)(bytes / kRow)});
+        if (const size_t tail = (size_t)(bytes % kRow)) {
+            const size_t done = (size_t)bytes - tail;
+            u.copies.push_back({s + done, 0, dst + done, 0, tail, 1});
+        }
+    };
+    addBuffer(a.verts.data(), vbBytes, 0);
+    addBuffer(a.idx.data(), ibBytes, u.ibOff);
     for (size_t i = 0; i < a.images.size(); i++) {
         const Image& im = a.images[i];
         size_t src = 0;
         for (uint32_t m = 0, w = im.w, h = im.h; m < im.mips; m++) {
-            const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp = plans[i].fp[m];
-            for (uint32_t y = 0; y < h; y++)
-                memcpy(map + fp.Offset + (size_t)y * fp.Footprint.RowPitch, im.rgba.data() + src + (size_t)y * w * 4, (size_t)w * 4);
+            const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp = u.plans[i].fp[m];
+            u.copies.push_back({im.rgba.data() + src, (size_t)w * 4, fp.Offset, fp.Footprint.RowPitch, (size_t)w * 4, h});
             src += (size_t)w * h * 4;
+            w = std::max(w / 2, 1u), h = std::max(h / 2, 1u);
+        }
+    }
+    u.cpuMs = u.maxMs = Ms(t0, Now());
+    return true;
+}
+
+// false: failed (logged, the asset is kFailed); true: still copying, or submitted (kReady)
+bool StepUpload(ID3D12CommandQueue* queue)
+{
+    const LARGE_INTEGER t0 = Now();
+    Pending& u = G.up;
+    Asset& a = *u.asset;
+    size_t budget = kUploadBudget;
+    while (u.next < u.copies.size() && budget) {
+        const Pending::Copy& c = u.copies[u.next];
+        const uint32_t n = (uint32_t)std::min<size_t>(c.rows - u.row, std::max<size_t>(budget / c.rowBytes, 1));
+        for (uint32_t y = u.row; y < u.row + n; y++)
+            memcpy(u.map + c.dst + (UINT64)y * c.dstPitch, c.src + (size_t)y * c.srcPitch, c.rowBytes);
+        budget -= std::min(budget, (size_t)n * c.rowBytes);
+        u.row += n;
+        if (u.row == c.rows) u.next++, u.row = 0;
+    }
+    u.frames++;
+    if (u.next < u.copies.size()) {
+        const double ms = Ms(t0, Now());
+        u.cpuMs += ms;
+        u.maxMs = std::max(u.maxMs, ms);
+        return true;
+    }
+    // every byte is in the upload buffer: the copies onto the GPU (the allocator is free: no other
+    // upload was submitted since the last one completed)
+    u.stage->Unmap(0, nullptr);
+    u.map = nullptr;
+    HRESULT hr = G.alloc->Reset();
+    if (SUCCEEDED(hr)) hr = G.list->Reset(G.alloc, nullptr);
+    if (FAILED(hr)) return FailUpload(a, "GPU upload failed", hr);
+    ID3D12GraphicsCommandList* cl = G.list;
+    cl->CopyBufferRegion(a.vb, 0, u.stage, 0, u.vbBytes);
+    cl->CopyBufferRegion(a.ib, 0, u.stage, u.ibOff, u.ibBytes);
+    std::vector<D3D12_RESOURCE_BARRIER> bars;
+    for (size_t i = 0; i < a.images.size(); i++) {
+        for (uint32_t m = 0; m < a.images[i].mips; m++) {
             D3D12_TEXTURE_COPY_LOCATION dst = {}, from = {};
             dst.pResource = a.tex[i];
             dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             dst.SubresourceIndex = m;
-            from.pResource = stage;
+            from.pResource = u.stage;
             from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            from.PlacedFootprint = fp;
+            from.PlacedFootprint = u.plans[i].fp[m];
             cl->CopyTextureRegion(&dst, 0, 0, 0, &from, nullptr);
-            w = std::max(w / 2, 1u), h = std::max(h / 2, 1u);
         }
         D3D12_RESOURCE_BARRIER b = {};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -1133,36 +1323,35 @@ bool Upload(Asset& a, ID3D12CommandQueue* queue)
         b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
         b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         bars.push_back(b);
-        if (G.next < kSlots) {
-            a.slot[i] = (int)G.next++;
-            D3D12_CPU_DESCRIPTOR_HANDLE h = G.heap->GetCPUDescriptorHandleForHeapStart();
-            h.ptr += (SIZE_T)a.slot[i] * G.inc;
-            dev->CreateShaderResourceView(a.tex[i], nullptr, h);
-        }
     }
-    stage->Unmap(0, nullptr);
     // (the buffers were promoted to COPY_DEST and decay back to COMMON after this submission; their
     // use as vertex / index buffers promotes them again)
     if (!bars.empty()) cl->ResourceBarrier((UINT)bars.size(), bars.data());
     hr = cl->Close();
-    if (FAILED(hr)) {
-        Drop(stage);
-        a.DropGpu();
-        Log("render models: asset %s: upload commands failed (hr 0x%08x)", UuidText(a.uuid).c_str(), (unsigned)hr);
-        return false;
-    }
+    if (FAILED(hr)) return FailUpload(a, "upload commands failed", hr);
+    for (size_t i = 0; i < a.images.size(); i++)
+        if (G.next < kSlots) {
+            a.slot[i] = (int)G.next++;
+            D3D12_CPU_DESCRIPTOR_HANDLE h = G.heap->GetCPUDescriptorHandleForHeapStart();
+            h.ptr += (SIZE_T)a.slot[i] * G.inc;
+            G.device->CreateShaderResourceView(a.tex[i], nullptr, h);
+        }
     ID3D12CommandList* lists[] = {cl};
     queue->ExecuteCommandLists(1, lists);
     queue->Signal(G.fence, ++G.fenceValue);
-    G.staging.push_back({stage, G.fenceValue});
-    a.vbv = {a.vb->GetGPUVirtualAddress(), (UINT)vbBytes, (UINT)sizeof(Vertex)};
-    a.ibv = {a.ib->GetGPUVirtualAddress(), (UINT)ibBytes, DXGI_FORMAT_R32_UINT};
-    Log("render models: asset %s uploaded (%llu KB) in %.1f ms (compositor thread, once)", UuidText(a.uuid).c_str(),
-        (unsigned long long)(total >> 10), Ms(t0, Now()));
+    G.staging.push_back({u.stage, G.fenceValue});
+    a.vbv = {a.vb->GetGPUVirtualAddress(), (UINT)u.vbBytes, (UINT)sizeof(Vertex)};
+    a.ibv = {a.ib->GetGPUVirtualAddress(), (UINT)u.ibBytes, DXGI_FORMAT_R32_UINT};
+    const double ms = Ms(t0, Now());
+    Log("render models: asset %s uploaded (%llu KB) over %d frames: %.1f ms on the compositor thread in all, "
+        "%.1f ms at most in a frame", UuidText(a.uuid).c_str(), (unsigned long long)(u.total >> 10), u.frames,
+        u.cpuMs + ms, std::max(u.maxMs, ms));
     // the CPU copies are no longer needed (the node tree stays)
     std::vector<Vertex>().swap(a.verts);
     std::vector<uint32_t>().swap(a.idx);
     for (Image& im : a.images) std::vector<uint8_t>().swap(im.rgba);
+    a.state = kReady;
+    u = Pending{};  // (the upload buffer is in G.staging until its fence)
     return true;
 }
 
@@ -1220,6 +1409,7 @@ void InitSession(XrInstance instance, XrSession session, bool enabled, const XrP
         return;
     }
     R.enabled = true;
+    StartShaderCompile();  // (once per process: ready long before the first model has loaded)
     g_refresh = true;  // (nothing is enumerated before the first xrSyncActions; Sync asks after it)
     Log("render models: on; the runtime's controller models replace the built-in mesh once loaded");
 }
@@ -1229,14 +1419,23 @@ void ShutdownSession()
     // the loaders first (they use the session): told to stop, waited for
     for (const auto& a : g_cache)
         if (a->state == kLoading) a->cancel = true;
-    ReapThreads(true);
-    for (Model& m : R.models) DestroyModel(m);
+    if (!ReapThreads(true)) {
+        // (never destroyed under that call: the models are children of the session, which the
+        // caller keeps too, see LoaderStuck)
+        g_stuck = true;
+        Log("render models: a loader is still inside an OpenXR call after 2 s (the runtime is not answering); "
+            "its session, the render models and the instance are kept (leaked) and VR stops");
+    } else {
+        for (Model& m : R.models) DestroyModel(m);
+    }
     // keep what loaded (same UUID, same asset, in later sessions too); the rest is tried again
     g_cache.erase(std::remove_if(g_cache.begin(), g_cache.end(),
                                  [](const std::shared_ptr<Asset>& a) { return a->state != kParsed && a->state != kReady; }),
                   g_cache.end());
     R = State{};
 }
+
+bool LoaderStuck() { return g_stuck; }
 
 void Refresh() { g_refresh = true; }
 
@@ -1247,10 +1446,7 @@ void Sync(XrSpace local, XrTime t)
     if (!R.enabled) return;
     if (!g_threads.empty()) ReapThreads(false);
     R.frame++;
-    if (R.handsDirty || R.frame % 45 == 0) {  // (it changes only in xrSyncActions; cheap, but not needed every frame)
-        UpdateHands();
-        R.handsDirty = false;
-    }
+    UpdateHands();  // (cheap; every frame, so a hand swap shows at once)
     for (Model& m : R.models) {
         m.located = false;
         if (m.failed || !m.handle || !m.space) continue;
@@ -1305,11 +1501,15 @@ bool Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, DXGI_FORMAT format
             i++;
         }
     }
-    // at most one upload per frame, and only once the last one is done (the allocator is reused)
-    if (G.staging.empty()) {
+    // one upload at a time, started once the last one is done (the allocator is reused), its copies
+    // spread over frames
+    // (not both in one frame: BeginUpload's resource creation is a frame's work of its own)
+    if (G.up.asset) {
+        StepUpload(queue);
+    } else if (G.staging.empty()) {
         for (const auto& a : g_cache) {
             if (a->state != kParsed) continue;
-            a->state = Upload(*a, queue) ? kReady : kFailed;
+            BeginUpload(a);
             break;
         }
     }
