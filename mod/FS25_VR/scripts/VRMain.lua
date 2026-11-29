@@ -74,6 +74,12 @@ function VRMod:loadMap(name)
     self.offsetDirty = false
     self.activeOffsetKey = nil
 
+    if g_dedicatedServer ~= nil then
+        -- dedicated server: no camera, no GUI, nothing to render; the mod stays inert
+        self.api = nil
+        return
+    end
+
     local ok, api = pcall(setStereoRendering, true)
     if ok and type(api) == "table" and api.getView ~= nil then
         self.api = api
@@ -859,6 +865,9 @@ function VRMod:update(dt)
 end
 
 function VRMod:draw()
+    if self.api == nil then
+        return
+    end
     -- While the bridge calibrates its frame latency, stamp (frame mod 4) into the top-left pixels
     -- (red = bit 0, green = bit 1, blue = marker present). The bridge reads it back from the
     -- presented image. Lasts a second or two after VR starts.
