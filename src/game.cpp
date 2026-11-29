@@ -165,6 +165,14 @@ int L_setStereoBlocked(lua_State* L)
     return 1;
 }
 
+// vr.hudLayer(): the game HUD is shown on its own panel now (two-plane frames), not inside the eye
+// images. Changes with the stereo mode (an upscaler blocks two-plane frames), so asked every frame.
+int L_hudLayer(lua_State* L)
+{
+    PushBool(L, HudLayerAvailable() && vr::StereoPlanesWanted() && vr::HudCaptureAllowed());
+    return 1;
+}
+
 int L_status(lua_State* L)
 {
     if (lua_pushstring) {
@@ -191,6 +199,7 @@ int Hook_setStereoRendering(lua_State* L)
         {"displayPlanes", L_displayPlanes},
         {"commitView", L_commitView},
         {"setStereoBlocked", L_setStereoBlocked},
+        {"hudLayer", L_hudLayer},
     };
     lua_createtable(L, 0, (int)std::size(funcs) + 1);
     for (auto& f : funcs) {

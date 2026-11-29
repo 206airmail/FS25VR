@@ -10,7 +10,7 @@ fs25vr turns Farming Simulator 25 into a real VR game through OpenXR. It works w
 - **Smooth headset pacing.** The headset runs at its own refresh rate on a separate thread, so the game never waits for it. Each eye's image is shown with the exact head pose it was rendered from.
 - **Synchronised eyes.** The simulation holds still between the left and right image of a pair, so moving vehicles and turning stay solid.
 - **Comfortable menus.** Menus, the map and the shop appear on a flat screen in front of you, with a visible mouse pointer.
-- **HUD hidden in VR** (F10 brings it back). Your desktop window stays usable and can be larger than your monitor.
+- **HUD on its own panel in VR** (both-eye rendering: in front of you, turns after you when you look far away; otherwise hidden, F10 toggles). Your desktop window stays usable and can be larger than your monitor.
 
 ## Requirements
 
@@ -55,7 +55,7 @@ With a streaming runtime such as WiVRn the headset only gets the stream's resolu
 |---|---|
 | F8 | Recentre (sit or stand in your neutral position first) |
 | F9 | VR camera on/off (flat screen in the headset) |
-| F10 | HUD on/off in VR (hidden by default) |
+| F10 | HUD on/off in VR (by default on its own panel when both eyes render in one frame, with hudLayer=1 and presentLag=0; otherwise hidden) |
 | F6 | Projection: centred (default) / exact off-centre |
 | F7 | Ambient occlusion: game setting (default) / force SAO |
 | Right Alt + Numpad 4 / 6 | Move your head position left / right (hold) |
@@ -99,7 +99,7 @@ With `displayPlanes=4` (experimental) the game renders both eyes in one frame in
 
 - **Each eye updates at half the game's frame rate.** Head motion is smooth because the runtime re-aligns each eye to your head, but world motion updates at the per-eye rate.
 - **Effects that blend in the previous frame** may show artefacts, because the previous frame belongs to the other eye. Frame generation and DLSS/DSR are the known ones.
-- **The HUD can't be shown on the desktop mirror while it's hidden in the headset.**
+- **The desktop mirror shows no HUD** while the headset shows it on its own panel (or hides it).
 - **Multiplayer:** works if the server has the mod, but has had little testing.
 - **Game updates** can stop the bridge from finding the engine functions it needs. It then logs this and falls back to a flat screen; it won't crash.
 

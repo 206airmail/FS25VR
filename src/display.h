@@ -12,3 +12,7 @@ bool InstallDisplayPlanes(bool final);
 
 // The displayPlanes mode in effect once the engine has rendered through the wrapper (0 = off).
 int DisplayPlanesActive();
+
+// Mode 4 with hudLayer=1 and the engine's overlay code found: two-plane frames show the HUD on its
+// own layer (not inside the eye images).
+bool HudLayerAvailable();

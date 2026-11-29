@@ -7,6 +7,7 @@ cbuffer C : register(b0)
 {
     float2 scale; float decode; float srcX;              // srcX: first source column (side-by-side halves)
     float2 cursorPos; float cursorUnit; float cursorOn;   // cursor tip in source pixels, size of one arrow unit
+    float hud; float3 pad;                                // 1: the engine's UI overlay (see ps)
 };
 Texture2D<float4> src : register(t0);
 
@@ -45,6 +46,14 @@ float4 ps(V i) : SV_Target
 {
     float2 sp = i.pos.xy * scale;
     float4 c = src.Load(int3(sp + float2(srcX, 0), 0));
+    if (hud > 0.5) {
+        // The engine's overlay (read through its sRGB view, so linear) is composited as
+        // scene * a + rgb: alpha is the scene's transmittance and rgb is premultiplied. OpenXR
+        // wants coverage with premultiplied colour, linear in every swapchain format (an sRGB
+        // target encodes in hardware; a UNORM one is read as linear by the runtime).
+        float a = saturate(1 - c.a);
+        return float4(min(saturate(c.rgb), a), a);
+    }
     c.rgb = saturate(c.rgb);
     if (cursorOn > 0.5) {
         float2 q = (sp - cursorPos) / cursorUnit;
@@ -107,7 +116,7 @@ bool Blitter::Init(ID3D12Device* device, DXGI_FORMAT dstFormat)
     range.NumDescriptors = 1;
     D3D12_ROOT_PARAMETER params[2] = {};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[0].Constants.Num32BitValues = 8;
+    params[0].Constants.Num32BitValues = 12;
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[1].DescriptorTable.NumDescriptorRanges = 1;
@@ -173,7 +182,7 @@ void Blitter::Shutdown()
 
 void Blitter::Record(ID3D12GraphicsCommandList* cl, ID3D12Resource* src, DXGI_FORMAT srcFormat,
                      D3D12_CPU_DESCRIPTOR_HANDLE rtv, UINT dstW, UINT dstH, const CursorDraw* cursor, UINT srcX,
-                     UINT srcW)
+                     UINT srcW, bool hud)
 {
     // Ring of 16 descriptors; at most a few blits are in flight at once.
     UINT slot = m_srvNext++ % 16;
@@ -191,8 +200,8 @@ void Blitter::Record(ID3D12GraphicsCommandList* cl, ID3D12Resource* src, DXGI_FO
 
     D3D12_RESOURCE_DESC srcDesc = src->GetDesc();
     if (srcW == 0 || srcX + srcW > (UINT)srcDesc.Width) srcX = 0, srcW = (UINT)srcDesc.Width;
-    float consts[8] = {(float)srcW / (float)dstW, (float)srcDesc.Height / (float)dstH,
-                       m_decodeSrgb ? 1.0f : 0.0f, (float)srcX, 0, 0, 1, 0};
+    float consts[12] = {(float)srcW / (float)dstW, (float)srcDesc.Height / (float)dstH,
+                        m_decodeSrgb ? 1.0f : 0.0f, (float)srcX, 0, 0, 1, 0, hud ? 1.0f : 0.0f, 0, 0, 0};
     if (cursor && cursor->visible) {
         consts[4] = cursor->x;
         consts[5] = cursor->y;
@@ -203,7 +212,7 @@ void Blitter::Record(ID3D12GraphicsCommandList* cl, ID3D12Resource* src, DXGI_FO
     cl->SetGraphicsRootSignature(m_root);
     cl->SetPipelineState(m_pso);
     cl->SetDescriptorHeaps(1, &m_srvHeap);
-    cl->SetGraphicsRoot32BitConstants(0, 8, consts, 0);
+    cl->SetGraphicsRoot32BitConstants(0, 12, consts, 0);
     cl->SetGraphicsRootDescriptorTable(1, gpu);
     D3D12_VIEWPORT vp = {0, 0, (float)dstW, (float)dstH, 0, 1};
     D3D12_RECT sc = {0, 0, (LONG)dstW, (LONG)dstH};

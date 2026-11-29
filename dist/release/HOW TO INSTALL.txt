@@ -43,7 +43,7 @@ IN THE GAME'S GRAPHICS OPTIONS, PLEASE TURN OFF
 KEYS
   F8   Recentre the view (sit or stand normally first)
   F9   VR camera on / off
-  F10  Show / hide the HUD in VR (hidden by default)
+  F10  Show / hide the HUD in VR (own panel with both-eye rendering, else hidden)
   F6   Projection mode (leave on "centred" unless told otherwise)
   F7   Ambient occlusion mode
 

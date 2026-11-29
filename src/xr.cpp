@@ -30,9 +30,9 @@
 namespace {
 
 constexpr int kRing = 16;
-// Game-thread command allocators in flight: three frames of two copies (two-plane frames copy each
-// eye half separately), so reusing one never waits for the GPU to finish the previous frame.
-constexpr int kAllocs = 6;
+// Game-thread command allocators in flight: three frames of three copies (two-plane frames copy each
+// eye half separately, and the HUD), so reusing one never waits for the GPU to finish the previous frame.
+constexpr int kAllocs = 9;
 // Largest presentLag: a frame record (ring slot target % kRing) must survive from GetView until its
 // Present, with room for the frames in between.
 constexpr int kMaxLag = kRing / 2;
@@ -57,6 +57,7 @@ struct FrameRecord {
     EyeView  headView{};         // what GetView handed out for it
     int64_t  slot = -1;          // frame lock: headset frame the game frame placing its camera started at
     int64_t  target = -1;        // frame lock: headset frame its display time was predicted for
+    ID3D12Resource* hud = nullptr;  // two-plane frame: the engine's UI overlay, not composited into the eyes (CaptureHud)
 };
 
 // Async mode: a stereo pair published to the compositor, one per staging set (the staging textures
@@ -73,6 +74,7 @@ struct Published {
     float    yaw[2]{};
     bool     hasYaw[2]{};
     uint32_t gen[2]{};
+    bool     hud = false;        // its HUD is not in the eye images (shown on the HUD layer)
 };
 constexpr int kMaxAge = 64;
 // Staging sets per eye chain (async mode): the compositor can hold a pair back while the game draws
@@ -164,6 +166,29 @@ struct State {
     DXGI_FORMAT    chainFormat = DXGI_FORMAT_UNKNOWN;
     Chain          eyes[2];
     Chain          quad;
+    // HUD layer (async two-plane mode): the engine's UI overlay on its own quad in front of the view
+    Chain          hud;
+    bool           hudValid = false;     // the HUD swapchain holds an image (compositor)
+    bool           eyeHud = false;       // the shown pair's HUD is not in its eye images (compositor)
+    // Our reference to the overlay texture last captured, and the game-queue fence of the last copy
+    // out of it; replaced ones are kept until their copies have executed.
+    ID3D12Resource* hudRef = nullptr;
+    UINT64         hudRefFence = 0;
+    std::vector<std::pair<ID3D12Resource*, UINT64>> hudRetired;
+    UINT           hudWantW = 0, hudWantH = 0;  // overlay size the HUD swapchain must have before a capture
+    // Two HUD staging textures: the game draws into one while the compositor can still copy the
+    // newest completed one (a game queue running a frame behind never starves the HUD). Per texture:
+    // the order it was drawn in (0: being drawn / empty); the compositor copies the newest completed.
+    uint64_t       hudSeq[2] = {0, 0};
+    uint64_t       hudSeqNext = 0;
+    uint64_t       hudShownSeq = 0;
+    bool           hudUnsupported = false;  // the overlay texture failed validation: HUD stays in the eyes
+    // hudFollow=2 (compositor): the panel's heading around the recentred position, and whether it
+    // is turning after the head (until it is nearly in front again)
+    float          hudYaw = 0;
+    bool           hudYawSet = false;
+    bool           hudTurning = false;
+    UINT           hudFailW = 0, hudFailH = 0;  // size whose HUD swapchain build failed
     ID3D12DescriptorHeap* rtvHeap = nullptr;
     UINT           rtvInc = 0;
 
@@ -367,10 +392,11 @@ void InvalidateSet(int set)
 }
 
 void PublishPair(int set, const XrPosef pose[2], const XrFovf fov[2], const float yaw[2], const bool hasYaw[2],
-                 const uint32_t gen[2], int64_t slot, int64_t target)
+                 const uint32_t gen[2], int64_t slot, int64_t target, bool hud)
 {
     Published& p = S.pub[set];
     p.valid = true;
+    p.hud = hud;
     p.seq = ++S.pubSeq;
     p.slot = slot;
     p.target = target;
@@ -693,7 +719,7 @@ void HoldImage(Chain& c, uint32_t idx)
 
 // Acquire (unless a previous wait timed out) and wait for a writable swapchain image. False on a
 // timeout, which leaves the image acquired for the next call, or on an error.
-bool AcquireWritable(Chain& c, uint32_t& idx)
+bool AcquireWritable(Chain& c, uint32_t& idx, XrDuration timeout = 100000000 /* 100 ms */)
 {
     if (c.held) {
         c.held = false;
@@ -706,7 +732,7 @@ bool AcquireWritable(Chain& c, uint32_t& idx)
         c.waitPending = true;
     }
     XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-    wi.timeout = 100000000;  // 100 ms
+    wi.timeout = timeout;
     XrResult r = xrWaitSwapchainImage(c.handle, &wi);
     if (XR_FAILED(r) || r == XR_TIMEOUT_EXPIRED) {
         // XR_TIMEOUT_EXPIRED is a success code: the image is not writable yet. On an error the
@@ -775,9 +801,65 @@ bool WaitGpuIdle()
     return false;
 }
 
+// The game queue has executed up to v (0: nothing to wait for). A lost device is not completion.
+bool GameFenceDone(UINT64 v)
+{
+    if (!v || !S.fence) return true;
+    UINT64 c = S.fence->GetCompletedValue();
+    return c != UINT64_MAX && c >= v;
+}
+
+// HUD layer diagnostics: logs why the HUD stays in the eye images whenever the reason changes
+// (at most 40 lines a session)
+void HudNote(const char* why)
+{
+    static const char* last = nullptr;
+    static int lines = 0;
+    if (why == last || lines >= 40) return;
+    last = why;
+    lines++;
+    Log("HUD layer: %s", why);
+}
+
+// Drops replaced overlay references whose last copy has executed; 'all' also the current one (a
+// reference the GPU may still read from after a failed drain is leaked, never released early).
+void ReleaseHudRefs(bool all)
+{
+    if (all && S.hudRef) {
+        S.hudRetired.push_back({S.hudRef, S.hudRefFence});
+        S.hudRef = nullptr;
+        S.hudRefFence = 0;
+    }
+    for (size_t i = 0; i < S.hudRetired.size();) {
+        if (GameFenceDone(S.hudRetired[i].second)) {
+            S.hudRetired[i].first->Release();
+            S.hudRetired.erase(S.hudRetired.begin() + i);
+        } else {
+            i++;
+        }
+    }
+    if (all && !S.hudRetired.empty()) {
+        Log("HUD layer: %zu overlay reference(s) still in use by the GPU, not released", S.hudRetired.size());
+        S.hudRetired.clear();
+    }
+}
+
+// Under the state lock: the HUD staging texture the compositor copies next (the newest completed
+// one not yet copied), or -1. The HUD never holds up the eyes: a draw still queued on the game GPU is
+// skipped. The game never draws over this one.
+int PickHudSet()
+{
+    int best = -1;
+    for (int s = 0; s < 2; s++)
+        if (S.hudSeq[s] > S.hudShownSeq && GameFenceDone(S.hud.stagingWritten[s]) &&
+            (best < 0 || S.hudSeq[s] > S.hudSeq[best]))
+            best = s;
+    return best;
+}
+
 // The eye chains and/or the menu quad chain. Their RTV heap stays (DestroySwapchains releases it).
 // drained: the caller has just drained the GPU (no second wait)
-void DestroyChains(bool eyes, bool quad, bool drained = false)
+void DestroyChains(bool eyes, bool quad, bool drained = false, bool hud = false)
 {
     bool idle = drained || WaitGpuIdle();
     std::lock_guard<std::mutex> chains(S.chainMtx);  // never while the compositor submits them
@@ -794,11 +876,20 @@ void DestroyChains(bool eyes, bool quad, bool drained = false)
         DestroyChain(S.quad, idle);
         S.quadValid = false;
     }
+    if (hud) {
+        DestroyChain(S.hud, idle);
+        S.hudValid = false;
+        S.hudSeq[0] = S.hudSeq[1] = 0;
+        S.hudShownSeq = S.hudSeqNext;
+    }
 }
 
 void DestroySwapchains()
 {
-    DestroyChains(true, true);
+    DestroyChains(true, true, false, true);
+    ReleaseHudRefs(true);
+    S.hudWantW = S.hudWantH = 0;
+    S.hudFailW = S.hudFailH = 0;
     if (S.rtvHeap) S.rtvHeap->Release(), S.rtvHeap = nullptr;
 }
 
@@ -1149,7 +1240,7 @@ bool EnsureSwapchains(UINT w, UINT h, UINT eyeW)
     if (!S.rtvHeap) {
         D3D12_DESCRIPTOR_HEAP_DESC hd = {};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-        hd.NumDescriptors = 31;  // 3 chains x 8 swapchain images + 3+3+1 staging textures
+        hd.NumDescriptors = 41;  // 4 chains x 8 swapchain images + 3+3+1+2 staging textures (HUD: 31..38, 39..40)
         if (FAILED(S.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&S.rtvHeap)))) return false;
         S.rtvInc = S.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     }
@@ -1177,6 +1268,35 @@ bool EnsureSwapchains(UINT w, UINT h, UINT eyeW)
     S.chainFailW = S.chainFailH = S.chainFailEyeW = 0;
     if (!eyesOk) Log("OpenXR eye swapchains created %ux%u", eyeW, h);
     if (!quadOk) Log("OpenXR menu swapchain created %ux%u", w, h);
+    return true;
+}
+
+// HUD layer (async only, after EnsureSwapchains made the RTV heap): the overlay texture's size.
+bool EnsureHudChain(UINT w, UINT h)
+{
+    if (S.hud.handle && S.hud.w == w && S.hud.h == h) return true;
+    if ((w == S.hudFailW && h == S.hudFailH) || !S.rtvHeap || !S.async) {
+        HudNote("HUD swapchain not built (failed before, no RTV heap or sync mode)");
+        return false;
+    }
+    // A first HUD chain can be built while the compositor is mid-frame (the frame lock puts Present
+    // there): it uses the HUD chain only if it had a handle when it took its snapshot (step 1), and
+    // submits it only once hudValid. Only replacing one must wait until the compositor is not using it.
+    if (S.hud.handle) {
+        if (S.compUsingChains) return false;
+        if (!WaitGpuIdle()) return false;
+        DestroyChains(false, false, true, true);
+    }
+    if (!CreateChain(S.hud, w, h, 31, 39, 2)) {
+        Log("could not create the OpenXR HUD swapchain %ux%u; HUD stays in the eye images", w, h);
+        // Never used and never seen by the compositor (built and dropped under this one lock hold):
+        // dropped without bumping chainGen, which would blank the compositor's current frame.
+        DestroyChain(S.hud, true);
+        S.hudValid = false;
+        S.hudFailW = w, S.hudFailH = h;
+        return false;
+    }
+    Log("OpenXR HUD swapchain created %ux%u", w, h);
     return true;
 }
 
@@ -1330,8 +1450,11 @@ void RecordMirror(ID3D12Resource* bb, Mirror mode)
     if (save) S.mirrorValid = true;
 }
 
+// hud: 'bb' is the engine's UI overlay texture, already in a pixel-shader-readable state (the
+// engine tracks its state: it is left as it is)
 bool CopyToChain(Chain& chain, ID3D12Resource* bb, DXGI_FORMAT bbFormat, bool sampleMarker = false,
-                 Mirror mirror = Mirror::None, const CursorDraw* cursor = nullptr, UINT srcX = 0, UINT srcW = 0)
+                 Mirror mirror = Mirror::None, const CursorDraw* cursor = nullptr, UINT srcX = 0, UINT srcW = 0,
+                 bool hud = false)
 {
     // Async mode draws into the chain's staging texture and never calls OpenXR here: on some
     // runtimes (Quest via Steam Link) swapchain calls block until the next headset refresh, which
@@ -1362,7 +1485,7 @@ bool CopyToChain(Chain& chain, ID3D12Resource* bb, DXGI_FORMAT bbFormat, bool sa
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
     int markerSlot = -1;
-    if (sampleMarker && S.readback && S.sampleCount < 8 && IsCalibFormat(bbFormat)) {
+    if (!hud && sampleMarker && S.readback && S.sampleCount < 8 && IsCalibFormat(bbFormat)) {
         markerSlot = S.nextSlot;
         S.nextSlot = (S.nextSlot + 1) % 8;
         b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -1380,17 +1503,19 @@ bool CopyToChain(Chain& chain, ID3D12Resource* bb, DXGI_FORMAT bbFormat, bool sa
         b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
         b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     }
-    S.cl->ResourceBarrier(1, &b);
+    if (!hud) S.cl->ResourceBarrier(1, &b);
 
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = chain.rtvBase;
     rtv.ptr += (SIZE_T)idx * S.rtvInc;
     if (S.async) rtv = chain.stagingRtv[chain.writeSet];
-    S.blit.Record(S.cl, bb, bbFormat, rtv, chain.w, chain.h, cursor, srcX, srcW);
+    S.blit.Record(S.cl, bb, bbFormat, rtv, chain.w, chain.h, cursor, srcX, srcW, hud);
 
-    b.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-    S.cl->ResourceBarrier(1, &b);
-    RecordMirror(bb, mirror);
+    if (!hud) {
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+        S.cl->ResourceBarrier(1, &b);
+        RecordMirror(bb, mirror);
+    }
     if (FAILED(S.cl->Close())) {
         // recording failed (device lost): nothing was written
         if (!S.async) HoldImage(chain, idx);
@@ -1917,7 +2042,7 @@ void CopyFrame(IDXGISwapChain* swap)
                 const float yaw[2] = {rec.yaw, rec.yaw};
                 const bool hasYaw[2] = {rec.hasYaw, rec.hasYaw};
                 const uint32_t gen[2] = {rec.turnGen, rec.turnGen};
-                PublishPair(set, rec.eyePose, rec.eyeFov, yaw, hasYaw, gen, rec.slot, rec.target);
+                PublishPair(set, rec.eyePose, rec.eyeFov, yaw, hasYaw, gen, rec.slot, rec.target, rec.hud != nullptr);
                 for (int e = 0; e < 2; e++) S.eyes[e].writeSet = (set + 1) % kSets;  // the next pair goes into the next textures
             } else if (ok) {
                 for (int e = 0; e < 2; e++) {
@@ -1928,6 +2053,28 @@ void CopyFrame(IDXGISwapChain* swap)
                     S.eyeHasYaw[e] = rec.hasYaw;
                     S.eyeGen[e] = rec.turnGen;
                 }
+            }
+            // The HUD the engine left out of the eyes (CaptureHud), onto its own layer. The overlay
+            // texture is pooled: it holds this frame's UI until the next frame draws its own (later
+            // on this queue), so it is copied now. A failed copy keeps the previous HUD image.
+            // (The pair is published first: it may show for a headset frame with the previous HUD.)
+            if (rec.hud) {
+                D3D12_RESOURCE_DESC hd = rec.hud->GetDesc();
+                DXGI_FORMAT f = hd.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : hd.Format;
+                if (EnsureHudChain((UINT)hd.Width, hd.Height)) {
+                    // never draw over the HUD the compositor copies next (a newer one may still be
+                    // queued on the GPU); else over the older one
+                    const int keep = PickHudSet();
+                    const int hs = keep >= 0 ? keep ^ 1 : (S.hudSeq[0] <= S.hudSeq[1] ? 0 : 1);
+                    S.hud.writeSet = hs;
+                    S.hudSeq[hs] = 0;  // drawn over now (the compositor copies the other one meanwhile)
+                    if (CopyToChain(S.hud, rec.hud, f, false, Mirror::None, nullptr, 0, 0, true)) {
+                        S.hudSeq[hs] = ++S.hudSeqNext;
+                        if (rec.hud == S.hudRef) S.hudRefFence = S.hud.stagingWritten[hs];
+                    }
+                }
+            } else if (S.hudWantW && !(S.hud.handle && S.hud.w == S.hudWantW && S.hud.h == S.hudWantH)) {
+                EnsureHudChain(S.hudWantW, S.hudWantH);  // CaptureHud waits for it: the HUD stays in the eyes until then
             }
             S.mirrorValid = false;
         } else if (stereo) {
@@ -1953,7 +2100,7 @@ void CopyFrame(IDXGISwapChain* swap)
                     if (closer) {
                         if (S.pairMask == 3) {
                             int set = S.eyes[rec.eye].writeSet;
-                            PublishPair(set, S.pairPose, S.pairFov, S.pairYaw, S.pairHasYaw, S.pairGen, -1, -1);
+                            PublishPair(set, S.pairPose, S.pairFov, S.pairYaw, S.pairHasYaw, S.pairGen, -1, -1, false);
                             for (int e = 0; e < 2; e++) S.eyes[e].writeSet = (set + 1) % kSets;  // the next pair goes into the next textures
                         }
                         S.pairMask = 0;
@@ -2053,7 +2200,10 @@ bool PrepareStagingCopies(ID3D12Device* device)
 // lock held: the copy GPU-waits for the game-queue draws into the staging textures it reads, and
 // records its own fence value on them before the game thread can draw into them again (CopyToChain
 // makes the game queue wait for it).
-int RecordStagingCopies(Chain* chains[3], const bool copy[3], const uint32_t idx[3], const int set[3])
+constexpr int kChains = 4;  // compositor copies: both eyes, the menu quad, the HUD
+
+int RecordStagingCopies(Chain* chains[kChains], const bool copy[kChains], const uint32_t idx[kChains],
+                        const int set[kChains])
 {
     int a = S.cIndex;
     S.cIndex = (S.cIndex + 1) % 3;
@@ -2061,7 +2211,7 @@ int RecordStagingCopies(Chain* chains[3], const bool copy[3], const uint32_t idx
     S.cList->Reset(S.cAlloc[a], nullptr);
     int n = 0;
     UINT64 written = 0;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < kChains; i++) {
         if (!copy[i]) continue;
         written = std::max(written, chains[i]->stagingWritten[set[i]]);
         ID3D12Resource* img = chains[i]->images[idx[i]];
@@ -2090,7 +2240,7 @@ int RecordStagingCopies(Chain* chains[3], const bool copy[3], const uint32_t idx
     S.cQueue->ExecuteCommandLists(1, lists);
     S.cAllocFence[a] = ++S.cFenceValue;
     S.cQueue->Signal(S.cFence, S.cAllocFence[a]);
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < kChains; i++)
         if (copy[i]) chains[i]->stagingRead[set[i]] = S.cAllocFence[a];
     return n;
 }
@@ -2135,11 +2285,16 @@ void CompositorFrame()
     bool recentred = wantRecenter && XR_SUCCEEDED(xrLocateSpace(view, local, fs.predictedDisplayTime, &loc)) &&
                      (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
                      (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT);
+    // the head's heading for a HUD panel that turns after it (hudFollow=2)
+    XrSpaceLocation head{XR_TYPE_SPACE_LOCATION};
+    const bool headOk = g_config.hudLayer && g_config.hudFollow == 2 &&
+                        XR_SUCCEEDED(xrLocateSpace(view, local, fs.predictedDisplayTime, &head)) &&
+                        (head.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT);
 
     // 1. which chains have a new image from the game? Mark the chains in use so the game thread
     //    does not rebuild them until this frame has been submitted.
-    Chain* chains[3] = {&S.eyes[0], &S.eyes[1], &S.quad};
-    bool copy[3] = {false, false, false};
+    Chain* chains[kChains] = {&S.eyes[0], &S.eyes[1], &S.quad, &S.hud};
+    bool copy[kChains] = {false, false, false, false};
     ID3D12Device* device;
     int64_t tick;
     {
@@ -2150,14 +2305,16 @@ void CompositorFrame()
         const bool pair = PickPair(tick) >= 0;
         for (int i = 0; i < 2; i++) copy[i] = pair && chains[i]->handle && chains[i]->staging[kSets - 1];
         copy[2] = chains[2]->staged && chains[2]->handle && chains[2]->staging[0];
+        copy[3] = chains[3]->handle && chains[3]->staging[1] && PickHudSet() >= 0;
     }
 
     // 2. get free swapchain images (may block on some runtimes - this thread only, never the game)
     LARGE_INTEGER a0 = Now();
-    uint32_t idx[3] = {};
-    for (int i = 0; i < 3; i++) {
+    uint32_t idx[kChains] = {};
+    for (int i = 0; i < kChains; i++) {
         if (!copy[i]) continue;
-        if (!AcquireWritable(*chains[i], idx[i])) copy[i] = false;
+        // HUD: 1 ms, it is not worth delaying the eyes for (tried again next headset frame)
+        if (!AcquireWritable(*chains[i], idx[i], i == 3 ? 1000000 : 100000000)) copy[i] = false;
     }
     // a stereo pair is copied only when both eyes are writable (no mixing of two pairs); an eye
     // whose image is ready alone keeps it for the next frame
@@ -2165,7 +2322,7 @@ void CompositorFrame()
         for (int e = 0; e < 2; e++)
             if (copy[e]) HoldImage(*chains[e], idx[e]), copy[e] = false;
     // the GPU wait for the copy's command allocator, before taking the lock in step 3
-    const bool canRecord = (copy[0] || copy[1] || copy[2]) && PrepareStagingCopies(device);
+    const bool canRecord = (copy[0] || copy[1] || copy[2] || copy[3]) && PrepareStagingCopies(device);
     LARGE_INTEGER a1 = Now();
 
     // 3. under the lock (so the game cannot overwrite a staging texture before the copy executes):
@@ -2174,23 +2331,26 @@ void CompositorFrame()
     XrCompositionLayerProjectionView pv[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
                                               {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
     XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
-    XrCompositionLayerBaseHeader* layers[1];
+    XrCompositionLayerQuad hudQuad{XR_TYPE_COMPOSITION_LAYER_QUAD};
+    XrCompositionLayerBaseHeader* layers[2];
     uint32_t layerCount = 0;
     uint64_t gen;
     int copied = 0;
-    bool written[3] = {false, false, false};
+    bool written[kChains] = {false, false, false, false};
     {
         std::lock_guard<std::recursive_mutex> lock(S.mtx);
         // the pair to show, picked again: the game may have published another since step 1 (into
         // the other staging textures) or started drawing over the one picked then; it is read
         // together with its poses here under the lock
         const int ps = PickPair(tick);
-        bool record[3] = {copy[0] && ps >= 0, copy[1] && ps >= 0, copy[2]};
-        const int set[3] = {std::max(ps, 0), std::max(ps, 0), 0};
+        // the HUD texture picked again too: the game may have started drawing over it since step 1
+        const int hs = PickHudSet();
+        bool record[kChains] = {copy[0] && ps >= 0, copy[1] && ps >= 0, copy[2], copy[3] && hs >= 0};
+        const int set[kChains] = {std::max(ps, 0), std::max(ps, 0), 0, std::max(hs, 0)};
         if (canRecord) copied = RecordStagingCopies(chains, record, idx, set);
         // nothing recorded (GPU wait gave up, or no pair to show after all): the images stay
         // checked out unwritten (step 4) and the previous images and poses stay in use
-        for (int i = 0; i < 3; i++) written[i] = record[i] && copied > 0;
+        for (int i = 0; i < kChains; i++) written[i] = record[i] && copied > 0;
         if (written[0] || written[1]) {
             const Published& p = S.pub[ps];
             for (int e = 0; e < 2; e++) {
@@ -2201,6 +2361,7 @@ void CompositorFrame()
                 S.eyeGen[e] = p.gen[e];
                 S.eyeValid[e] = true;
             }
+            S.eyeHud = p.hud;
             for (const Published& o : S.pub)  // still-valid older paced pairs it overtakes are never shown
                 if (&o != &p && o.valid && o.slot >= 0 && o.seq > S.shownSeq && o.seq < p.seq) {
                     S.winDropped++;
@@ -2214,6 +2375,10 @@ void CompositorFrame()
             S.quadValid = true;
             chains[2]->staged = false;
         }
+        if (written[3]) {
+            S.hudValid = true;
+            S.hudShownSeq = S.hudSeq[hs];
+        }
         gen = S.chainGen;
         S.predictedTime = fs.predictedDisplayTime;
         S.predictedPeriod = fs.predictedDisplayPeriod;
@@ -2223,6 +2388,7 @@ void CompositorFrame()
         if (recentred) {
             S.recenter = YawOnly(loc.pose);
             S.recenterPending = false;
+            S.hudYawSet = false;  // the HUD panel goes back in front
             Log("recentred at (%.2f %.2f %.2f)", S.recenter.position.x, S.recenter.position.y, S.recenter.position.z);
         }
         if (S.shouldRender || g_config.forceRender) {
@@ -2238,6 +2404,45 @@ void CompositorFrame()
                 proj.viewCount = 2;
                 proj.views = pv;
                 layers[layerCount++] = (XrCompositionLayerBaseHeader*)&proj;
+                if (S.eyeHud && S.hudValid && S.hud.handle && S.hud.w > 0) {
+                    // The UI is laid out for the whole window's aspect (the overlay texture's size),
+                    // not one eye image's. hudFollow: on the head (view space), else fixed in front
+                    // of the recentred position like the menu screen; 2: that, turned after the head.
+                    XrPosef offset{{0, 0, 0, 1}, {0, g_config.hudHeight, -g_config.hudDistance}};
+                    const bool follow = g_config.hudFollow == 1 && view != XR_NULL_HANDLE;
+                    XrPosef base = S.recenter;
+                    // (a frame without a valid head pose keeps the panel where it is)
+                    if (g_config.hudFollow == 2 && S.hudYawSet && !headOk)
+                        base.orientation = {0, sinf(S.hudYaw * 0.5f), 0, cosf(S.hudYaw * 0.5f)};
+                    if (g_config.hudFollow == 2 && headOk) {
+                        const XrVector3f f = QRot(head.pose.orientation, {0, 0, -1});
+                        const float headYaw = atan2f(-f.x, -f.z);
+                        if (!S.hudYawSet) {
+                            const XrVector3f rf = QRot(S.recenter.orientation, {0, 0, -1});
+                            S.hudYaw = atan2f(-rf.x, -rf.z);
+                            S.hudYawSet = true;
+                            S.hudTurning = false;
+                        }
+                        const float d = (float)WrapAngle(headYaw - S.hudYaw);
+                        constexpr float kDeg = 3.14159265f / 180.0f;
+                        if (fabsf(d) > g_config.hudFollowAngle * kDeg) S.hudTurning = true;
+                        if (S.hudTurning) {
+                            // eases in front of the head over ~0.3 s (time constant 0.12 s)
+                            const float dt = std::clamp((float)fs.predictedDisplayPeriod * 1e-9f, 0.001f, 0.05f);
+                            S.hudYaw = (float)WrapAngle(S.hudYaw + d * std::min(1.0f, dt / 0.12f));
+                            if (fabsf(d) < 2.0f * kDeg) S.hudTurning = false;
+                        }
+                        base.orientation = {0, sinf(S.hudYaw * 0.5f), 0, cosf(S.hudYaw * 0.5f)};
+                    }
+                    hudQuad.space = follow ? view : local;
+                    hudQuad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                    hudQuad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                    hudQuad.subImage.swapchain = S.hud.handle;
+                    hudQuad.subImage.imageRect = {{0, 0}, {(int32_t)S.hud.w, (int32_t)S.hud.h}};
+                    hudQuad.pose = follow ? offset : PoseCompose(base, offset);
+                    hudQuad.size = {g_config.hudWidth, g_config.hudWidth * (float)S.hud.h / (float)S.hud.w};
+                    layers[layerCount++] = (XrCompositionLayerBaseHeader*)&hudQuad;
+                }
             } else if (!S.showStereo && S.quadValid && S.quad.handle) {
                 XrPosef offset{{0, 0, 0, 1}, {0, 0, -g_config.menuDistance}};
                 quad.space = local;
@@ -2252,7 +2457,7 @@ void CompositorFrame()
     }
 
     // 4. hand the images back (the runtime waits on the queue for the copies) and end the frame
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < kChains; i++)
         if (written[i]) {
             XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
             xrReleaseSwapchainImage(chains[i]->handle, &ri);
@@ -2632,6 +2837,71 @@ bool BeginStereoFrame(uint32_t bbW, uint32_t bbH, StereoFrame& out)
     }
     out = rec.planes;
     return true;
+}
+
+bool CaptureHud(ID3D12Resource* overlay, uint32_t state)
+{
+    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    // async only (the compositor shows it); presentLag 0: the overlay is reused by the next frame,
+    // so it must be copied at this frame's own Present; the latency marker is drawn into the overlay
+    if (!g_config.hudLayer || !overlay || !S.running || !S.async || S.lag != 0) {
+        HudNote("not captured (off, not running, sync mode or presentLag > 0)");
+        return false;
+    }
+    if (S.calibrating && S.readback) {
+        HudNote("not captured during latency calibration");
+        return false;
+    }
+    const uint64_t target = S.presentCount;
+    FrameRecord& rec = S.ring[target % kRing];
+    if (rec.frame != target || !rec.latched || rec.rejected) {
+        HudNote("not captured: the frame record is not a latched two-plane frame");
+        return false;
+    }
+    if (rec.hud == overlay) return true;
+    static bool warned = false;
+    if (!(state & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) {
+        if (!warned) warned = true, Log("HUD layer: overlay texture in state 0x%X (not shader-readable); HUD stays in the eye images", state);
+        return false;
+    }
+    const D3D12_RESOURCE_DESC d = overlay->GetDesc();
+    const bool formatOk = d.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || d.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+                          d.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count != 1 || d.Width < 64 || d.Height < 64 ||
+        d.Width > 16384 || d.Height > 16384 || !formatOk) {
+        if (!warned) warned = true, Log("HUD layer: unexpected overlay texture (dimension %d, %llux%u, format %d, %u samples); HUD stays in the eye images",
+                                        d.Dimension, (unsigned long long)d.Width, d.Height, d.Format, d.SampleDesc.Count);
+        S.hudUnsupported = true;  // (Lua then hides the HUD in VR by default again)
+        return false;
+    }
+    S.hudUnsupported = false;
+    if ((UINT)d.Width == S.hudFailW && d.Height == S.hudFailH) return false;
+    // stripped only once a HUD swapchain of this size exists (Present builds it when asked here),
+    // so a stripped frame always has somewhere to go
+    if (!S.hud.handle || S.hud.w != (UINT)d.Width || S.hud.h != d.Height) {
+        S.hudWantW = (UINT)d.Width, S.hudWantH = d.Height;
+        HudNote("not captured yet: waiting for the HUD swapchain");
+        return false;
+    }
+    HudNote("captured");
+    ReleaseHudRefs(false);
+    if (overlay != S.hudRef) {
+        if (!S.hudRef && S.hudRetired.empty())
+            Log("HUD layer: overlay %llux%u format %d state 0x%X, shown on its own layer", (unsigned long long)d.Width, d.Height, d.Format, state);
+        overlay->AddRef();
+        if (S.hudRef) S.hudRetired.push_back({S.hudRef, S.hudRefFence});  // until its last copy has run
+        S.hudRef = overlay;
+        S.hudRefFence = 0;
+    }
+    rec.hud = overlay;
+    return true;
+}
+
+bool HudCaptureAllowed()
+{
+    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    return g_config.hudLayer && S.async && S.lag == 0 && !(S.calibrating && S.readback) && !S.hudUnsupported &&
+           !(S.hudFailW && S.hudFailW == S.hudWantW && S.hudFailH == S.hudWantH);
 }
 
 void CommitView(uint64_t frame)
