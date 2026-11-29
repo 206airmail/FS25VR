@@ -47,10 +47,20 @@ const Key kKeys[] = {
     {L"hudFollowAngle", kFloat, &C.hudFollowAngle, 5.0f, 170.0f, true, kLive},
     {L"hudDistance", kFloat, &C.hudDistance, 0.2f, 20.0f, true, kLive | kLiveSize},
     {L"hudSize", kFloat, &C.hudSize, 5.0f, 170.0f, true, kLive | kLiveSize},
-    {L"hudPanelWidth", kFloat, &C.hudPanelWidth, 0.0f, 170.0f, true, kLive},   // 0 = the whole image
-    {L"hudPanelHeight", kFloat, &C.hudPanelHeight, 0.0f, 170.0f, true, kLive},
     {L"hudWidth", kFloat, &C.hudWidth, 0.1f, 40.0f, true, 0, true},  // old: hudSize when that is not set
     {L"hudHeight", kFloat, &C.hudHeight, -10.0f, 10.0f, true, kLive},
+    {L"hudSplit", kBool, &C.hudSplit, 0, 1, true, kLive},
+    // HUD panel placements (index = vr::HudPanel; HudPlacement finds them by these names)
+    {L"hudHelpYaw", kFloat, &C.hudPanelYaw[0], -90.0f, 90.0f, true, kLive},
+    {L"hudHelpPitch", kFloat, &C.hudPanelPitch[0], -90.0f, 90.0f, true, kLive},
+    {L"hudMapYaw", kFloat, &C.hudPanelYaw[1], -90.0f, 90.0f, true, kLive},
+    {L"hudMapPitch", kFloat, &C.hudPanelPitch[1], -90.0f, 90.0f, true, kLive},
+    {L"hudVehicleYaw", kFloat, &C.hudPanelYaw[2], -90.0f, 90.0f, true, kLive},
+    {L"hudVehiclePitch", kFloat, &C.hudPanelPitch[2], -90.0f, 90.0f, true, kLive},
+    {L"hudInfoYaw", kFloat, &C.hudPanelYaw[3], -90.0f, 90.0f, true, kLive},
+    {L"hudInfoPitch", kFloat, &C.hudPanelPitch[3], -90.0f, 90.0f, true, kLive},
+    {L"hudCentreYaw", kFloat, &C.hudPanelYaw[4], -90.0f, 90.0f, true, kLive},
+    {L"hudCentrePitch", kFloat, &C.hudPanelPitch[4], -90.0f, 90.0f, true, kLive},
     {L"fitWindow", kBool, &C.fitWindow, 0, 1, true},
     {L"syncEyes", kBool, &C.syncEyes, 0, 1, true},
     {L"syncPhase", kParity, &C.syncPhase, 0, 1, true, kLive | vr::kLiveView},
@@ -465,6 +475,35 @@ bool ApplySetting(int id, double value)
     }, k.live);
     if (changed) Log("config: live %ls=%ls", k.name, Format(k).c_str());
     return true;
+}
+
+// the key ids of a HUD panel's yaw and pitch (by the pointers, so the table order is free)
+bool HudPlacementIds(int panel, int& yawId, int& pitchId)
+{
+    yawId = pitchId = -1;
+    if (panel < 0 || panel >= (int)std::size(C.hudPanelYaw)) return false;
+    for (int i = 0; i < (int)std::size(kKeys); i++) {
+        if (kKeys[i].ptr == &C.hudPanelYaw[panel]) yawId = i;
+        if (kKeys[i].ptr == &C.hudPanelPitch[panel]) pitchId = i;
+    }
+    return yawId >= 0 && pitchId >= 0;
+}
+
+bool HudPlacement(int panel, float& yaw, float& pitch)
+{
+    int y, p;
+    if (!HudPlacementIds(panel, y, p)) return false;
+    yaw = C.hudPanelYaw[panel];
+    pitch = C.hudPanelPitch[panel];
+    return true;
+}
+
+bool SetHudPlacement(int panel, float yaw, float pitch)
+{
+    int y, p;
+    // both checked first: never only one applied for a bad value
+    return HudPlacementIds(panel, y, p) && std::isfinite(yaw) && std::isfinite(pitch) && ApplySetting(y, yaw) &&
+           ApplySetting(p, pitch);
 }
 
 void DeriveWidths()

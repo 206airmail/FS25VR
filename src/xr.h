@@ -56,9 +56,13 @@ bool StereoPlanesWanted();
 bool CaptureHud(ID3D12Resource* overlay, uint32_t state);
 // Whether CaptureHud can take the HUD at all now (ini, async, presentLag 0, no latency calibration).
 bool HudCaptureAllowed();
-// The part of the HUD overlay the HUD panel shows (hudPanelWidth/Height), as fractions of the
-// overlay's width and height (1 = all of it), centred. Any thread.
-void HudPanelFraction(float& fx, float& fy);
+// HUD split (hudSplit=1): the elements that get their own panel; the rest of the overlay is on the
+// centre panel. Their placements: Config::hudPanelYaw/Pitch, HudPlacement (config.h).
+enum HudPanel { kHudHelp = 0, kHudMap, kHudVehicle, kHudInfo, kHudCentre, kHudPanels };
+// Main thread (the Lua mod, while the HUD draws): where element (kHudHelp..kHudInfo) was drawn this
+// frame, in the game's screen coordinates (0..1, origin bottom left). CaptureHud hands this frame's
+// rectangles on with its overlay and clears them: an element not reported has no panel then.
+void SetHudElementRect(int element, float x, float y, float w, float h);
 
 // Render thread (called from the swap chain hooks).
 void OnSwapChainCreated(ID3D12CommandQueue* queue, IDXGISwapChain* swap);

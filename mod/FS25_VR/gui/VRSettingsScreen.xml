@@ -71,22 +71,76 @@
                     <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudSize" text="" />
                 </Bitmap>
                 <Bitmap profile="fs25_multiTextOptionContainer">
-                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudPanelWidth" onClick="onClickOption">
-                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudPanelWidth" text="" />
-                    </MultiTextOption>
-                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudPanelWidth" text="" />
-                </Bitmap>
-                <Bitmap profile="fs25_multiTextOptionContainer">
-                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudPanelHeight" onClick="onClickOption">
-                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudPanelHeight" text="" />
-                    </MultiTextOption>
-                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudPanelHeight" text="" />
-                </Bitmap>
-                <Bitmap profile="fs25_multiTextOptionContainer">
                     <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudHeight" onClick="onClickOption">
                         <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudHeight" text="" />
                     </MultiTextOption>
                     <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudHeight" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudSplit" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudSplit" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudSplit" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudHelpYaw" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudHelpYaw" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudHelpYaw" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudHelpPitch" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudHelpPitch" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudHelpPitch" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudMapYaw" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudMapYaw" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudMapYaw" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudMapPitch" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudMapPitch" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudMapPitch" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudVehicleYaw" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudVehicleYaw" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudVehicleYaw" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudVehiclePitch" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudVehiclePitch" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudVehiclePitch" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudInfoYaw" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudInfoYaw" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudInfoYaw" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudInfoPitch" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudInfoPitch" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudInfoPitch" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudCentreYaw" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudCentreYaw" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudCentreYaw" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudCentrePitch" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudCentrePitch" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudCentrePitch" text="" />
                 </Bitmap>
                 <Text profile="fs25_settingsSectionHeader" name="sectionHeader" id="header_rendering" text="" />
                 <Bitmap profile="fs25_multiTextOptionContainer">

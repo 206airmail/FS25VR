@@ -182,14 +182,36 @@ int L_hudLayer(lua_State* L)
     return 1;
 }
 
-// vr.hudPanel() -> fx, fy: the centred share of the screen the HUD panel shows (1, 1 = all of it)
-int L_hudPanel(lua_State* L)
+// vr.setHudRect(element, x, y, w, h): where a HUD element (vr::HudPanel 0-3) is drawn this frame,
+// in screen coordinates (origin bottom left); called while the HUD draws (vr::SetHudElementRect)
+int L_setHudRect(lua_State* L)
 {
-    float fx, fy;
-    vr::HudPanelFraction(fx, fy);
-    PushNumber(L, fx);
-    PushNumber(L, fy);
+    double id, x, y, w, h;
+    if (ArgNumber(L, 1, id) && ArgNumber(L, 2, x) && ArgNumber(L, 3, y) && ArgNumber(L, 4, w) && ArgNumber(L, 5, h) &&
+        id >= 0 && id < vr::kHudPanels && id == (double)(int)id)
+        vr::SetHudElementRect((int)id, (float)x, (float)y, (float)w, (float)h);
+    return 0;
+}
+
+// vr.hudPlacement(panel) -> yaw, pitch (degrees right / up from its flat-HUD spot), or nothing
+int L_hudPlacement(lua_State* L)
+{
+    double id;
+    float yaw, pitch;
+    if (!ArgNumber(L, 1, id) || !(id >= 0 && id < vr::kHudPanels) || id != (double)(int)id || !HudPlacement((int)id, yaw, pitch)) return 0;
+    PushNumber(L, yaw);
+    PushNumber(L, pitch);
     return 2;
+}
+
+// vr.setHudPlacement(panel, yaw, pitch) -> ok: live, not saved (the settings screen saves)
+int L_setHudPlacement(lua_State* L)
+{
+    double id, yaw, pitch;
+    PushBool(L, ArgNumber(L, 1, id) && ArgNumber(L, 2, yaw) && ArgNumber(L, 3, pitch) && id >= 0 && id < vr::kHudPanels &&
+                    id == (double)(int)id &&
+                    SetHudPlacement((int)id, (float)yaw, (float)pitch));
+    return 1;
 }
 
 int L_status(lua_State* L)
@@ -280,7 +302,9 @@ int Hook_setStereoRendering(lua_State* L)
         {"commitView", L_commitView},
         {"setStereoBlocked", L_setStereoBlocked},
         {"hudLayer", L_hudLayer},
-        {"hudPanel", L_hudPanel},
+        {"setHudRect", L_setHudRect},
+        {"hudPlacement", L_hudPlacement},
+        {"setHudPlacement", L_setHudPlacement},
         {"settingsPath", L_settingsPath},
         {"startSettings", L_startSettings},
         {"settingIds", L_settingIds},
