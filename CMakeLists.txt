@@ -53,7 +53,7 @@ else()
     target_link_options(dinput8 PRIVATE -static -Wl,--kill-at)
     target_link_libraries(dinput8 PRIVATE
         ${OPENXR_DIR}/mingw/libopenxr_loader.a
-        d3d12 dxgi dxguid version)
+        d3d12 dxgi dxguid version advapi32)
     set_target_properties(dinput8 PROPERTIES PREFIX "")
 endif()
 

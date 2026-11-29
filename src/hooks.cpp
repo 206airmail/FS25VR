@@ -158,6 +158,7 @@ void LateGameInit()
     InstallEyeSync(true);
     InstallDisplayPlanes(true);
     InstallUpscalerHooks(true);
+    CheckProfileDir();
     InstallWindowHooks();  // re-applies import hooks a wrapper may have overwritten
 }
 

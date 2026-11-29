@@ -67,7 +67,9 @@ All of these are game controls: change them under **Options > Controls**, in thi
 
 The head position offset is remembered separately for each vehicle's cab and for walking, in `Documents\My Games\FarmingSimulator2025\modSettings\FS25_VR.xml`. Use it to sit higher or further forward in a cab, or to fix your height on foot.
 
-## Settings (`<game>\x64\fs25vr.ini`)
+## Settings
+
+Player settings (world scale, menu and HUD placement, `displayPlanes`, `dlssStereo`, `frameLock`, `syncEyes`, window and cursor options and the like) live in **`Documents\My Games\FarmingSimulator2025\modSettings\FS25_VR\settings.xml`**. The bridge creates it on the first start from `fs25vr.ini`, and from then on it wins over `fs25vr.ini` for these keys (the log says so when the two differ). Edit it with the game closed; changes apply at the next start. Debug and expert keys (`enabled`, `forceNoVsync`, `presentLag`, `asyncSubmit`, `profile`, `forceRender`, `debugEyeCant`, `deferPatches`, `debugLog`) stay in `<game>\x64\fs25vr.ini`; so does `profileDir`, for a game profile somewhere other than `Documents\My Games\FarmingSimulator2025`. The keys mean the same in both files; out-of-range values are clamped to the limits the bridge supports:
 
 | Setting | Meaning |
 |---|---|
