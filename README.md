@@ -55,6 +55,7 @@ With a streaming runtime such as WiVRn the headset only gets the stream's resolu
 |---|---|
 | Left Alt + R | Recentre (sit or stand in your neutral position first) |
 | Left Alt + V | VR camera on/off (flat screen in the headset) |
+| Left Alt + F | Switch between VR and flat screen play while the game runs (see below) |
 | Left Alt + H | HUD on/off in VR (by default on its own panel when both eyes render in one frame, with hudLayer=1 and presentLag=0; otherwise hidden) |
 | Left Alt + J | Projection: centred (default) / exact off-centre |
 | Left Alt + O | Ambient occlusion: game setting (default) / force SAO |
@@ -65,11 +66,13 @@ With a streaming runtime such as WiVRn the headset only gets the stream's resolu
 
 All of these are game controls: change them under **Options > Controls**, in this mod's category. The defaults use Left Alt + a letter (the F keys open the game's debug views) and Right Alt + numpad (the plain numpad keys drive work lights and indicators).
 
+**VR and flat screen (Left Alt + F).** VR off ends the headset session: the game then plays on the monitor as without the mod (normal camera and projection, HUD, frame limiter, mouse; the headset shows its own home). Pressing it again starts a new headset session and VR carries on. It works in a field, on foot and in a vehicle, but not while a menu is open (the key is a game control). It is local: in multiplayer only your own screen switches. The render resolution and window mode stay as they are: the game itself applies a new resolution or window mode only by restarting (its settings menu writes `game.xml` and restarts the game), so with a VR render size the monitor keeps showing that size, shrunk to fit. `startInVr=0` in `fs25vr.ini` starts the game on the flat screen; the key then starts VR. The log says "VR mode: ..." for each step.
+
 The head position offset is remembered separately for each vehicle's cab and for walking, in `Documents\My Games\FarmingSimulator2025\modSettings\FS25_VR.xml`. Use it to sit higher or further forward in a cab, or to fix your height on foot.
 
 ## Settings
 
-Player settings (world scale, menu and HUD placement, `displayPlanes`, `dlssStereo`, `frameLock`, `syncEyes`, window and cursor options and the like) live in **`Documents\My Games\FarmingSimulator2025\modSettings\FS25_VR\settings.xml`**. The bridge creates it on the first start from `fs25vr.ini`, and from then on it wins over `fs25vr.ini` for these keys (the log says so when the two differ). Edit it with the game closed; changes apply at the next start. The in-game VR settings screen (Left Alt + S) writes the same file and applies most settings at once when you save; `hudLayer`, `fitWindow`, `syncEyes`, `displayPlanes` and `dlssStereo` are marked "(restart)" and apply at the next start. Debug and expert keys (`enabled`, `forceNoVsync`, `presentLag`, `asyncSubmit`, `controllers`, `showControllers`, `pointerLayer`, `controllerModel`, `submitDepth`, `profile`, `forceRender`, `debugEyeCant`, `deferPatches`, `debugLog`) stay in `<game>\x64\fs25vr.ini`; so does `profileDir`, for a game profile somewhere other than `Documents\My Games\FarmingSimulator2025`. The keys mean the same in both files; out-of-range values are clamped to the limits the bridge supports:
+Player settings (world scale, menu and HUD placement, `displayPlanes`, `dlssStereo`, `frameLock`, `syncEyes`, window and cursor options and the like) live in **`Documents\My Games\FarmingSimulator2025\modSettings\FS25_VR\settings.xml`**. The bridge creates it on the first start from `fs25vr.ini`, and from then on it wins over `fs25vr.ini` for these keys (the log says so when the two differ). Edit it with the game closed; changes apply at the next start. The in-game VR settings screen (Left Alt + S) writes the same file and applies most settings at once when you save; `hudLayer`, `fitWindow`, `syncEyes`, `displayPlanes` and `dlssStereo` are marked "(restart)" and apply at the next start. Debug and expert keys (`enabled`, `startInVr`, `forceNoVsync`, `presentLag`, `asyncSubmit`, `controllers`, `showControllers`, `pointerLayer`, `controllerModel`, `submitDepth`, `profile`, `forceRender`, `debugEyeCant`, `deferPatches`, `debugLog`) stay in `<game>\x64\fs25vr.ini`; so does `profileDir`, for a game profile somewhere other than `Documents\My Games\FarmingSimulator2025`. The keys mean the same in both files; out-of-range values are clamped to the limits the bridge supports:
 
 | Setting | Meaning |
 |---|---|

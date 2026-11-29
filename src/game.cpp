@@ -106,6 +106,19 @@ int L_isRunning(lua_State* L)
     return 1;
 }
 
+// vr.setVrEnabled(on) -> usable: VR on, or off for flat screen play (#10; applied at the next Present)
+int L_setVrEnabled(lua_State* L)
+{
+    PushBool(L, vr::SetVrWanted(ArgBool(L, 1)));  // false: VR cannot run again in this run
+    return 1;
+}
+
+int L_vrEnabled(lua_State* L)
+{
+    PushBool(L, vr::VrWanted());
+    return 1;
+}
+
 int L_calibrating(lua_State* L)
 {
     PushBool(L, vr::IsCalibrating());
@@ -345,6 +358,8 @@ int Hook_setStereoRendering(lua_State* L)
     static const struct { const char* name; lua_CFunction fn; } funcs[] = {
         {"getView", L_getView},
         {"isRunning", L_isRunning},
+        {"setVrEnabled", L_setVrEnabled},
+        {"vrEnabled", L_vrEnabled},
         {"recenter", L_recenter},
         {"calibrating", L_calibrating},
         {"setSymmetric", L_setSymmetric},

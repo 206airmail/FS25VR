@@ -511,12 +511,12 @@ void PointerKey(WORD scanCode)
     SendInput(2, in, sizeof(INPUT));
 }
 
-void UpdateMouseClip()
+void UpdateMouseClip(bool active)
 {
-    // clipMouse can be turned off while the game runs (settings screen): let go of our clip then.
-    // Read without a lock: one aligned bool, set on the main thread. Only our own clip is released,
-    // never the game's (mouse look: g_gameClip, which replaced ours).
-    if (!g_config.clipMouse) {
+    // clipMouse can be turned off while the game runs (settings screen), and VR switched off (flat
+    // screen play): let go of our clip then. Read without a lock: one aligned bool, set on the main
+    // thread. Only our own clip is released, never the game's (mouse look: g_gameClip, which replaced ours).
+    if (!g_config.clipMouse || !active) {
         if (g_weClipped && !g_gameClip) ClipCursor(nullptr);
         g_weClipped = false;
         return;

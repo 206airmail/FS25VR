@@ -16,8 +16,8 @@ void VirtualSize(HWND hwnd, UINT& w, UINT& h);
 // Mouse position in backbuffer pixels when the OS cursor is visible over the game window.
 bool CursorInBackbuffer(UINT bbW, UINT bbH, float& x, float& y);
 
-// Keeps the cursor inside the game window while it is focused (clipMouse=1).
-void UpdateMouseClip();
+// Keeps the cursor inside the game window while it is focused (clipMouse=1 and 'active': VR on).
+void UpdateMouseClip(bool active);
 
 // Controller pointer (any thread). The game window is in front and the game shows the OS cursor
 // (not mouse look): a controller may move it and click. cursor false: only the window is in front.

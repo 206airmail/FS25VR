@@ -26,6 +26,7 @@ VRMod.modName = g_currentModName
 VRMod.KEY_ACTIONS = {
     FS25VR_RECENTER = "onRecenterAction",
     FS25VR_TOGGLE = "onToggleAction",
+    FS25VR_VRMODE = "onVrModeAction",
     FS25VR_HUD = "onHudAction",
     FS25VR_SSAO = "onSsaoAction",
     FS25VR_PROJECTION = "onProjectionAction",
@@ -1635,7 +1636,10 @@ function VRMod:update(dt)
     local running = self.api.isRunning()
     if running ~= self.wasRunning then
         self.wasRunning = running
-        self:showMessage(running and "VR active" or "VR headset inactive")
+        -- (switched off with the VR mode key: its own message is shown)
+        if running or not self.vrModeOff then
+            self:showMessage(running and "VR active" or "VR headset inactive")
+        end
         if not running then
             self:restoreFrameLimiter()
             self:restoreSSAO()
@@ -1740,6 +1744,22 @@ function VRMod:onToggleAction()
     if self.api ~= nil then
         self.enabled = not self.enabled
         self:showMessage(self.enabled and "VR camera on" or "VR camera off (flat screen)")
+    end
+end
+
+-- VR mode (#10): VR off ends the headset session, and the game plays as without the mod on the
+-- monitor (camera, HUD, frame limiter and ambient occlusion come back through update once the bridge
+-- reports VR not running); VR on starts a new session. Local only: nothing is sent in multiplayer.
+function VRMod:onVrModeAction()
+    if self.api ~= nil and self.api.setVrEnabled ~= nil and self.api.vrEnabled ~= nil then
+        local on = not self.api.vrEnabled()
+        local usable = self.api.setVrEnabled(on)
+        self.vrModeOff = not on
+        if on and not usable then
+            self:showMessage("VR cannot start again in this run (see fs25vr.log)")
+        else
+            self:showMessage(on and "VR on: starting the headset session" or "VR off: flat screen")
+        end
     end
 end
 

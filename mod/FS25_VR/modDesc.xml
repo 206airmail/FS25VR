@@ -28,6 +28,7 @@ Right Alt + numpad 5: reset the head position
     <actions>
         <action name="FS25VR_RECENTER" axisType="HALF" />
         <action name="FS25VR_TOGGLE" axisType="HALF" />
+        <action name="FS25VR_VRMODE" axisType="HALF" />
         <action name="FS25VR_HUD" axisType="HALF" />
         <action name="FS25VR_SSAO" axisType="HALF" />
         <action name="FS25VR_PROJECTION" axisType="HALF" />
@@ -46,6 +47,9 @@ Right Alt + numpad 5: reset the head position
         </actionBinding>
         <actionBinding action="FS25VR_TOGGLE">
             <binding device="KB_MOUSE_DEFAULT" input="KEY_lalt KEY_v" />
+        </actionBinding>
+        <actionBinding action="FS25VR_VRMODE">
+            <binding device="KB_MOUSE_DEFAULT" input="KEY_lalt KEY_f" />
         </actionBinding>
         <actionBinding action="FS25VR_HUD">
             <binding device="KB_MOUSE_DEFAULT" input="KEY_lalt KEY_h" />
@@ -89,6 +93,10 @@ Right Alt + numpad 5: reset the head position
         <text name="input_FS25VR_TOGGLE">
             <en>VR: VR camera on/off</en>
             <de>VR: VR-Kamera an/aus</de>
+        </text>
+        <text name="input_FS25VR_VRMODE">
+            <en>VR: switch between VR and the flat screen</en>
+            <de>VR: zwischen VR und Bildschirm wechseln</de>
         </text>
         <text name="input_FS25VR_HUD">
             <en>VR: HUD on/off in VR</en>
