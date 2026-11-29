@@ -74,7 +74,10 @@ struct Published {
     bool     hasYaw[2]{};
     uint32_t gen[2]{};
 };
-constexpr int kMaxAge = 64;      // frame lock: largest image age tracked (headset frames)
+constexpr int kMaxAge = 64;
+// Staging sets per eye chain (async mode): the compositor can hold a pair back while the game draws
+// the next two, so a pair may wait up to three game frames (a slow frame is shown late, not dropped).
+constexpr int kSets = 3;      // frame lock: largest image age tracked (headset frames)
 
 // Turning by mouse, stick or vehicle (the camera anchor's heading in the game world) is invisible
 // to the OpenXR compositor, which only re-aligns images for head motion. Each eye image changes
@@ -95,15 +98,15 @@ struct Chain {
     uint32_t                                 w = 0, h = 0;
 
     // Async mode: the game thread draws into a staging texture (never touching the OpenXR
-    // swapchain); the compositor thread copies it into a swapchain image. Eye chains have two, so
-    // the game can draw the next stereo pair while the compositor still has the last one.
-    ID3D12Resource*                          staging[2] = {};     // rest in RENDER_TARGET
-    D3D12_CPU_DESCRIPTOR_HANDLE              stagingRtv[2]{};
+    // swapchain); the compositor thread copies it into a swapchain image. Eye chains have kSets, so
+    // the game can draw the next stereo pairs while the compositor still holds an earlier one.
+    ID3D12Resource*                          staging[3] = {};     // rest in RENDER_TARGET (kSets)
+    D3D12_CPU_DESCRIPTOR_HANDLE              stagingRtv[3]{};
     int                                      writeSet = 0;        // staging texture the game draws into
     // Async mode, per staging texture: S.fence value of the game-queue draw into it, and S.cFence
     // value of the last compositor copy out of it (the two queues GPU-wait on each other's values)
-    UINT64                                   stagingWritten[2] = {};
-    UINT64                                   stagingRead[2] = {};
+    UINT64                                   stagingWritten[3] = {};
+    UINT64                                   stagingRead[3] = {};
     bool                                    staged = false;      // menu screen: new image not yet copied
     // Swapchain image checked out across calls: acquired but not yet waited on (the wait timed
     // out or failed: wait on the same image again, never release it or acquire another), or
@@ -181,7 +184,7 @@ struct State {
     XrView         pairViews[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};  // the pair's view query
     XrTime         pairTime = 0;         // display time it was made for
     uint64_t       pairViewFrame = ~0ull;
-    Published      pub[2];               // complete pairs waiting for the compositor, by staging set
+    Published      pub[kSets];           // complete pairs waiting for the compositor, by staging set
     uint64_t       pubSeq = 0;           // pairs published so far
     uint64_t       shownSeq = 0;         // newest pair the compositor has taken (older ones are obsolete)
 
@@ -206,12 +209,11 @@ struct State {
     int            winAge[kMaxAge + 1]{};  // pairs by the earliest age they could have been shown at
     int            winPairs = 0, winDropped = 0, winFrames = 0, winOverruns = 0;
     int            nDownStreak = 0, dDownStreak = 0;
-    int64_t        nHoldUntil = -1;      // no step down before this headset frame
-    bool           probing = false;      // trying N-1 since probeAt
+    int64_t        nHold[7] = {-1, -1, -1, -1, -1, -1, -1};  // per N: no try of it before this headset frame
+    double         nBackoff[7] = {30, 30, 30, 30, 30, 30, 30};  // per N: seconds to wait after its next failed try
+    bool           probing = false;      // trying a faster N
     int            probeGood = 0;        // full windows the try has held
-    bool           probeGrace = false;   // first window of a try: pairs waiting from before do not count as dropped
-    int64_t        probeAt = -1;
-    double         probeBackoff = 30;    // seconds to wait after a failed try
+    bool           probeGrace = false;   // window right after N changed: not evidence (pairs from before it)
     uint64_t       statOnTime = 0, statLate = 0, statDropped = 0, statOverrun = 0, statLockFrames = 0;
     double         tLockSleep = 0;       // game thread time paced away (seconds, stats window)
     // live heading reported by the mod every game frame, newest last
@@ -388,7 +390,7 @@ void PublishPair(int set, const XrPosef pose[2], const XrFovf fov[2], const floa
 int PickPair(int64_t tick)
 {
     int best = -1;
-    for (int s = 0; s < 2; s++) {
+    for (int s = 0; s < kSets; s++) {
         Published& p = S.pub[s];
         if (!p.valid || p.seq <= S.shownSeq) continue;
         if (p.slot >= 0 && (p.target > tick + kMaxAge || p.target < p.slot)) p.slot = p.target = -1;  // clock restarted
@@ -411,19 +413,38 @@ void LockSample(const Published& p, int64_t tick)
     else S.statLate++;
 }
 
+// largest image age (headset frames) at frame interval n before the game draws over a held pair
+// (exclusive: on the reuse tick itself the game may already be drawing over it)
+int StagingCap(int n) { return std::min(kMaxAge, (kSets + S.lag) * n - 1); }
+
+void ResetWindow(int64_t tick)
+{
+    S.winStart = tick;
+    std::fill(std::begin(S.winAge), std::end(S.winAge), 0);
+    S.winPairs = S.winDropped = S.winFrames = S.winOverruns = 0;
+}
+
 // Every ~2 s: the image age D that ~97% of pairs were ready for, and (frameLock=auto) the frame
-// interval N: up when the game overruns its slots or its pairs need more than two frames in flight
-// (two staging sets). Down by trying: after ~10 s without an overrun it steps to N-1; if that
-// overruns it steps back and waits twice as long before the next try (30 s doubling to 5 min).
+// interval N: up when the game overruns its slots or its pairs need more frames in flight than the
+// staging sets hold. Down by trying: after ~10 s without an overrun it tries N-1 (only if the pairs'
+// age fits that rate's staging sets). A try that overruns ends at once (a short stutter) and that
+// rate waits 30 s before the next try, doubling to 10 min; a climb back to another rate does not
+// reset it. A try that holds for ~10 s is kept. The window right after any change is not evidence.
 void LockControl(int64_t tick)
 {
     if (S.winStart < 0) S.winStart = tick;
-    if ((double)(tick - S.winStart) * S.tickPeriod < 2e9) return;
-    const int n = S.winPairs + (S.probeGrace ? 0 : S.winDropped);
+    const bool abort = S.probing && S.winOverruns >= 4 && g_config.frameLock < 0;  // the try is failing
+    if (!abort && (double)(tick - S.winStart) * S.tickPeriod < 2e9) return;
+    if (S.probeGrace && !abort) {
+        S.probeGrace = false;
+        ResetWindow(tick);
+        return;
+    }
     S.probeGrace = false;
-    const int cap = std::min(kMaxAge, (2 + S.lag) * S.lockN);  // the pair after next overwrites its set
+    const int n = S.winPairs + S.winDropped;
+    const int cap = StagingCap(S.lockN);
     if (n < 10 && S.winFrames < 10) S.nDownStreak = 0;  // too little to judge (paused, loading): start over
-    if (n >= 10 || S.winFrames >= 10) {
+    if (abort || n >= 10 || S.winFrames >= 10) {
         int need = n >= 10 ? kMaxAge + 1 : 0, sum = 0;  // dropped pairs count as never ready
         for (int a = 0; a <= kMaxAge; a++) {
             sum += S.winAge[a];
@@ -435,32 +456,36 @@ void LockControl(int64_t tick)
         }
         const double overrun = (double)S.winOverruns / std::max(1, S.winFrames);
         const double hz = 1e9 / S.tickPeriod;
+        bool stepped = false;  // N went up: this window's ages belong to the rate it left
         if (g_config.frameLock < 0) {
-            const bool bad = (overrun > 0.05 && S.winOverruns > 1) || need > cap;  // one hitch is not a verdict
+            const bool bad = abort || (overrun > 0.05 && S.winOverruns > 1) || need > cap;  // one hitch is not a verdict
             if (bad) S.nDownStreak = 0;
             if (bad && S.lockN < 6) {
-                S.lockN++;
-                if (S.probing) {  // the faster rate did not hold: wait longer before the next try
-                    S.nHoldUntil = tick + (int64_t)(S.probeBackoff * 1e9 / S.tickPeriod);
-                    S.probeBackoff = std::min(300.0, S.probeBackoff * 2);
+                if (S.probing) {  // the faster rate did not hold: it waits longer before its next try
+                    const int t = S.lockN;
+                    S.nHold[t] = tick + (int64_t)(S.nBackoff[t] * 1e9 / S.tickPeriod);
+                    S.nBackoff[t] = std::min(600.0, S.nBackoff[t] * 2);
                 }
+                S.lockN++;
                 S.probing = false;
-                S.nDownStreak = 0;
-                Log("frame lock: %.1f fps (every %d headset frames at %.1f Hz): game overran %.0f%% of its slots, "
+                S.probeGrace = true;
+                stepped = true;
+                Log("frame lock: %.1f fps (every %d headset frames at %.1f Hz): game overran %d of %d slots, "
                     "%.0f%% of pairs needed more than %d headset frames",
-                    hz / S.lockN, S.lockN, hz, overrun * 100, n ? 100.0 * (n - std::min(sum, n)) / n : 0.0, cap);
+                    hz / S.lockN, S.lockN, hz, S.winOverruns, S.winFrames,
+                    n ? 100.0 * (n - std::min(sum, n)) / n : 0.0, cap);
             } else if (!bad) {
-                if (S.probing && n >= 10) S.probeGood++;
-                if (S.probing && S.probeGood >= 5) {  // ~10 s of full windows
-                    S.probing = false;  // the faster rate held
-                    S.probeBackoff = 30;
+                if (S.probing && n >= 10 && ++S.probeGood >= 5) {  // ~10 s of full windows
+                    S.probing = false;
+                    S.nBackoff[S.lockN] = 30;
                     Log("frame lock: %.1f fps holds", hz / S.lockN);
                 }
-                if (n >= 10 && S.lockN > 1 && S.winOverruns <= 1 && tick >= S.nHoldUntil) {  // one hitch (autosave, loading) is not a verdict
+                const int t = S.lockN - 1;
+                if (!S.probing && n >= 10 && t >= 1 && S.winOverruns <= 1 && tick >= S.nHold[t] &&
+                    need <= StagingCap(t)) {
                     if (++S.nDownStreak >= 5) {
-                        S.lockN--;
+                        S.lockN = t;
                         S.probing = true;
-                        S.probeAt = tick;
                         S.probeGood = 0;
                         S.probeGrace = true;
                         S.nDownStreak = 0;
@@ -472,8 +497,8 @@ void LockControl(int64_t tick)
                 }
             }
         }
-        const int capNow = std::min(kMaxAge, (2 + S.lag) * S.lockN);
-        need = n >= 10 ? std::clamp(need, 1, capNow) : S.lockD;
+        const int capNow = StagingCap(S.lockN);
+        need = n >= 10 && !stepped ? std::clamp(need, 1, capNow) : S.lockD;
         if (need > S.lockD) {
             S.lockD = need;
             S.dDownStreak = 0;
@@ -487,9 +512,7 @@ void LockControl(int64_t tick)
         }
         S.lockD = std::min(S.lockD, capNow);
     }
-    S.winStart = tick;
-    std::fill(std::begin(S.winAge), std::end(S.winAge), 0);
-    S.winPairs = S.winDropped = S.winFrames = S.winOverruns = 0;
+    ResetWindow(tick);
 }
 
 // a new headset rate (SteamVR throttling on or off): the controller starts over
@@ -501,12 +524,13 @@ void LockReset()
     std::fill(std::begin(S.winAge), std::end(S.winAge), 0);
     S.winPairs = S.winDropped = S.winFrames = S.winOverruns = 0;
     S.nDownStreak = S.dDownStreak = 0;
-    S.nHoldUntil = -1;
+    for (int i = 0; i < 7; i++) {
+        S.nHold[i] = -1;
+        S.nBackoff[i] = 30;
+    }
     S.probing = false;
     S.probeGood = 0;
     S.probeGrace = false;
-    S.probeAt = -1;
-    S.probeBackoff = 30;
 }
 
 // Compositor, right after xrWaitFrame: advance the headset frame clock (refreshes the runtime
@@ -762,7 +786,7 @@ void DestroyChains(bool eyes, bool quad, bool drained = false)
         DestroyChain(S.eyes[0], idle);
         DestroyChain(S.eyes[1], idle);
         S.eyeValid[0] = S.eyeValid[1] = false;
-        S.pub[0].valid = S.pub[1].valid = false;
+        for (Published& p : S.pub) p.valid = false;
         S.shownSeq = S.pubSeq;  // nothing published so far is ever shown (or counted as dropped)
         S.pairMask = 0;
     }
@@ -1125,7 +1149,7 @@ bool EnsureSwapchains(UINT w, UINT h, UINT eyeW)
     if (!S.rtvHeap) {
         D3D12_DESCRIPTOR_HEAP_DESC hd = {};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-        hd.NumDescriptors = 29;  // 3 chains x 8 swapchain images + 2+2+1 staging textures
+        hd.NumDescriptors = 31;  // 3 chains x 8 swapchain images + 3+3+1 staging textures
         if (FAILED(S.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&S.rtvHeap)))) return false;
         S.rtvInc = S.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     }
@@ -1134,15 +1158,15 @@ bool EnsureSwapchains(UINT w, UINT h, UINT eyeW)
     const bool destroyEyes = !eyesOk && (S.eyes[0].handle || S.eyes[1].handle);
     const bool destroyQuad = !quadOk && S.quad.handle;
     if ((destroyEyes || destroyQuad) && !WaitGpuIdle()) return false;
-    int sets = S.async ? 2 : 0;
+    int sets = S.async ? kSets : 0;
     bool ok = true;
     if (!eyesOk) {
         if (destroyEyes) DestroyChains(true, false, true);
-        ok = CreateChain(S.eyes[0], eyeW, h, 0, 24, sets) && CreateChain(S.eyes[1], eyeW, h, 8, 26, sets);
+        ok = CreateChain(S.eyes[0], eyeW, h, 0, 24, sets) && CreateChain(S.eyes[1], eyeW, h, 8, 27, sets);
     }
     if (ok && !quadOk) {
         if (destroyQuad) DestroyChains(false, true, true);
-        ok = CreateChain(S.quad, w, h, 16, 28, S.async ? 1 : 0);
+        ok = CreateChain(S.quad, w, h, 16, 30, S.async ? 1 : 0);
     }
     if (!ok) {
         Log("could not create the OpenXR swapchains %ux%u (eyes %ux%u)", w, h, eyeW, h);
@@ -1894,7 +1918,7 @@ void CopyFrame(IDXGISwapChain* swap)
                 const bool hasYaw[2] = {rec.hasYaw, rec.hasYaw};
                 const uint32_t gen[2] = {rec.turnGen, rec.turnGen};
                 PublishPair(set, rec.eyePose, rec.eyeFov, yaw, hasYaw, gen, rec.slot, rec.target);
-                for (int e = 0; e < 2; e++) S.eyes[e].writeSet = set ^ 1;  // the next pair goes into the other textures
+                for (int e = 0; e < 2; e++) S.eyes[e].writeSet = (set + 1) % kSets;  // the next pair goes into the next textures
             } else if (ok) {
                 for (int e = 0; e < 2; e++) {
                     S.eyeValid[e] = true;
@@ -1930,7 +1954,7 @@ void CopyFrame(IDXGISwapChain* swap)
                         if (S.pairMask == 3) {
                             int set = S.eyes[rec.eye].writeSet;
                             PublishPair(set, S.pairPose, S.pairFov, S.pairYaw, S.pairHasYaw, S.pairGen, -1, -1);
-                            for (int e = 0; e < 2; e++) S.eyes[e].writeSet = set ^ 1;  // the next pair goes into the other textures
+                            for (int e = 0; e < 2; e++) S.eyes[e].writeSet = (set + 1) % kSets;  // the next pair goes into the next textures
                         }
                         S.pairMask = 0;
                     }
@@ -2124,7 +2148,7 @@ void CompositorFrame()
         device = S.device;  // changes only with this thread stopped
         tick = AdvanceTick(fs.predictedDisplayTime, w1);
         const bool pair = PickPair(tick) >= 0;
-        for (int i = 0; i < 2; i++) copy[i] = pair && chains[i]->handle && chains[i]->staging[1];
+        for (int i = 0; i < 2; i++) copy[i] = pair && chains[i]->handle && chains[i]->staging[kSets - 1];
         copy[2] = chains[2]->staged && chains[2]->handle && chains[2]->staging[0];
     }
 
