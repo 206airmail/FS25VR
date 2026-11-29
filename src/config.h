@@ -22,6 +22,12 @@ struct Config {
     float hudSize         = 60.5f;  // degrees: how wide the HUD panel looks
     float hudWidth        = 1.4f;   // metres, derived like menuWidth (the height follows the overlay's aspect: the game window's)
     float hudHeight       = -0.1f;  // metres up (negative: below eye level)
+    // HUD split (vr::HudPanel): the input help, map, vehicle box and clock strip each on their own
+    // panel, everything else on the centre panel. Each panel's placement: degrees right / up, turned
+    // around the head from where it sits on the flat HUD panel (0, 0 = the flat layout).
+    bool  hudSplit        = true;
+    float hudPanelYaw[5]   = {0, 0, 0, 0, 0};
+    float hudPanelPitch[5] = {0, 0, 0, 0, 0};
     bool  fitWindow       = true;   // shrink a window taller than the screen, keep rendering at full size
     bool  syncEyes        = true;   // freeze the simulation on second-eye frames
     int   syncPhase       = 0;      // 1 = freeze the other parity (if the engine pipelines physics)
@@ -63,5 +69,10 @@ bool ApplySetting(int id, double value);
 // menuWidth / hudWidth from the angular sizes and distances (width = 2 * distance * tan(size / 2)).
 // LoadConfig calls it; a live change of a size or distance too (under the state lock, see xr.h).
 void DeriveWidths();
+// HUD panel placement (vr::HudPanel ids; degrees right / up from the panel's flat-HUD spot; main
+// thread). Set applies live like ApplySetting (clamped to the keys' limits); it is not saved:
+// settings.xml is written by the mod's settings screen.
+bool HudPlacement(int panel, float& yaw, float& pitch);
+bool SetHudPlacement(int panel, float yaw, float pitch);
 // Outside DllMain, once: logs whether the shell agrees with the profile folder LoadConfig used.
 void CheckProfileDir();

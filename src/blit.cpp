@@ -52,7 +52,20 @@ float4 ps(V i) : SV_Target
         // wants coverage with premultiplied colour, linear in every swapchain format (an sRGB
         // target encodes in hardware; a UNORM one is read as linear by the runtime).
         float a = saturate(1 - c.a);
-        return float4(min(saturate(c.rgb), a), a);
+        float4 o = float4(min(saturate(c.rgb), a), a);
+        if (cursorOn > 0.5) {
+            // the mouse pointer, opaque on top (0 and 1 are the same linear and encoded)
+            float2 q = (sp - cursorPos) / cursorUnit;
+            if (q.x > -2 && q.y > -2 && q.x < 14 && q.y < 21) {
+                if (InArrow(q)) {
+                    o = float4(1, 1, 1, 1);
+                } else if (InArrow(q + float2(1.2, 0)) || InArrow(q - float2(1.2, 0)) ||
+                           InArrow(q + float2(0, 1.2)) || InArrow(q - float2(0, 1.2))) {
+                    o = float4(0, 0, 0, 1);
+                }
+            }
+        }
+        return o;
     }
     c.rgb = saturate(c.rgb);
     if (cursorOn > 0.5) {

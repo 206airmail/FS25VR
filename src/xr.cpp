@@ -37,6 +37,12 @@ constexpr int kAllocs = 9;
 // Present, with room for the frames in between.
 constexpr int kMaxLag = kRing / 2;
 
+// HUD elements (vr::kHudHelp..kHudInfo) in an overlay image: x, y, w, h as fractions of its size,
+// origin top left; w or h 0 = the element has no panel (it was not drawn)
+struct HudRects {
+    float r[vr::kHudPanels - 1][4] = {};
+};
+
 struct FrameRecord {
     uint64_t frame = ~0ull;
     int      eye = 0;
@@ -62,6 +68,7 @@ struct FrameRecord {
     int64_t  slot = -1;          // frame lock: headset frame the game frame placing its camera started at
     int64_t  target = -1;        // frame lock: headset frame its display time was predicted for
     ID3D12Resource* hud = nullptr;  // two-plane frame: the engine's UI overlay, not composited into the eyes (CaptureHud)
+    HudRects hudRects{};            // where the HUD elements are in that overlay (SetHudElementRect)
 };
 
 // Async mode: a stereo pair published to the compositor, one per staging set (the staging textures
@@ -187,6 +194,11 @@ struct State {
     uint64_t       hudSeq[2] = {0, 0};
     uint64_t       hudSeqNext = 0;
     uint64_t       hudShownSeq = 0;
+    HudRects       hudRectsNow{};       // reported by the Lua mod for the frame being drawn (SetHudElementRect)
+    uint64_t       hudRectFrame[vr::kHudPanels - 1] = {};  // the frame (presentCount) each was reported in
+    HudRects       hudSetRects[2]{};    // those of the image in each HUD staging texture
+    HudRects       hudShownRects{};     // those of the HUD image the compositor shows
+    uint32_t       maxLayers = 16;          // the runtime's maxLayerCount (OpenXR guarantees at least 16)
     bool           hudUnsupported = false;  // the overlay texture failed validation: HUD stays in the eyes
     // hudFollow=2 (compositor): the panel's heading around the recentred position, and whether it
     // is turning after the head (until it is nearly in front again)
@@ -1121,7 +1133,8 @@ bool InitSession()
 
     XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES};
     xrGetSystemProperties(S.instance, S.system, &sp);
-    Log("OpenXR system: %s", sp.systemName);
+    S.maxLayers = std::max<uint32_t>(sp.graphicsProperties.maxLayerCount, 2);
+    Log("OpenXR system: %s (up to %u layers)", sp.systemName, sp.graphicsProperties.maxLayerCount);
 
     PFN_xrGetD3D12GraphicsRequirementsKHR getReq = nullptr;
     XR_CHECK(xrGetInstanceProcAddr(S.instance, "xrGetD3D12GraphicsRequirementsKHR",
@@ -2092,8 +2105,18 @@ void CopyFrame(IDXGISwapChain* swap)
                     const int hs = keep >= 0 ? keep ^ 1 : (S.hudSeq[0] <= S.hudSeq[1] ? 0 : 1);
                     S.hud.writeSet = hs;
                     S.hudSeq[hs] = 0;  // drawn over now (the compositor copies the other one meanwhile)
-                    if (CopyToChain(S.hud, rec.hud, f, false, Mirror::None, nullptr, 0, 0, true)) {
+                    // the mouse pointer (a dialog that takes the mouse while the view stays stereo, e.g.
+                    // the NPC conversation): drawn into the HUD image where the game's own pointer is,
+                    // so it is on the panel showing that part of the UI. The overlay has the game
+                    // window's layout, so the window position maps 1:1 to overlay pixels.
+                    CursorDraw hudCursor;
+                    if (g_config.showCursor && CursorInBackbuffer((UINT)hd.Width, hd.Height, hudCursor.x, hudCursor.y)) {
+                        hudCursor.visible = true;
+                        hudCursor.unit = std::max(1.0f, (float)hd.Height / 1080.0f * 1.25f);
+                    }
+                    if (CopyToChain(S.hud, rec.hud, f, false, Mirror::None, &hudCursor, 0, 0, true)) {
                         S.hudSeq[hs] = ++S.hudSeqNext;
+                        S.hudSetRects[hs] = rec.hudRects;
                         if (rec.hud == S.hudRef) S.hudRefFence = S.hud.stagingWritten[hs];
                     }
                 }
@@ -2279,6 +2302,103 @@ int RecordStagingCopies(Chain* chains[kChains], const bool copy[kChains], const 
 // several times per frame (Present, eye-pose queries from Lua) and must never queue behind the
 // runtime. Only the frame data is copied under the lock; swapchain access is serialised with the
 // game thread's copies by the small chain lock.
+// HUD panels (hudLayer): quads showing parts of the one HUD image. Poses are relative to the HUD's
+// base (the recentred position, its lazy-follow heading, or the head), sizes in metres.
+struct HudPanelQuad {
+    XrPosef     pose;
+    XrExtent2Df size;
+    XrRect2Di   rect;  // in the HUD image
+};
+constexpr int kMaxHudQuads = 9;  // 4 elements + at most 5 bands of the centre panel
+
+// hudSplit off (or no element reported): the whole image as one panel, as before the split. On: each
+// reported element on its own panel; the centre panel shows the rest. At zero yaw/pitch every panel
+// is exactly where its part of the image is on the flat HUD panel; a panel's yaw/pitch turns it
+// around the pivot (hudHeight above the base), so it keeps its distance and metres per pixel (one
+// angular content size for all: hudSize spans the whole image's width at the flat panel's centre).
+int BuildHudPanels(UINT w, UINT h, const HudRects& rects, bool split, HudPanelQuad* out)
+{
+    if (!w || !h) return 0;
+    constexpr float kDeg = 3.14159265f / 180.0f;
+    const float d = g_config.hudDistance;
+    const float m = g_config.hudWidth / (float)w;  // metres per pixel
+    struct Px { int32_t x0, y0, x1, y1; };
+    int n = 0;
+    auto place = [&](int panel, const Px& r) {
+        const float yaw = g_config.hudPanelYaw[panel] * kDeg;      // + = right
+        const float pitch = g_config.hudPanelPitch[panel] * kDeg;  // + = up
+        const XrQuaternionf q = QMul(XrQuaternionf{0, sinf(-yaw * 0.5f), 0, cosf(-yaw * 0.5f)},
+                                     XrQuaternionf{sinf(pitch * 0.5f), 0, 0, cosf(pitch * 0.5f)});
+        // the rectangle's centre on the flat panel, from the pivot
+        const XrVector3f c = QRot(q, {((float)(r.x0 + r.x1) * 0.5f - (float)w * 0.5f) * m,
+                                      ((float)h * 0.5f - (float)(r.y0 + r.y1) * 0.5f) * m, -d});
+        HudPanelQuad& o = out[n++];
+        o.pose = {q, {c.x, g_config.hudHeight + c.y, c.z}};
+        o.size = {(float)(r.x1 - r.x0) * m, (float)(r.y1 - r.y0) * m};
+        o.rect = {{r.x0, r.y0}, {r.x1 - r.x0, r.y1 - r.y0}};
+    };
+    // the corner the game anchors each element at (vr::HudPanel order; it grows away from it): help
+    // top left, map bottom left, vehicle bottom right, clock strip top right. Each element's rectangle
+    // is stretched to the screen edges at that corner: the margin there holds nothing else, and the
+    // mouse pointer or a readout in it stays visible (on the element's panel).
+    static const bool kRight[4] = {false, false, true, true};
+    static const bool kBottom[4] = {false, true, true, false};
+    Px el[4];
+    bool has[4] = {};
+    for (int i = 0; i < 4 && split; i++) {
+        const float* r = rects.r[i];
+        el[i] = {std::clamp((int32_t)floorf(r[0] * w), 0, (int32_t)w), std::clamp((int32_t)floorf(r[1] * h), 0, (int32_t)h),
+                 std::clamp((int32_t)ceilf((r[0] + r[2]) * w), 0, (int32_t)w), std::clamp((int32_t)ceilf((r[1] + r[3]) * h), 0, (int32_t)h)};
+        has[i] = el[i].x1 - el[i].x0 >= 2 && el[i].y1 - el[i].y0 >= 2;
+        if (!has[i]) continue;
+        if (kRight[i]) el[i].x1 = (int32_t)w; else el[i].x0 = 0;
+        if (kBottom[i]) el[i].y1 = (int32_t)h; else el[i].y0 = 0;
+    }
+    // no pixel on two panels: a long input help (or clock strip) ends where the map (vehicle box)
+    // below it on the same side begins
+    const int kAbove[2] = {kHudHelp, kHudInfo}, kBelow[2] = {kHudMap, kHudVehicle};
+    for (int s = 0; s < 2; s++) {
+        Px& t = el[kAbove[s]];
+        if (has[kAbove[s]] && has[kBelow[s]] && t.y1 > el[kBelow[s]].y0) {
+            t.y1 = el[kBelow[s]].y0;
+            has[kAbove[s]] = t.y1 - t.y0 >= 2;
+        }
+    }
+    for (int i = 0; i < 4; i++)
+        if (has[i]) place(i, el[i]);
+    // The centre panel: the image minus the elements' rectangles, cut into horizontal bands between the elements' edges, each band one quad in the centre panel's
+    // plane. Nothing shows twice, and everything not on an element panel (notifications, chat,
+    // dialogs, prompts, the crosshair, the mouse pointer) stays where it is on the centre panel.
+    int32_t cuts[6] = {0, (int32_t)h};
+    int nc = 2;
+    for (int i = 0; i < 4; i++)
+        if (has[i]) cuts[nc++] = kBottom[i] ? el[i].y0 : el[i].y1;
+    std::sort(cuts, cuts + nc);
+    Px bands[5];
+    int nb = 0;
+    for (int c = 0; c + 1 < nc; c++) {
+        const int32_t y0 = cuts[c], y1 = cuts[c + 1];
+        if (y1 <= y0) continue;
+        int32_t l = 0, r = (int32_t)w;
+        for (int i = 0; i < 4; i++) {
+            if (!has[i]) continue;
+            const bool covers = kBottom[i] ? el[i].y0 <= y0 : y1 <= el[i].y1;  // (the cuts include the edges)
+            if (!covers) continue;
+            if (kRight[i])
+                r = std::min(r, el[i].x0);
+            else
+                l = std::max(l, el[i].x1);
+        }
+        if (r - l < 1) continue;
+        if (nb > 0 && bands[nb - 1].x0 == l && bands[nb - 1].x1 == r && bands[nb - 1].y1 == y0)
+            bands[nb - 1].y1 = y1;  // same width as the band above: one quad
+        else
+            bands[nb++] = {l, y0, r, y1};
+    }
+    for (int b = 0; b < nb; b++) place(kHudCentre, bands[b]);
+    return n;
+}
+
 void CompositorFrame()
 {
     XrSession session;
@@ -2362,8 +2482,9 @@ void CompositorFrame()
     XrCompositionLayerProjectionView pv[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
                                               {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
     XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
-    XrCompositionLayerQuad hudQuad{XR_TYPE_COMPOSITION_LAYER_QUAD};
-    XrCompositionLayerBaseHeader* layers[2];
+    XrCompositionLayerQuad hudQuads[kMaxHudQuads];
+    for (XrCompositionLayerQuad& q : hudQuads) q = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+    XrCompositionLayerBaseHeader* layers[1 + kMaxHudQuads];
     uint32_t layerCount = 0;
     uint64_t gen;
     int copied = 0;
@@ -2409,6 +2530,7 @@ void CompositorFrame()
         if (written[3]) {
             S.hudValid = true;
             S.hudShownSeq = S.hudSeq[hs];
+            S.hudShownRects = S.hudSetRects[hs];
         }
         gen = S.chainGen;
         S.predictedTime = fs.predictedDisplayTime;
@@ -2439,7 +2561,6 @@ void CompositorFrame()
                     // The UI is laid out for the whole window's aspect (the overlay texture's size),
                     // not one eye image's. hudFollow: on the head (view space), else fixed in front
                     // of the recentred position like the menu screen; 2: that, turned after the head.
-                    XrPosef offset{{0, 0, 0, 1}, {0, g_config.hudHeight, -g_config.hudDistance}};
                     const bool follow = hudFollow == 1 && view != XR_NULL_HANDLE;
                     XrPosef base = S.recenter;
                     // (a frame without a valid head pose keeps the panel where it is)
@@ -2465,14 +2586,22 @@ void CompositorFrame()
                         }
                         base.orientation = {0, sinf(S.hudYaw * 0.5f), 0, cosf(S.hudYaw * 0.5f)};
                     }
-                    hudQuad.space = follow ? view : local;
-                    hudQuad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-                    hudQuad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-                    hudQuad.subImage.swapchain = S.hud.handle;
-                    hudQuad.subImage.imageRect = {{0, 0}, {(int32_t)S.hud.w, (int32_t)S.hud.h}};
-                    hudQuad.pose = follow ? offset : PoseCompose(base, offset);
-                    hudQuad.size = {g_config.hudWidth, g_config.hudWidth * (float)S.hud.h / (float)S.hud.w};
-                    layers[layerCount++] = (XrCompositionLayerBaseHeader*)&hudQuad;
+                    // the HUD panels (one, or the split elements plus the centre panel's bands), all
+                    // from the one HUD image, placed around the HUD's base pose
+                    HudPanelQuad panels[kMaxHudQuads];
+                    const int n = std::min(BuildHudPanels(S.hud.w, S.hud.h, S.hudShownRects, g_config.hudSplit, panels),
+                                           (int)S.maxLayers - (int)layerCount);
+                    for (int i = 0; i < n; i++) {
+                        XrCompositionLayerQuad& q = hudQuads[i];
+                        q.space = follow ? view : local;
+                        q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                        q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                        q.subImage.swapchain = S.hud.handle;
+                        q.subImage.imageRect = panels[i].rect;
+                        q.pose = follow ? panels[i].pose : PoseCompose(base, panels[i].pose);
+                        q.size = panels[i].size;
+                        layers[layerCount++] = (XrCompositionLayerBaseHeader*)&q;
+                    }
                 }
             } else if (!S.showStereo && S.quadValid && S.quad.handle) {
                 XrPosef offset{{0, 0, 0, 1}, {0, 0, -g_config.menuDistance}};
@@ -2875,6 +3004,14 @@ bool BeginStereoFrame(uint32_t bbW, uint32_t bbH, StereoFrame& out)
 bool CaptureHud(ID3D12Resource* overlay, uint32_t state)
 {
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    // the HUD element rectangles the Lua mod reported while this frame's HUD was drawn: they go with
+    // this overlay, and the next frame starts without any
+    // (a report from an earlier frame, whose capture was skipped, is stale: that element did not draw)
+    HudRects rects{};
+    for (int i = 0; i < kHudCentre; i++)
+        if (S.hudRectFrame[i] == S.presentCount)
+            for (int k = 0; k < 4; k++) rects.r[i][k] = S.hudRectsNow.r[i][k];
+    S.hudRectsNow = {};
     // async only (the compositor shows it); presentLag 0: the overlay is reused by the next frame,
     // so it must be copied at this frame's own Present; the latency marker is drawn into the overlay
     if (!g_config.hudLayer || !overlay || !S.running || !S.async || S.lag != 0) {
@@ -2927,7 +3064,21 @@ bool CaptureHud(ID3D12Resource* overlay, uint32_t state)
         S.hudRefFence = 0;
     }
     rec.hud = overlay;
+    rec.hudRects = rects;
     return true;
+}
+
+void SetHudElementRect(int element, float x, float y, float w, float h)
+{
+    if (element < 0 || element >= kHudCentre) return;
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h)) return;
+    // game screen coordinates (origin bottom left) -> overlay fractions (origin top left)
+    const float x0 = std::clamp(x, 0.0f, 1.0f), x1 = std::clamp(x + w, 0.0f, 1.0f);
+    const float y0 = std::clamp(1.0f - (y + h), 0.0f, 1.0f), y1 = std::clamp(1.0f - y, 0.0f, 1.0f);
+    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    float* r = S.hudRectsNow.r[element];
+    r[0] = x0, r[1] = y0, r[2] = std::max(0.0f, x1 - x0), r[3] = std::max(0.0f, y1 - y0);
+    S.hudRectFrame[element] = S.presentCount;  // the frame the main thread is drawing (CaptureHud's)
 }
 
 bool HudCaptureAllowed()

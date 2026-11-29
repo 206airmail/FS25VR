@@ -168,6 +168,189 @@ function VRMod:updateHud(inVr)
     end
 end
 
+---------------------------------------------------------------------------------------------------
+-- HUD split (#22): with the HUD on its own layer the bridge shows the input help, the map, the
+-- vehicle box and the clock strip each on its own panel, the rest of the HUD on the centre panel.
+-- While the HUD draws, each element's rectangle goes to the bridge (vr.setHudRect, screen
+-- coordinates); an element not reported in a frame has no panel (it shows on the centre panel).
+-- Placement per panel (degrees right / up from its flat-HUD spot): hud*Yaw / hud*Pitch in the
+-- settings, live through VRMod:setHudPlacement (for dragging, #14).
+
+VRMod.HUD_PANEL = {help = 0, map = 1, vehicle = 2, info = 3, centre = 4}
+
+function VRMod:getHudPlacement(name)
+    local id = VRMod.HUD_PANEL[name]
+    if id == nil or self.api == nil or self.api.hudPlacement == nil then
+        return nil
+    end
+    return self.api.hudPlacement(id)
+end
+
+-- live, not saved (the settings screen writes settings.xml)
+function VRMod:setHudPlacement(name, yaw, pitch)
+    local id = VRMod.HUD_PANEL[name]
+    if id == nil or self.api == nil or self.api.setHudPlacement == nil then
+        return false
+    end
+    return self.api.setHudPlacement(id, yaw, pitch)
+end
+
+function VRMod:reportHudRect(name, x0, y0, x1, y1)
+    if not VRMod.hudRectsActive or x1 <= x0 or y1 <= y0 then
+        return
+    end
+    -- a few pixels of margin (outlines, glyph edges)
+    local px, py = 4 * (g_pixelSizeX or 1 / 1920), 4 * (g_pixelSizeY or 1 / 1080)
+    self.api.setHudRect(VRMod.HUD_PANEL[name], x0 - px, y0 - py, x1 - x0 + 2 * px, y1 - y0 + 2 * py)
+end
+
+local function appendDraw(obj, after)
+    if obj == nil or type(obj.draw) ~= "function" then
+        return
+    end
+    local draw = obj.draw
+    obj.draw = function(o, ...)
+        draw(o, ...)
+        if VRMod.hudRectsActive then
+            after(o)
+        end
+    end
+end
+
+local function numbers(...)
+    for i = 1, select("#", ...) do
+        if type(select(i, ...)) ~= "number" then
+            return false
+        end
+    end
+    return true
+end
+
+-- The input help grows down from its anchor by a varying number of lines: its bottom is the lowest
+-- line top its draw functions return (the help lines, extra texts, the vehicle schema, extensions).
+function VRMod:hookInputHelp(help)
+    local function lowest(y)
+        if type(y) == "number" and VRMod.helpMinY ~= nil and y < VRMod.helpMinY then
+            VRMod.helpMinY = y
+        end
+    end
+    for _, name in ipairs({"drawInputHelpElement", "drawExtraText", "drawVehicleSchema"}) do
+        local fn = help[name]
+        if type(fn) == "function" then
+            help[name] = function(o, ...)
+                local y, y2 = fn(o, ...)
+                lowest(y)
+                return y, y2
+            end
+        end
+    end
+    -- the combo block (gamepad / mouse combos) is rendered by draw itself
+    local combo = help.comboBg
+    if combo ~= nil and type(combo.renderCustom) == "function" then
+        local renderCustom = combo.renderCustom
+        combo.renderCustom = function(ov, x, y, ...)
+            lowest(y)
+            return renderCustom(ov, x, y, ...)
+        end
+    end
+    local function wrapExtensions(list)
+        for _, ext in pairs(list or {}) do
+            if type(ext) == "table" and not ext.vrRectWrapped and type(ext.draw) == "function" then
+                ext.vrRectWrapped = true
+                local draw = ext.draw
+                ext.draw = function(e, ...)
+                    local y = draw(e, ...)
+                    lowest(y)
+                    return y
+                end
+            end
+        end
+    end
+    local draw = help.draw
+    help.draw = function(o, offsetX, offsetY, ...)
+        if not VRMod.hudRectsActive or o.lineBg == nil then
+            return draw(o, offsetX, offsetY, ...)
+        end
+        wrapExtensions(o.helpExtensions)
+        wrapExtensions(o.infoExtensions)
+        local x, top = o:getPosition()
+        x, top = x + (offsetX or 0), top + (offsetY or 0)
+        VRMod.helpMinY = top
+        draw(o, offsetX, offsetY, ...)
+        local bottom = VRMod.helpMinY
+        VRMod.helpMinY = nil
+        if bottom < top then
+            VRMod:reportHudRect("help", x, bottom, x + o.lineBg.width, top)
+        end
+    end
+end
+
+-- Once per HUD instance (a new one each mission).
+function VRMod:hookHudRects()
+    local hud = g_currentMission ~= nil and g_currentMission.hud or nil
+    if hud == nil or hud.vrRectsHooked or self.api.setHudRect == nil then
+        return
+    end
+    hud.vrRectsHooked = true
+    if hud.inputHelp ~= nil and type(hud.inputHelp.draw) == "function" then
+        self:hookInputHelp(hud.inputHelp)
+    end
+    -- the speedometer box: its background parts, laid out by its draw
+    appendDraw(hud.speedMeter, function(o)
+        local bg, right = o.speedBg, o.speedBgRight
+        if o.vehicle ~= nil and o.isVehicleDrawSafe and bg ~= nil and right ~= nil and
+            numbers(bg.x, bg.y, bg.height, right.x, right.width) then
+            VRMod:reportHudRect("vehicle", bg.x, bg.y, right.x + right.width, bg.y + bg.height)
+        end
+    end)
+    -- weather, date, clock and money: one strip of backgrounds
+    appendDraw(hud.gameInfoDisplay, function(o)
+        local left, right = o.infoBgLeft, o.moneyBgRight
+        if left ~= nil and right ~= nil and numbers(left.x, right.x, right.y, right.width, right.height) then
+            VRMod:reportHudRect("info", left.x, right.y, right.x + right.width, right.y + right.height)
+        end
+    end)
+    -- the minimap (its background, or the map itself), with the map-size glyph; the large map
+    -- layouts stay on the centre panel
+    appendDraw(hud.ingameMap, function(o)
+        local l = o.layout
+        if not o.isVisible or l == nil then
+            return
+        end
+        local x, y, w, h
+        local bg = l.background
+        if bg ~= nil and numbers(bg.x, bg.y, bg.width, bg.height) and bg.width > 0 then
+            x, y, w, h = bg.x, bg.y, bg.width, bg.height
+        elseif l.getPosition ~= nil and l.getWidth ~= nil and l.getHeight ~= nil then
+            x, y = l:getPosition()
+            w, h = l:getWidth(), l:getHeight()
+        end
+        local mini = IngameMapState == nil or o.state == IngameMapState.MINIMAP_ROUND or o.state == IngameMapState.MINIMAP_SQUARE
+        if not mini or not numbers(x, y, w, h) or w <= 0 or h <= 0 or w > 0.45 or h > 0.6 then
+            return
+        end
+        local x1, y1 = x + w, y + h
+        -- the unread-messages badge (above the square map's background)
+        local badge = l.unreadMessagesBg
+        if badge ~= nil and numbers(badge.x, badge.y, badge.width, badge.height) and badge.width > 0 and badge.width < 0.2 then
+            x, y = math.min(x, badge.x), math.min(y, badge.y)
+            x1, y1 = math.max(x1, badge.x + badge.width), math.max(y1, badge.y + badge.height)
+        end
+        local glyph = o.toggleMapSizeGlyph
+        if glyph ~= nil and l.getShowsToggleAction ~= nil and l:getShowsToggleAction() and glyph.getPosition ~= nil and
+            glyph.getWidth ~= nil and glyph.getHeight ~= nil then
+            local gx, gy = glyph:getPosition()
+            local gw, gh = glyph:getWidth(), glyph:getHeight()
+            if numbers(gx, gy, gw, gh) and gw > 0 and gh > 0 and gw < 0.2 and gh < 0.2 then
+                x, y = math.min(x, gx), math.min(y, gy)
+                x1, y1 = math.max(x1, gx + gw), math.max(y1, gy + gh)
+            end
+        end
+        VRMod:reportHudRect("map", x, y, x1, y1)
+    end)
+    log("HUD split: element rectangles hooked")
+end
+
 function VRMod:restoreFrameLimiter()
     if not self.limiterOverridden then
         return
@@ -855,6 +1038,11 @@ function VRMod:update(dt)
         self:updatePlaneBlocker()
     end
     self:updateHud(running and self:isStereoAllowed())
+    -- the HUD element rectangles for the split HUD panels (only while the HUD is on its layer)
+    VRMod.hudRectsActive = running and self:isStereoAllowed() and self:hudOnLayer() and self.api.setHudRect ~= nil
+    if VRMod.hudRectsActive then
+        self:hookHudRects()
+    end
     self:updateOffset(dt)
 
     -- leaving stereo (menus, toggle): give the camera its normal projection back
