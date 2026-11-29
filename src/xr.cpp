@@ -37,10 +37,31 @@ constexpr int kAllocs = 9;
 // Present, with room for the frames in between.
 constexpr int kMaxLag = kRing / 2;
 
-// HUD elements (vr::kHudHelp..kHudInfo) in an overlay image: x, y, w, h as fractions of its size,
-// origin top left; w or h 0 = the element has no panel (it was not drawn)
+// The HUD parts on their own panels in an overlay image (CaptureHud): each one's part id (its
+// placement) and rectangle, x0, y0, x1, y1 as fractions of the image, origin top left. split: the
+// HUD swapchain holds the image twice, one below the other: as it is (the parts' panels show their
+// rectangles of it), and with these rectangles cut out (the centre panel shows all of that one).
+// Not split: once, on one panel.
+constexpr int kMaxHudParts = kHudMaskSlots;
 struct HudRects {
-    float r[vr::kHudPanels - 1][4] = {};
+    int   n = 0;
+    bool  split = false;
+    int   id[kMaxHudParts] = {};
+    float r[kMaxHudParts][4] = {};
+};
+
+// A HUD part (vr::HudPartId; [0] is the centre panel): its placement, and what CaptureHud keeps of
+// the rectangles the Lua mod reports for it (fractions, origin top left: x0, y0, x1, y1).
+struct HudPart {
+    std::string key;
+    float    yaw = 0, pitch = 0, scale = 1;
+    uint64_t rawFrame = ~0ull;  // the frame (presentCount) 'raw' was reported in
+    float    raw[4] = {};
+    bool     shown = false;     // has a panel: 'rect', grown at once, shrunk to 'acc' once per window
+    float    rect[4] = {};
+    bool     accValid = false;  // the union of the reports since accStart
+    float    acc[4] = {};
+    LARGE_INTEGER lastSeen{}, accStart{};
 };
 
 struct FrameRecord {
@@ -188,16 +209,21 @@ struct State {
     ID3D12Resource* hudRef = nullptr;
     UINT64         hudRefFence = 0;
     std::vector<std::pair<ID3D12Resource*, UINT64>> hudRetired;
-    UINT           hudWantW = 0, hudWantH = 0;  // overlay size the HUD swapchain must have before a capture
+    UINT           hudWantW = 0, hudWantH = 0, hudWantCopies = 1;  // overlay size (and copies, split HUD) the HUD swapchain must have before a capture
+    UINT           hudImageH = 0, hudCopies = 1;  // the HUD swapchain holds 'copies' overlay images of this height, one below the other
     // Two HUD staging textures: the game draws into one while the compositor can still copy the
     // newest completed one (a game queue running a frame behind never starves the HUD). Per texture:
     // the order it was drawn in (0: being drawn / empty); the compositor copies the newest completed.
     uint64_t       hudSeq[2] = {0, 0};
     uint64_t       hudSeqNext = 0;
     uint64_t       hudShownSeq = 0;
-    HudRects       hudRectsNow{};       // reported by the Lua mod for the frame being drawn (SetHudElementRect)
-    uint64_t       hudRectFrame[vr::kHudPanels - 1] = {};  // the frame (presentCount) each was reported in
-    HudRects       hudSetRects[2]{};    // those of the image in each HUD staging texture
+    std::vector<HudPart> hudParts;      // the HUD parts (index = id), main thread under the lock
+    std::vector<HudLayoutEntry> hudLayout;  // the saved placements (every key ever placed, also of parts not seen this run)
+    bool           hudLayoutLoaded = false;
+    uint64_t       hudPartsFrame = ~0ull;  // the frame hudPartsNow was made for (CaptureHud)
+    HudRects       hudPartsNow{};
+    LARGE_INTEGER  hudPartsLogged{};
+    HudRects       hudSetRects[2]{};    // the HUD parts of the image in each HUD staging texture
     HudRects       hudShownRects{};     // those of the HUD image the compositor shows
     uint32_t       maxLayers = 16;          // the runtime's maxLayerCount (OpenXR guarantees at least 16)
     bool           hudUnsupported = false;  // the overlay texture failed validation: HUD stays in the eyes
@@ -206,7 +232,7 @@ struct State {
     float          hudYaw = 0;
     bool           hudYawSet = false;
     bool           hudTurning = false;
-    UINT           hudFailW = 0, hudFailH = 0;  // size whose HUD swapchain build failed
+    UINT           hudFailW = 0, hudFailH = 0, hudFailMask = 0;  // size whose HUD swapchain build failed, and which copy counts (bit 1: one, bit 2: two) failed
     ID3D12DescriptorHeap* rtvHeap = nullptr;
     UINT           rtvInc = 0;
 
@@ -909,7 +935,8 @@ void DestroySwapchains()
     DestroyChains(true, true, false, true);
     ReleaseHudRefs(true);
     S.hudWantW = S.hudWantH = 0;
-    S.hudFailW = S.hudFailH = 0;
+    S.hudWantCopies = 1;
+    S.hudFailW = S.hudFailH = S.hudFailMask = 0;
     if (S.rtvHeap) S.rtvHeap->Release(), S.rtvHeap = nullptr;
 }
 
@@ -1351,11 +1378,12 @@ bool EnsureSwapchains(UINT w, UINT h, UINT eyeW)
     return true;
 }
 
-// HUD layer (async only, after EnsureSwapchains made the RTV heap): the overlay texture's size.
-bool EnsureHudChain(UINT w, UINT h)
+// HUD layer (async only, after EnsureSwapchains made the RTV heap): the overlay texture's size,
+// 'copies' times its height (2: the split HUD, see HudRects).
+bool EnsureHudChain(UINT w, UINT h, UINT copies)
 {
-    if (S.hud.handle && S.hud.w == w && S.hud.h == h) return true;
-    if ((w == S.hudFailW && h == S.hudFailH) || !S.rtvHeap || !S.async) {
+    if (S.hud.handle && S.hud.w == w && S.hudImageH == h && S.hudCopies == copies) return true;
+    if ((w == S.hudFailW && h == S.hudFailH && (S.hudFailMask & copies)) || !S.rtvHeap || !S.async) {
         HudNote("HUD swapchain not built (failed before, no RTV heap or sync mode)");
         return false;
     }
@@ -1367,16 +1395,20 @@ bool EnsureHudChain(UINT w, UINT h)
         if (!WaitGpuIdle()) return false;
         DestroyChains(false, false, true, true);
     }
-    if (!CreateChain(S.hud, w, h, 31, 39, 2)) {
-        Log("could not create the OpenXR HUD swapchain %ux%u; HUD stays in the eye images", w, h);
+    if (!CreateChain(S.hud, w, h * copies, 31, 39, 2)) {
+        Log("could not create the OpenXR HUD swapchain %ux%u; HUD stays in the eye images", w, h * copies);
         // Never used and never seen by the compositor (built and dropped under this one lock hold):
         // dropped without bumping chainGen, which would blank the compositor's current frame.
         DestroyChain(S.hud, true);
         S.hudValid = false;
+        if (w != S.hudFailW || h != S.hudFailH) S.hudFailMask = 0;  // (another size: tried afresh)
         S.hudFailW = w, S.hudFailH = h;
+        S.hudFailMask |= copies;
         return false;
     }
-    Log("OpenXR HUD swapchain created %ux%u", w, h);
+    S.hudImageH = h;
+    S.hudCopies = copies;
+    Log("OpenXR HUD swapchain created %ux%u (%u HUD image%s)", w, h * copies, copies, copies > 1 ? "s: as drawn, and the centre panel's" : "");
     return true;
 }
 
@@ -1532,11 +1564,25 @@ void RecordMirror(ID3D12Resource* bb, Mirror mode)
     if (save) S.mirrorValid = true;
 }
 
+// A HUD part's rectangle (HudRects) in pixels of a w x h overlay image: the same for its panel and
+// for the cut-out in the centre panel's copy, so no pixel is on both or on neither.
+struct HudPx { int32_t x0, y0, x1, y1; };
+HudPx HudPartPixels(const HudRects& rects, int i, UINT w, UINT h)
+{
+    // rounded, so two rectangles sharing an edge share it in pixels too (no row or column on both)
+    const float* r = rects.r[i];
+    return {std::clamp((int32_t)lroundf(r[0] * (float)w), 0, (int32_t)w), std::clamp((int32_t)lroundf(r[1] * (float)h), 0, (int32_t)h),
+            std::clamp((int32_t)lroundf(r[2] * (float)w), 0, (int32_t)w), std::clamp((int32_t)lroundf(r[3] * (float)h), 0, (int32_t)h)};
+}
+// a part with pixels gets its panel and its cut-out; one without has neither
+bool HudPxShown(const HudPx& p) { return p.x1 > p.x0 && p.y1 > p.y0; }
+
 // hud: 'bb' is the engine's UI overlay texture, already in a pixel-shader-readable state (the
-// engine tracks its state: it is left as it is)
+// engine tracks its state: it is left as it is). hudMask (split HUD): the chain holds the overlay
+// twice, one below the other: as it is, then with the mask's rectangles cut out.
 bool CopyToChain(Chain& chain, ID3D12Resource* bb, DXGI_FORMAT bbFormat, bool sampleMarker = false,
                  Mirror mirror = Mirror::None, const CursorDraw* cursor = nullptr, UINT srcX = 0, UINT srcW = 0,
-                 bool hud = false)
+                 bool hud = false, const HudMask* hudMask = nullptr)
 {
     // Async mode draws into the chain's staging texture and never calls OpenXR here: on some
     // runtimes (Quest via Steam Link) swapchain calls block until the next headset refresh, which
@@ -1590,7 +1636,13 @@ bool CopyToChain(Chain& chain, ID3D12Resource* bb, DXGI_FORMAT bbFormat, bool sa
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = chain.rtvBase;
     rtv.ptr += (SIZE_T)idx * S.rtvInc;
     if (S.async) rtv = chain.stagingRtv[chain.writeSet];
-    S.blit.Record(S.cl, bb, bbFormat, rtv, chain.w, chain.h, cursor, srcX, srcW, hud);
+    if (hud && hudMask) {
+        const UINT ih = chain.h / 2;
+        S.blit.Record(S.cl, bb, bbFormat, rtv, chain.w, ih, cursor, srcX, srcW, hud);
+        S.blit.Record(S.cl, bb, bbFormat, rtv, chain.w, ih, cursor, srcX, srcW, hud, ih, hudMask);
+    } else {
+        S.blit.Record(S.cl, bb, bbFormat, rtv, chain.w, chain.h, cursor, srcX, srcW, hud);
+    }
 
     if (!hud) {
         b.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -2143,7 +2195,7 @@ void CopyFrame(IDXGISwapChain* swap)
             if (rec.hud) {
                 D3D12_RESOURCE_DESC hd = rec.hud->GetDesc();
                 DXGI_FORMAT f = hd.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : hd.Format;
-                if (EnsureHudChain((UINT)hd.Width, hd.Height)) {
+                if (EnsureHudChain((UINT)hd.Width, hd.Height, rec.hudRects.split ? 2 : 1)) {
                     // never draw over the HUD the compositor copies next (a newer one may still be
                     // queued on the GPU); else over the older one
                     const int keep = PickHudSet();
@@ -2159,14 +2211,26 @@ void CopyFrame(IDXGISwapChain* swap)
                         hudCursor.visible = true;
                         hudCursor.unit = std::max(1.0f, (float)hd.Height / 1080.0f * 1.25f);
                     }
-                    if (CopyToChain(S.hud, rec.hud, f, false, Mirror::None, &hudCursor, 0, 0, true)) {
+                    // split: the parts on their own panels are cut out of the centre panel's copy
+                    HudMask mask;
+                    if (rec.hudRects.split) {
+                        for (int i = 0; i < rec.hudRects.n && mask.count < kHudMaskSlots; i++) {
+                            const HudPx px = HudPartPixels(rec.hudRects, i, (UINT)hd.Width, hd.Height);
+                            if (!HudPxShown(px)) continue;  // (no panel either)
+                            float* m = mask.rect[mask.count++];
+                            m[0] = (float)px.x0, m[1] = (float)px.y0, m[2] = (float)px.x1, m[3] = (float)px.y1;
+                        }
+                    }
+                    if (CopyToChain(S.hud, rec.hud, f, false, Mirror::None, &hudCursor, 0, 0, true,
+                                    rec.hudRects.split ? &mask : nullptr)) {
                         S.hudSeq[hs] = ++S.hudSeqNext;
                         S.hudSetRects[hs] = rec.hudRects;
                         if (rec.hud == S.hudRef) S.hudRefFence = S.hud.stagingWritten[hs];
                     }
                 }
-            } else if (S.hudWantW && !(S.hud.handle && S.hud.w == S.hudWantW && S.hud.h == S.hudWantH)) {
-                EnsureHudChain(S.hudWantW, S.hudWantH);  // CaptureHud waits for it: the HUD stays in the eyes until then
+            } else if (S.hudWantW && !(S.hud.handle && S.hud.w == S.hudWantW && S.hudImageH == S.hudWantH &&
+                                         S.hudCopies == S.hudWantCopies)) {
+                EnsureHudChain(S.hudWantW, S.hudWantH, S.hudWantCopies);  // CaptureHud waits for it: the HUD stays in the eyes until then
             }
             S.mirrorValid = false;
         } else if (stereo) {
@@ -2373,48 +2437,62 @@ int RecordStagingCopies(Chain* chains[kChains], const bool copy[kChains], const 
 // several times per frame (Present, eye-pose queries from Lua) and must never queue behind the
 // runtime. Only the frame data is copied under the lock; swapchain access is serialised with the
 // game thread's copies by the small chain lock.
-// HUD panels (hudLayer): quads showing parts of the one HUD image. Poses are relative to the HUD's
-// base (the recentred position, its lazy-follow heading, or the head), sizes in metres.
+// HUD panels (hudLayer): layers showing parts of the one HUD swapchain. Poses are relative to the
+// HUD's base (the recentred position, its lazy-follow heading, or the head), sizes in metres.
 struct HudPanelQuad {
     XrPosef     pose;   // a cylinder's: its axis at the pivot, its image centred along -z
     XrExtent2Df size;   // a cylinder's: arc length x height
-    XrRect2Di   rect;   // in the HUD image
+    XrRect2Di   rect;   // in the HUD swapchain
     float       angle;  // a cylinder segment's central angle (radius hudDistance)
     bool        cylinder;
 };
-constexpr int kMaxHudQuads = 9;  // 4 elements + at most 5 bands of the centre panel
+constexpr int kMaxHudQuads = 1 + kMaxHudParts;  // the centre panel + the parts
 
-// hudSplit off (or no element reported): the whole image as one panel, as before the split. On: each
-// reported element on its own panel; the centre panel shows the rest. At zero yaw/pitch every panel
-// is exactly where its part of the image is on the flat HUD panel; a panel's yaw/pitch turns it
-// around the pivot (hudHeight above the base), so it keeps its distance and metres per pixel (one
+// Under the state lock. Not split: the whole image as one panel. Split: the centre panel shows the
+// second copy (the parts cut out), each part's panel its rectangle of the first. At zero yaw/pitch
+// and scale 1 every panel is exactly where its part of the image is on the flat HUD panel; a panel's
+// yaw/pitch turns it around the pivot (hudHeight above the base), so it keeps its distance (one
 // angular content size for all: hudSize spans the whole image's width at the flat panel's centre).
-// curved (curvedPanels): the centre panel's bands (the whole image when not split) are segments of
-// one cylinder of radius hudDistance around the pivot, spanning hudSize across the whole image. The
-// element panels stay flat, each touching that cylinder at its centre (where its part of the image
-// is on the cylinder, same metres per pixel vertically) and widened to span its arc's angle: at zero
-// yaw/pitch their side edges meet the bands exactly in angle, and their top and bottom edges within
-// a fraction of a degree (a flat panel's ends are a little further away), so no visible seam.
-int BuildHudPanels(UINT w, UINT h, const HudRects& rects, bool split, bool curved, HudPanelQuad* out)
+// Its scale grows it away from its anchor: the side of its rectangle nearest the screen edge it sits
+// at (the middle for a centred one), where the game anchors it too, so a part that grows (more
+// input help lines) keeps its anchored edge in place.
+// curved (curvedPanels): the centre panel is a cylinder of radius hudDistance around the pivot,
+// spanning hudSize. The part panels stay flat, each touching that cylinder at its centre (where its
+// part of the image is on the cylinder, same metres per pixel vertically) and widened to span its
+// arc's angle: at zero yaw/pitch their side edges meet the centre panel's picture exactly in angle,
+// and their top and bottom edges within a fraction of a degree, so no visible seam.
+// The centre panel comes first: a moved part panel is drawn over it.
+int BuildHudPanels(UINT w, UINT h, const HudRects& rects, bool curved, HudPanelQuad* out)
 {
     if (!w || !h) return 0;
     constexpr float kDeg = 3.14159265f / 180.0f;
     const float d = g_config.hudDistance;
     // metres per pixel: across the flat panel, or along the cylinder's arc
     const float m = (curved ? d * g_config.hudSize * kDeg : g_config.hudWidth) / (float)w;
-    struct Px { int32_t x0, y0, x1, y1; };
     int n = 0;
-    auto place = [&](int panel, const Px& r, bool band) {
-        const float yaw = g_config.hudPanelYaw[panel] * kDeg;      // + = right
-        const float pitch = g_config.hudPanelPitch[panel] * kDeg;  // + = up
+    // r: the rectangle in the image; srcY: the copy's first row in the swapchain
+    auto place = [&](int id, const HudPx& r, int32_t srcY, bool band) {
+        const HudPart* part = id >= 0 && id < (int)S.hudParts.size() ? &S.hudParts[id] : nullptr;
+        const float yaw = (part ? part->yaw : 0.0f) * kDeg;      // + = right
+        const float pitch = (part ? part->pitch : 0.0f) * kDeg;  // + = up
+        const float scale = part ? part->scale : 1.0f;
         const XrQuaternionf q = QMul(XrQuaternionf{0, sinf(-yaw * 0.5f), 0, cosf(-yaw * 0.5f)},
                                      XrQuaternionf{sinf(pitch * 0.5f), 0, 0, cosf(pitch * 0.5f)});
-        // the rectangle's centre on the flat panel (or the cylinder), from the pivot
-        const float cx = ((float)(r.x0 + r.x1) * 0.5f - (float)w * 0.5f) * m;
-        const float cy = ((float)h * 0.5f - (float)(r.y0 + r.y1) * 0.5f) * m;
+        // the anchor in each axis: the rectangle's side towards the image edge its centre is near
+        // (within the middle third: its centre)
+        auto anchor = [](float lo, float hi, float size) {
+            const float c = (lo + hi) * 0.5f;
+            return c < size / 3.0f ? lo : c > size * 2.0f / 3.0f ? hi : c;
+        };
+        const float ax = anchor((float)r.x0, (float)r.x1, (float)w), ay = anchor((float)r.y0, (float)r.y1, (float)h);
+        const float px = ax + ((float)(r.x0 + r.x1) * 0.5f - ax) * scale;
+        const float py = ay + ((float)(r.y0 + r.y1) * 0.5f - ay) * scale;
+        // the (scaled) rectangle's centre on the flat panel (or the cylinder), from the pivot
+        const float cx = (px - (float)w * 0.5f) * m;
+        const float cy = ((float)h * 0.5f - py) * m;
         HudPanelQuad& o = out[n++];
-        o.size = {(float)(r.x1 - r.x0) * m, (float)(r.y1 - r.y0) * m};
-        o.rect = {{r.x0, r.y0}, {r.x1 - r.x0, r.y1 - r.y0}};
+        o.size = {(float)(r.x1 - r.x0) * m * scale, (float)(r.y1 - r.y0) * m * scale};
+        o.rect = {{r.x0, srcY + r.y0}, {r.x1 - r.x0, r.y1 - r.y0}};
         o.angle = 0;
         o.cylinder = false;
         if (!curved) {
@@ -2428,73 +2506,24 @@ int BuildHudPanels(UINT w, UINT h, const HudRects& rects, bool split, bool curve
         const XrVector3f c = QRot(qa, {0, cy, band ? 0.0f : -d});
         o.pose = {qa, {c.x, g_config.hudHeight + c.y, c.z}};
         if (band) {
-            o.angle = o.size.width / d;
+            o.angle = std::min(o.size.width / d, 2.0f * 3.14159265f);
             o.cylinder = true;
         } else {
             // a flat panel as wide (seen from the axis) as its arc on the cylinder: its edges meet
-            // the neighbouring bands' edges in angle
+            // the centre panel's picture in angle
             o.size.width = 2.0f * d * tanf(std::min(o.size.width / d * 0.5f, 80.0f * kDeg));
         }
     };
-    // the corner the game anchors each element at (vr::HudPanel order; it grows away from it): help
-    // top left, map bottom left, vehicle bottom right, clock strip top right. Each element's rectangle
-    // is stretched to the screen edges at that corner: the margin there holds nothing else, and the
-    // mouse pointer or a readout in it stays visible (on the element's panel).
-    static const bool kRight[4] = {false, false, true, true};
-    static const bool kBottom[4] = {false, true, true, false};
-    Px el[4];
-    bool has[4] = {};
-    for (int i = 0; i < 4 && split; i++) {
-        const float* r = rects.r[i];
-        el[i] = {std::clamp((int32_t)floorf(r[0] * w), 0, (int32_t)w), std::clamp((int32_t)floorf(r[1] * h), 0, (int32_t)h),
-                 std::clamp((int32_t)ceilf((r[0] + r[2]) * w), 0, (int32_t)w), std::clamp((int32_t)ceilf((r[1] + r[3]) * h), 0, (int32_t)h)};
-        has[i] = el[i].x1 - el[i].x0 >= 2 && el[i].y1 - el[i].y0 >= 2;
-        if (!has[i]) continue;
-        if (kRight[i]) el[i].x1 = (int32_t)w; else el[i].x0 = 0;
-        if (kBottom[i]) el[i].y1 = (int32_t)h; else el[i].y0 = 0;
+    const HudPx whole{0, 0, (int32_t)w, (int32_t)h};
+    if (!rects.split) {
+        place(vr::kHudCentrePart, whole, 0, true);
+        return n;
     }
-    // no pixel on two panels: a long input help (or clock strip) ends where the map (vehicle box)
-    // below it on the same side begins
-    const int kAbove[2] = {kHudHelp, kHudInfo}, kBelow[2] = {kHudMap, kHudVehicle};
-    for (int s = 0; s < 2; s++) {
-        Px& t = el[kAbove[s]];
-        if (has[kAbove[s]] && has[kBelow[s]] && t.y1 > el[kBelow[s]].y0) {
-            t.y1 = el[kBelow[s]].y0;
-            has[kAbove[s]] = t.y1 - t.y0 >= 2;
-        }
+    place(vr::kHudCentrePart, whole, (int32_t)h, true);
+    for (int i = 0; i < rects.n && i < kMaxHudParts; i++) {
+        const HudPx r = HudPartPixels(rects, i, w, h);
+        if (HudPxShown(r)) place(rects.id[i], r, 0, false);
     }
-    for (int i = 0; i < 4; i++)
-        if (has[i]) place(i, el[i], false);
-    // The centre panel: the image minus the elements' rectangles, cut into horizontal bands between the elements' edges, each band one quad in the centre panel's
-    // plane. Nothing shows twice, and everything not on an element panel (notifications, chat,
-    // dialogs, prompts, the crosshair, the mouse pointer) stays where it is on the centre panel.
-    int32_t cuts[6] = {0, (int32_t)h};
-    int nc = 2;
-    for (int i = 0; i < 4; i++)
-        if (has[i]) cuts[nc++] = kBottom[i] ? el[i].y0 : el[i].y1;
-    std::sort(cuts, cuts + nc);
-    Px bands[5];
-    int nb = 0;
-    for (int c = 0; c + 1 < nc; c++) {
-        const int32_t y0 = cuts[c], y1 = cuts[c + 1];
-        if (y1 <= y0) continue;
-        int32_t l = 0, r = (int32_t)w;
-        for (int i = 0; i < 4; i++) {
-            if (!has[i]) continue;
-            const bool covers = kBottom[i] ? el[i].y0 <= y0 : y1 <= el[i].y1;  // (the cuts include the edges)
-            if (!covers) continue;
-            if (kRight[i])
-                r = std::min(r, el[i].x0);
-            else
-                l = std::max(l, el[i].x1);
-        }
-        if (r - l < 1) continue;
-        if (nb > 0 && bands[nb - 1].x0 == l && bands[nb - 1].x1 == r && bands[nb - 1].y1 == y0)
-            bands[nb - 1].y1 = y1;  // same width as the band above: one quad
-        else
-            bands[nb++] = {l, y0, r, y1};
-    }
-    for (int b = 0; b < nb; b++) place(kHudCentre, bands[b], true);
     return n;
 }
 
@@ -2659,7 +2688,7 @@ void CompositorFrame()
                 proj.viewCount = 2;
                 proj.views = pv;
                 layers[layerCount++] = (XrCompositionLayerBaseHeader*)&proj;
-                if (S.eyeHud && S.hudValid && S.hud.handle && S.hud.w > 0) {
+                if (S.eyeHud && S.hudValid && S.hud.handle && S.hud.w > 0 && S.hudImageH > 0) {
                     // The UI is laid out for the whole window's aspect (the overlay texture's size),
                     // not one eye image's. hudFollow: on the head (view space), else fixed in front
                     // of the recentred position like the menu screen; 2: that, turned after the head.
@@ -2688,11 +2717,12 @@ void CompositorFrame()
                         }
                         base.orientation = {0, sinf(S.hudYaw * 0.5f), 0, cosf(S.hudYaw * 0.5f)};
                     }
-                    // the HUD panels (one, or the split elements plus the centre panel's bands), all
-                    // from the one HUD image, placed around the HUD's base pose
+                    // the HUD panels (one, or the centre panel and the parts' panels), all from the
+                    // one HUD swapchain, placed around the HUD's base pose. (CaptureHud left room for
+                    // them all within the runtime's layer limit: a part cut out of the centre panel's
+                    // copy is never left without its panel.)
                     HudPanelQuad panels[kMaxHudQuads];
-                    const int n = std::min(BuildHudPanels(S.hud.w, S.hud.h, S.hudShownRects, g_config.hudSplit,
-                                                          CurvedPanels(), panels),
+                    const int n = std::min(BuildHudPanels(S.hud.w, S.hudImageH, S.hudShownRects, CurvedPanels(), panels),
                                            (int)S.maxLayers - (int)layerCount);
                     for (int i = 0; i < n; i++) {
                         if (panels[i].cylinder) {  // a cylinder segment: same space and pose as a quad
@@ -3111,17 +3141,165 @@ bool BeginStereoFrame(uint32_t bbW, uint32_t bbH, StereoFrame& out)
     return true;
 }
 
+// ---------------------------------------------------------------------------------------------
+// HUD parts (hudSplit): the Lua mod reports where each part drew this frame (SetHudElementRect);
+// CaptureHud turns that into the panels of the frame's HUD image (UpdateHudParts).
+
+namespace {
+
+constexpr float kHudGridX = 1.0f / 480.0f, kHudGridY = 1.0f / 270.0f;  // 4 pixels at 1920 x 1080
+constexpr double kHudHold = 1.0;         // seconds a part keeps its panel after it last drew
+constexpr double kHudShrinkWindow = 1.0; // seconds of reports a panel shrinks to fit (it grows at once)
+constexpr float kHudMaxArea = 0.25f;     // a part drawing over more of the screen stays on the centre panel
+
+void RectUnion(float* a, const float* b)
+{
+    a[0] = std::min(a[0], b[0]), a[1] = std::min(a[1], b[1]);
+    a[2] = std::max(a[2], b[2]), a[3] = std::max(a[3], b[3]);
+}
+
+bool RectsOverlap(const float* a, const float* b)
+{
+    return a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+}
+
+// Under the state lock: the saved placements, once (the profile folder is known by then)
+void LoadHudRegistry()
+{
+    if (S.hudLayoutLoaded) return;
+    S.hudLayoutLoaded = true;
+    const bool found = LoadHudLayout(S.hudLayout);
+    Log("HUD layout: %zu saved panel placement%s%s", S.hudLayout.size(), S.hudLayout.size() == 1 ? "" : "s",
+        found ? "" : " (no hudLayout.xml)");
+    S.hudParts.clear();
+    S.hudParts.push_back({});
+    S.hudParts[vr::kHudCentrePart].key = "centre";
+    for (const HudLayoutEntry& e : S.hudLayout)
+        if (e.key == "centre") {
+            HudPart& c = S.hudParts[vr::kHudCentrePart];
+            c.yaw = std::clamp(e.yaw, -180.0f, 180.0f), c.pitch = std::clamp(e.pitch, -90.0f, 90.0f);
+            c.scale = std::clamp(e.scale, 0.2f, 5.0f);
+        }
+}
+
+// Under the state lock, once per frame: this frame's HUD parts. Each report is padded and rounded
+// outwards to a 4-pixel grid; a panel grows at once to what its part draws (nothing is cut off) and
+// shrinks once per window to what it drew in that window (no size flicker); a part that stopped
+// drawing keeps its panel for kHudHold (no popping). Overlapping parts share the first one's panel
+// (no pixel on two panels), and when there are more than the layer limit allows, the smallest stay
+// on the centre panel (never cut out without a panel of their own).
+HudRects UpdateHudParts()
+{
+    if (S.hudPartsFrame == S.presentCount) return S.hudPartsNow;
+    S.hudPartsFrame = S.presentCount;
+    const LARGE_INTEGER now = Now();
+    HudRects out;
+    // (a runtime that refused the split HUD's double-height swapchain for this overlay: one panel)
+    // (and the saved centre placement applies with the split off too)
+    LoadHudRegistry();
+    out.split = g_config.hudSplit && !((S.hudFailMask & 2) && S.hudFailW == S.hudWantW && S.hudFailH == S.hudWantH);
+    struct Group { int id; float r[4]; };
+    Group g[vr::kMaxHudPartKeys];
+    int ng = 0;
+    for (int id = 1; id < (int)S.hudParts.size() && id < vr::kMaxHudPartKeys; id++) {
+        HudPart& p = S.hudParts[id];
+        const bool drawn = p.rawFrame == S.presentCount;
+        float r[4] = {};
+        if (drawn) {
+            r[0] = std::max(0.0f, floorf(p.raw[0] / kHudGridX - 1.0f) * kHudGridX);
+            r[1] = std::max(0.0f, floorf(p.raw[1] / kHudGridY - 1.0f) * kHudGridY);
+            r[2] = std::min(1.0f, ceilf(p.raw[2] / kHudGridX + 1.0f) * kHudGridX);
+            r[3] = std::min(1.0f, ceilf(p.raw[3] / kHudGridY + 1.0f) * kHudGridY);
+            if ((r[2] - r[0]) * (r[3] - r[1]) > kHudMaxArea || r[2] <= r[0] || r[3] <= r[1]) {
+                p.shown = p.accValid = false;  // all of it on the centre panel, at once
+                continue;
+            }
+            if (!p.shown) {
+                std::copy(r, r + 4, p.rect);
+                p.shown = true;
+            } else {
+                RectUnion(p.rect, r);
+            }
+            if (!p.accValid) {
+                std::copy(r, r + 4, p.acc);
+                p.accValid = true;
+                p.accStart = now;
+            } else {
+                RectUnion(p.acc, r);
+            }
+            p.lastSeen = now;
+        }
+        if (!p.shown) continue;
+        if (!drawn && Seconds(p.lastSeen, now) > kHudHold) {
+            p.shown = p.accValid = false;
+            continue;
+        }
+        if (p.accValid && Seconds(p.accStart, now) >= kHudShrinkWindow) {
+            std::copy(p.acc, p.acc + 4, p.rect);
+            p.accValid = false;  // the next report starts the next window
+        }
+        g[ng].id = id;
+        std::copy(p.rect, p.rect + 4, g[ng].r);
+        ng++;
+    }
+    // overlapping parts: one panel (the lower id's placement), until none overlap
+    for (bool merged = true; merged;) {
+        merged = false;
+        for (int a = 0; a < ng && !merged; a++)
+            for (int b = a + 1; b < ng && !merged; b++)
+                if (RectsOverlap(g[a].r, g[b].r)) {
+                    RectUnion(g[a].r, g[b].r);
+                    g[a].id = std::min(g[a].id, g[b].id);
+                    g[b] = g[--ng];
+                    merged = true;
+                }
+    }
+    auto area = [](const Group& x) { return (x.r[2] - x.r[0]) * (x.r[3] - x.r[1]); };
+    // merged (or held) into a large part of the screen: on the centre panel too
+    for (int i = 0; i < ng;)
+        if (area(g[i]) > kHudMaxArea) g[i] = g[--ng];
+        else i++;
+    // the layer limit: the projection layer, the centre panel and the parts (largest first)
+    const int limit = std::clamp((int)S.maxLayers - 2, 0, kMaxHudParts);
+    if (ng > limit) {
+        std::sort(g, g + ng, [&](const Group& a, const Group& b) { return area(a) > area(b); });
+        ng = limit;
+    }
+    std::sort(g, g + ng, [](const Group& a, const Group& b) { return a.id < b.id; });
+    if (out.split) {
+        out.n = ng;
+        for (int i = 0; i < ng; i++) {
+            out.id[i] = g[i].id;
+            std::copy(g[i].r, g[i].r + 4, out.r[i]);
+        }
+    }
+    // a line when the panels change (at most every 2 s)
+    bool changed = out.n != S.hudPartsNow.n || out.split != S.hudPartsNow.split;
+    for (int i = 0; i < out.n && !changed; i++)
+        changed = out.id[i] != S.hudPartsNow.id[i] || !std::equal(out.r[i], out.r[i] + 4, S.hudPartsNow.r[i]);
+    if (changed && (S.hudPartsLogged.QuadPart == 0 || Seconds(S.hudPartsLogged, now) > 2.0)) {
+        S.hudPartsLogged = now;
+        std::string line;
+        for (int i = 0; i < out.n && line.size() < 1600; i++) {
+            char item[192];
+            snprintf(item, sizeof(item), " %s [%.3f %.3f %.3f %.3f]", S.hudParts[out.id[i]].key.c_str(), out.r[i][0],
+                     out.r[i][1], out.r[i][2], out.r[i][3]);
+            line += item;
+        }
+        Log("HUD panels: %d part%s besides the centre panel%s%s", out.n, out.n == 1 ? "" : "s", out.n ? ":" : "", line.c_str());
+    }
+    S.hudPartsNow = out;
+    return out;
+}
+
+} // namespace
+
 bool CaptureHud(ID3D12Resource* overlay, uint32_t state)
 {
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
-    // the HUD element rectangles the Lua mod reported while this frame's HUD was drawn: they go with
-    // this overlay, and the next frame starts without any
-    // (a report from an earlier frame, whose capture was skipped, is stale: that element did not draw)
-    HudRects rects{};
-    for (int i = 0; i < kHudCentre; i++)
-        if (S.hudRectFrame[i] == S.presentCount)
-            for (int k = 0; k < 4; k++) rects.r[i][k] = S.hudRectsNow.r[i][k];
-    S.hudRectsNow = {};
+    // the HUD parts the Lua mod reported while this frame's HUD was drawn: they go with this overlay
+    const HudRects rects = UpdateHudParts();
+    const UINT copies = rects.split ? 2 : 1;
     // async only (the compositor shows it); presentLag 0: the overlay is reused by the next frame,
     // so it must be copied at this frame's own Present; the latency marker is drawn into the overlay
     if (!g_config.hudLayer || !overlay || !S.running || !S.async || S.lag != 0) {
@@ -3155,14 +3333,18 @@ bool CaptureHud(ID3D12Resource* overlay, uint32_t state)
         return false;
     }
     S.hudUnsupported = false;
-    if ((UINT)d.Width == S.hudFailW && d.Height == S.hudFailH) return false;
+    if ((UINT)d.Width == S.hudFailW && d.Height == S.hudFailH && (S.hudFailMask & copies)) {
+        S.hudWantW = (UINT)d.Width, S.hudWantH = d.Height, S.hudWantCopies = copies;  // (UpdateHudParts then falls back for this size)
+        return false;
+    }
     // stripped only once a HUD swapchain of this size exists (Present builds it when asked here),
     // so a stripped frame always has somewhere to go
-    if (!S.hud.handle || S.hud.w != (UINT)d.Width || S.hud.h != d.Height) {
-        S.hudWantW = (UINT)d.Width, S.hudWantH = d.Height;
+    if (!S.hud.handle || S.hud.w != (UINT)d.Width || S.hudImageH != d.Height || S.hudCopies != copies) {
+        S.hudWantW = (UINT)d.Width, S.hudWantH = d.Height, S.hudWantCopies = copies;
         HudNote("not captured yet: waiting for the HUD swapchain");
         return false;
     }
+    S.hudWantW = (UINT)d.Width, S.hudWantH = d.Height, S.hudWantCopies = copies;  // (no stale rebuild request)
     HudNote("captured");
     ReleaseHudRefs(false);
     if (overlay != S.hudRef) {
@@ -3178,24 +3360,117 @@ bool CaptureHud(ID3D12Resource* overlay, uint32_t state)
     return true;
 }
 
-void SetHudElementRect(int element, float x, float y, float w, float h)
+int HudPartId(const std::string& key)
 {
-    if (element < 0 || element >= kHudCentre) return;
-    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h)) return;
-    // game screen coordinates (origin bottom left) -> overlay fractions (origin top left)
-    const float x0 = std::clamp(x, 0.0f, 1.0f), x1 = std::clamp(x + w, 0.0f, 1.0f);
-    const float y0 = std::clamp(1.0f - (y + h), 0.0f, 1.0f), y1 = std::clamp(1.0f - y, 0.0f, 1.0f);
+    if (key.empty()) return -1;
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
-    float* r = S.hudRectsNow.r[element];
-    r[0] = x0, r[1] = y0, r[2] = std::max(0.0f, x1 - x0), r[3] = std::max(0.0f, y1 - y0);
-    S.hudRectFrame[element] = S.presentCount;  // the frame the main thread is drawing (CaptureHud's)
+    LoadHudRegistry();
+    for (int i = 0; i < (int)S.hudParts.size(); i++)
+        if (S.hudParts[i].key == key) return i;
+    if ((int)S.hudParts.size() >= kMaxHudPartKeys) {
+        static bool warned = false;
+        if (!warned) warned = true, Log("HUD parts: more than %d, '%s' and later ones stay on the centre panel", kMaxHudPartKeys - 1, key.c_str());
+        return -1;
+    }
+    HudPart p;
+    p.key = key;
+    bool saved = false;
+    for (const HudLayoutEntry& e : S.hudLayout)
+        if (e.key == key) {
+            p.yaw = std::clamp(e.yaw, -180.0f, 180.0f), p.pitch = std::clamp(e.pitch, -90.0f, 90.0f);
+            p.scale = std::clamp(e.scale, 0.2f, 5.0f);
+            saved = true;
+        }
+    S.hudParts.push_back(p);
+    const int id = (int)S.hudParts.size() - 1;
+    if (saved)
+        Log("HUD part %d: %s (saved placement: %.1f deg right, %.1f deg up, scale %.2f)", id, key.c_str(), p.yaw, p.pitch, p.scale);
+    else
+        Log("HUD part %d: %s", id, key.c_str());
+    return id;
+}
+
+void SetHudElementRect(int id, float x, float y, float w, float h)
+{
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h) || w <= 0 || h <= 0) return;
+    // game screen coordinates (origin bottom left) -> overlay fractions (origin top left)
+    const float r[4] = {std::clamp(x, 0.0f, 1.0f), std::clamp(1.0f - (y + h), 0.0f, 1.0f), std::clamp(x + w, 0.0f, 1.0f),
+                        std::clamp(1.0f - y, 0.0f, 1.0f)};
+    if (r[2] <= r[0] || r[3] <= r[1]) return;  // off screen
+    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    if (id <= kHudCentrePart || id >= (int)S.hudParts.size()) return;
+    HudPart& p = S.hudParts[id];
+    // the frame the main thread is drawing (CaptureHud's); several reports in it add up
+    if (p.rawFrame == S.presentCount) {
+        RectUnion(p.raw, r);
+    } else {
+        std::copy(r, r + 4, p.raw);
+        p.rawFrame = S.presentCount;
+    }
+}
+
+bool HudPlacement(int id, float& yaw, float& pitch, float& scale)
+{
+    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    LoadHudRegistry();
+    if (id < 0 || id >= (int)S.hudParts.size()) return false;
+    const HudPart& p = S.hudParts[id];
+    yaw = p.yaw, pitch = p.pitch, scale = p.scale;
+    return true;
+}
+
+bool SetHudPlacement(int id, float yaw, float pitch, float scale)
+{
+    if (!std::isfinite(yaw) || !std::isfinite(pitch) || !std::isfinite(scale)) return false;
+    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    LoadHudRegistry();
+    if (id < 0 || id >= (int)S.hudParts.size()) return false;
+    HudPart& p = S.hudParts[id];
+    p.yaw = std::clamp(yaw, -180.0f, 180.0f);
+    p.pitch = std::clamp(pitch, -90.0f, 90.0f);
+    p.scale = std::clamp(scale, 0.2f, 5.0f);
+    for (HudLayoutEntry& e : S.hudLayout)
+        if (e.key == p.key) {
+            e.yaw = p.yaw, e.pitch = p.pitch, e.scale = p.scale;
+            return true;
+        }
+    S.hudLayout.push_back({p.key, p.yaw, p.pitch, p.scale});
+    return true;
+}
+
+bool SaveHudLayout()
+{
+    std::vector<HudLayoutEntry> entries;
+    {
+        std::lock_guard<std::recursive_mutex> lock(S.mtx);
+        LoadHudRegistry();
+        entries = S.hudLayout;
+    }
+    const bool ok = WriteHudLayout(entries);
+    if (ok)
+        Log("HUD layout saved (%zu panel placement%s)", entries.size(), entries.size() == 1 ? "" : "s");
+    else
+        Log("HUD layout: could not save hudLayout.xml (error %lu)", GetLastError());
+    return ok;
+}
+
+bool ResetHudLayout()
+{
+    {
+        std::lock_guard<std::recursive_mutex> lock(S.mtx);
+        LoadHudRegistry();
+        for (HudPart& p : S.hudParts) p.yaw = p.pitch = 0, p.scale = 1;
+        S.hudLayout.clear();
+    }
+    Log("HUD layout reset: every panel back to its spot on the flat HUD");
+    return SaveHudLayout();
 }
 
 bool HudCaptureAllowed()
 {
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
     return g_config.hudLayer && S.async && S.lag == 0 && !(S.calibrating && S.readback) && !S.hudUnsupported &&
-           !(S.hudFailW && S.hudFailW == S.hudWantW && S.hudFailH == S.hudWantH);
+           !(S.hudFailW && S.hudFailW == S.hudWantW && S.hudFailH == S.hudWantH && (S.hudFailMask & S.hudWantCopies));
 }
 
 void CommitView(uint64_t frame)

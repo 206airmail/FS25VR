@@ -169,186 +169,457 @@ function VRMod:updateHud(inVr)
 end
 
 ---------------------------------------------------------------------------------------------------
--- HUD split (#22): with the HUD on its own layer the bridge shows the input help, the map, the
--- vehicle box and the clock strip each on its own panel, the rest of the HUD on the centre panel.
--- While the HUD draws, each element's rectangle goes to the bridge (vr.setHudRect, screen
--- coordinates); an element not reported in a frame has no panel (it shows on the centre panel).
--- Placement per panel (degrees right / up from its flat-HUD spot): hud*Yaw / hud*Pitch in the
--- settings, live through VRMod:setHudPlacement (for dragging, #14).
+-- HUD parts (#24): with the HUD on its own layer and hudSplit on, every part of the HUD gets its own
+-- panel: each HUD display (HUDDisplay instances and the other displays of g_currentMission.hud) and
+-- each mod's draw (g_modEventListeners). While one of them draws, the screen-space bounds of its
+-- render calls (renderOverlay, renderText, drawFilledRect, drawLine2D) are collected; that box goes
+-- to the bridge (vr.setHudRect, screen coordinates) as the part's rectangle for the frame. The
+-- bridge pads, holds and merges them and cuts them out of the centre panel; whatever is drawn
+-- outside any part (or by code that is not wrapped) stays on the centre panel, so nothing is lost.
+-- Each part has a stable key (its class name, or mod name + listener name) under which the bridge
+-- saves its placement (hudLayout.xml). The move / resize API for the controllers (#14):
+-- VRMod:getHudPlacement / setHudPlacement / saveHudLayout / resetHudLayout, by key ("centre" is the
+-- centre panel).
 
-VRMod.HUD_PANEL = {help = 0, map = 1, vehicle = 2, info = 3, centre = 4}
+local hudParts = {
+    depth = 0,          -- > 0 while an attributed draw runs (nested draws belong to the outer part)
+    wrapped = setmetatable({}, {__mode = "k"}),  -- object -> its part (draw wrapped)
+    keyCount = {},      -- key -> instances seen (a second instance of a class gets "#2")
+    idCache = {},       -- key -> bridge part id (false: none)
+    installed = false,  -- the render function wrappers: true, or "failed"
+    probe = 0,          -- self-check stage (see checkRenderHits)
+    probeDraws = 0, probeHits = 0,
+}
+local huge = math.huge
+-- the current part's bounds (screen coordinates, origin bottom left) and render calls seen
+local bx0, by0, bx1, by1, hits = huge, huge, -huge, -huge, 0
+-- text state, tracked through the setters (the game resets these after use)
+local textAlign, textVAlign, textWrap, textBold = 0, 0, 0, false
+local measureW, measureH, measureCount = {}, {}, 0
 
-function VRMod:getHudPlacement(name)
-    local id = VRMod.HUD_PANEL[name]
-    if id == nil or self.api == nil or self.api.hudPlacement == nil then
+local function extend(x0, y0, x1, y1)
+    if x1 < x0 then x0, x1 = x1, x0 end
+    if y1 < y0 then y0, y1 = y1, y0 end
+    if x0 < bx0 then bx0 = x0 end
+    if y0 < by0 then by0 = y0 end
+    if x1 > bx1 then bx1 = x1 end
+    if y1 > by1 then by1 = y1 end
+    hits = hits + 1
+end
+
+-- The real global table: render functions are replaced there (this mod's environment only
+-- inherits from it).
+local function realGlobals()
+    local mt = getmetatable(_G)
+    if type(mt) == "table" and type(mt.__index) == "table" then
+        return mt.__index
+    end
+    return _G
+end
+
+local function textBounds(o, x, y, size, text)
+    if type(text) ~= "string" then
+        text = tostring(text)
+    end
+    -- (bold and the wrap width change the measures)
+    local key = (textBold and -1 or 1) * (size + textWrap * 1024)
+    local ws, hs = measureW[key], measureH[key]
+    if ws == nil then
+        ws, hs = {}, {}
+        measureW[key], measureH[key] = ws, hs
+    end
+    local w, h = ws[text], hs[text]
+    if w == nil then
+        w = o.getTextWidth ~= nil and o.getTextWidth(size, text) or 0
+        h = o.getTextHeight ~= nil and o.getTextHeight(size, text) or size
+        if type(w) ~= "number" then w = 0 end
+        if type(h) ~= "number" or h < size then h = size end
+        measureCount = measureCount + 1
+        if measureCount > 4000 then  -- (changing texts: start over now and then)
+            measureW, measureH, measureCount = {}, {}, 0
+        end
+        ws[text], hs[text] = w, h
+    end
+    if textWrap > 0 and w > textWrap then
+        w = textWrap
+    end
+    local RT = RenderText or {}
+    local x0 = x
+    if textAlign == RT.ALIGN_CENTER then
+        x0 = x - w * 0.5
+    elseif textAlign == RT.ALIGN_RIGHT then
+        x0 = x - w
+    end
+    local top
+    if textVAlign == RT.VERTICAL_ALIGN_TOP then
+        top = y
+    elseif textVAlign == RT.VERTICAL_ALIGN_MIDDLE then
+        top = y + h * 0.5
+    elseif textVAlign == RT.VERTICAL_ALIGN_BOTTOM then
+        top = y + h
+    else  -- baseline: the first line's ascent above y, further lines below
+        top = y + size * 0.85
+    end
+    extend(x0, top - h - size * 0.25, x0 + w, top)
+end
+
+-- Wraps the global render functions once: they add to the current part's bounds while one draws
+-- (depth > 0), and only pass the call on otherwise.
+function VRMod:installRenderWrappers()
+    if hudParts.installed ~= false then
+        return hudParts.installed == true
+    end
+    hudParts.installed = "failed"  -- until it worked
+    local G = realGlobals()
+    local o = {}
+    for _, name in ipairs({"renderOverlay", "renderText", "drawFilledRect", "drawLine2D", "setTextAlignment",
+        "setTextVerticalAlignment", "setTextWrapWidth", "setTextBold", "getTextWidth", "getTextHeight"}) do
+        if type(G[name]) ~= "function" then
+            log("HUD parts: %s not found, HUD parts off", name)
+            return false
+        end
+        o[name] = G[name]
+    end
+    textAlign = RenderText ~= nil and RenderText.ALIGN_LEFT or 0
+    textVAlign = RenderText ~= nil and RenderText.VERTICAL_ALIGN_BASELINE or 0
+    local renderOverlay, renderText, drawFilledRect, drawLine2D = o.renderOverlay, o.renderText, o.drawFilledRect, o.drawLine2D
+    local setTextAlignment, setTextVerticalAlignment, setTextWrapWidth, setTextBold =
+        o.setTextAlignment, o.setTextVerticalAlignment, o.setTextWrapWidth, o.setTextBold
+    local wrappers = {
+        renderOverlay = function(id, x, y, w, h)
+            if hudParts.depth > 0 and type(x) == "number" and type(y) == "number" and type(w) == "number" and type(h) == "number" then
+                extend(x, y, x + w, y + h)
+            end
+            return renderOverlay(id, x, y, w, h)
+        end,
+        renderText = function(x, y, size, text)
+            if hudParts.depth > 0 and type(x) == "number" and type(y) == "number" and type(size) == "number" and size > 0 then
+                textBounds(o, x, y, size, text)
+            end
+            return renderText(x, y, size, text)
+        end,
+        drawFilledRect = function(x, y, w, h, ...)
+            if hudParts.depth > 0 and type(x) == "number" and type(y) == "number" and type(w) == "number" and type(h) == "number" then
+                extend(x, y, x + w, y + h)
+            end
+            return drawFilledRect(x, y, w, h, ...)
+        end,
+        drawLine2D = function(x1, y1, x2, y2, width, ...)
+            if hudParts.depth > 0 and type(x1) == "number" and type(y1) == "number" and type(x2) == "number" and type(y2) == "number" then
+                local t = type(width) == "number" and width or 0
+                extend(math.min(x1, x2) - t, math.min(y1, y2) - t, math.max(x1, x2) + t, math.max(y1, y2) + t)
+            end
+            return drawLine2D(x1, y1, x2, y2, width, ...)
+        end,
+        setTextAlignment = function(a, ...)
+            textAlign = a
+            return setTextAlignment(a, ...)
+        end,
+        setTextVerticalAlignment = function(a, ...)
+            textVAlign = a
+            return setTextVerticalAlignment(a, ...)
+        end,
+        setTextWrapWidth = function(w, ...)
+            textWrap = type(w) == "number" and w == w and w > -huge and w < huge and w or 0
+            return setTextWrapWidth(w, ...)
+        end,
+        setTextBold = function(b, ...)
+            textBold = b and true or false
+            return setTextBold(b, ...)
+        end,
+    }
+    local ok, err = pcall(function()
+        for name, fn in pairs(wrappers) do
+            G[name] = fn
+        end
+    end)
+    if not ok then
+        -- (put back what was replaced; the HUD then stays on the centre panel)
+        for name, fn in pairs(o) do
+            pcall(function() G[name] = fn end)
+        end
+        log("HUD parts: could not wrap the render functions (%s), HUD parts off", tostring(err))
+        return false
+    end
+    hudParts.installed = true
+    log("HUD parts: render functions wrapped")
+    return true
+end
+
+-- The bridge's id for a part key (registered on first use; the bridge reads keys as byte values)
+function VRMod:getHudPartId(key)
+    local id = hudParts.idCache[key]
+    if id == nil then
+        id = false
+        -- (a longer key has no panel: never two parts under one truncated key)
+        if self.api ~= nil and self.api.hudPart ~= nil and type(key) == "string" and key ~= "" and #key <= 96 then
+            local n = self.api.hudPart(string.byte(key, 1, -1))
+            if type(n) == "number" and n >= 0 then
+                id = n
+            end
+        end
+        hudParts.idCache[key] = id
+    end
+    return id or nil
+end
+
+function VRMod:getHudPlacement(key)
+    local id = self:getHudPartId(key)
+    if id == nil or self.api.hudPlacement == nil then
         return nil
     end
     return self.api.hudPlacement(id)
 end
 
--- live, not saved (the settings screen writes settings.xml)
-function VRMod:setHudPlacement(name, yaw, pitch)
-    local id = VRMod.HUD_PANEL[name]
-    if id == nil or self.api == nil or self.api.setHudPlacement == nil then
+-- live, not saved (saveHudLayout writes them all); scale nil keeps the panel's scale
+function VRMod:setHudPlacement(key, yaw, pitch, scale)
+    local id = self:getHudPartId(key)
+    if id == nil or self.api.setHudPlacement == nil then
         return false
     end
-    return self.api.setHudPlacement(id, yaw, pitch)
+    if scale == nil then
+        return self.api.setHudPlacement(id, yaw, pitch)
+    end
+    return self.api.setHudPlacement(id, yaw, pitch, scale)
 end
 
-function VRMod:reportHudRect(name, x0, y0, x1, y1)
-    if not VRMod.hudRectsActive or x1 <= x0 or y1 <= y0 then
+function VRMod:saveHudLayout()
+    return self.api ~= nil and self.api.saveHudLayout ~= nil and self.api.saveHudLayout() or false
+end
+
+function VRMod:resetHudLayout()
+    return self.api ~= nil and self.api.resetHudLayout ~= nil and self.api.resetHudLayout() or false
+end
+
+-- End of an attributed draw: its bounds to the bridge; passes the draw's results on.
+local function finishPart(part, ...)
+    hudParts.depth = 0
+    if bx1 > bx0 and by1 > by0 and part.id ~= false then
+        if part.id == nil then
+            part.id = VRMod:getHudPartId(part.key) or false
+        end
+        if part.id then
+            VRMod.api.setHudRect(part.id, bx0, by0, bx1 - bx0, by1 - by0)
+        end
+    end
+    if part.game and g_currentMission ~= nil and g_currentMission.hud ~= nil and g_currentMission.hud.isVisible then
+        hudParts.probeDraws = hudParts.probeDraws + 1
+        hudParts.probeHits = hudParts.probeHits + hits
+    end
+    return ...
+end
+
+-- pcall's results: an error leaves attribution (depth 0) and is rethrown unchanged
+local function drawDone(ok, ...)
+    if not ok then
+        hudParts.depth = 0
+        error((...), 0)
+    end
+    return ...
+end
+
+local function attributed(part, draw, obj, ...)
+    if not VRMod.hudRectsActive or hudParts.depth > 0 then
+        return draw(obj, ...)
+    end
+    hudParts.depth = 1
+    bx0, by0, bx1, by1, hits = huge, huge, -huge, -huge, 0
+    return finishPart(part, drawDone(pcall(draw, obj, ...)))
+end
+
+-- Wraps obj.draw (once per object) as part 'key'. game: a game display (for the self-check).
+-- dynamic: obj's own draw is looked up on its class at each call (HUDDisplay instances).
+local function wrapDraw(obj, key, game, dynamic)
+    if type(obj) ~= "table" or hudParts.wrapped[obj] ~= nil or type(obj.draw) ~= "function" or type(key) ~= "string" then
         return
     end
-    -- a few pixels of margin (outlines, glyph edges)
-    local px, py = 4 * (g_pixelSizeX or 1 / 1920), 4 * (g_pixelSizeY or 1 / 1080)
-    self.api.setHudRect(VRMod.HUD_PANEL[name], x0 - px, y0 - py, x1 - x0 + 2 * px, y1 - y0 + 2 * py)
-end
-
-local function appendDraw(obj, after)
-    if obj == nil or type(obj.draw) ~= "function" then
-        return
-    end
-    local draw = obj.draw
-    obj.draw = function(o, ...)
-        draw(o, ...)
-        if VRMod.hudRectsActive then
-            after(o)
+    local n = (hudParts.keyCount[key] or 0) + 1
+    hudParts.keyCount[key] = n
+    local part = {key = n > 1 and (key .. "#" .. n) or key, game = game}
+    hudParts.wrapped[obj] = part
+    local own = rawget(obj, "draw")
+    if dynamic and own == nil then
+        local base = obj.draw
+        obj.draw = function(o, ...)
+            local cls = getmetatable(o)
+            local draw = type(cls) == "table" and cls.draw or nil
+            if type(draw) ~= "function" and type(cls) == "table" and type(cls.__index) == "table" then
+                draw = cls.__index.draw
+            end
+            if type(draw) ~= "function" then
+                draw = base
+            end
+            return attributed(part, draw, o, ...)
+        end
+    else
+        local draw = obj.draw
+        obj.draw = function(o, ...)
+            return attributed(part, draw, o, ...)
         end
     end
 end
 
-local function numbers(...)
-    for i = 1, select("#", ...) do
-        if type(select(i, ...)) ~= "number" then
-            return false
+local function classKey(obj)
+    if ClassUtil ~= nil and ClassUtil.getClassNameByObject ~= nil then
+        local ok, name = pcall(ClassUtil.getClassNameByObject, obj)
+        if ok and type(name) == "string" and name ~= "" then
+            return name
         end
     end
-    return true
+    return nil
 end
 
--- The input help grows down from its anchor by a varying number of lines: its bottom is the lowest
--- line top its draw functions return (the help lines, extra texts, the vehicle schema, extensions).
-function VRMod:hookInputHelp(help)
-    local function lowest(y)
-        if type(y) == "number" and VRMod.helpMinY ~= nil and y < VRMod.helpMinY then
-            VRMod.helpMinY = y
-        end
-    end
-    for _, name in ipairs({"drawInputHelpElement", "drawExtraText", "drawVehicleSchema"}) do
-        local fn = help[name]
-        if type(fn) == "function" then
-            help[name] = function(o, ...)
-                local y, y2 = fn(o, ...)
-                lowest(y)
-                return y, y2
+-- HUDDisplay instances, as they are created (also ones a mod makes): wrapped once their class is
+-- known (the subclass's new has set the metatable before calling HUDDisplay.new)
+if HUDDisplay ~= nil and type(HUDDisplay.new) == "function" then
+    local new = HUDDisplay.new
+    HUDDisplay.new = function(...)
+        local obj = new(...)
+        -- (no bridge: MP client, dedicated server, bridge missing: nothing is wrapped)
+        if type(obj) == "table" and VRMod.api ~= nil then
+            local key = classKey(obj)
+            if key ~= nil then
+                wrapDraw(obj, key, true, true)
             end
         end
+        return obj
     end
-    -- the combo block (gamepad / mouse combos) is rendered by draw itself
-    local combo = help.comboBg
-    if combo ~= nil and type(combo.renderCustom) == "function" then
-        local renderCustom = combo.renderCustom
-        combo.renderCustom = function(ov, x, y, ...)
-            lowest(y)
-            return renderCustom(ov, x, y, ...)
-        end
-    end
-    local function wrapExtensions(list)
-        for _, ext in pairs(list or {}) do
-            if type(ext) == "table" and not ext.vrRectWrapped and type(ext.draw) == "function" then
-                ext.vrRectWrapped = true
-                local draw = ext.draw
-                ext.draw = function(e, ...)
-                    local y = draw(e, ...)
-                    lowest(y)
-                    return y
+end
+
+-- The mod a listener belongs to: the mod environment holding it (key: mod name + its name there)
+local function listenerKey(listener)
+    local G = realGlobals()
+    if g_modIsLoaded ~= nil then
+        for modName, _ in pairs(g_modIsLoaded) do
+            local env = rawget(G, modName)
+            if type(env) == "table" then
+                for k, v in pairs(env) do
+                    if v == listener and type(k) == "string" then
+                        return modName .. "." .. k
+                    end
                 end
             end
         end
     end
-    local draw = help.draw
-    help.draw = function(o, offsetX, offsetY, ...)
-        if not VRMod.hudRectsActive or o.lineBg == nil then
-            return draw(o, offsetX, offsetY, ...)
+    return classKey(listener)
+end
+
+-- Once per mission HUD, and when listeners are added: wraps the HUD's displays (those HUDDisplay.new
+-- did not catch, e.g. the minimap) and every mod's draw.
+function VRMod:hookHudParts()
+    if not self:installRenderWrappers() then
+        return
+    end
+    local hud = g_currentMission ~= nil and g_currentMission.hud or nil
+    if hud ~= nil and hudParts.hud ~= hud then
+        hudParts.hud = hud
+        -- (its displays only: not the controlled vehicle or player it also holds)
+        local function isDisplay(obj)
+            if type(obj.isa) ~= "function" then
+                return false
+            end
+            for _, cls in ipairs({HUDDisplay, HUDElement}) do
+                local ok, yes = pcall(obj.isa, obj, cls)
+                if ok and yes then
+                    return true
+                end
+            end
+            return false
         end
-        wrapExtensions(o.helpExtensions)
-        wrapExtensions(o.infoExtensions)
-        local x, top = o:getPosition()
-        x, top = x + (offsetX or 0), top + (offsetY or 0)
-        VRMod.helpMinY = top
-        draw(o, offsetX, offsetY, ...)
-        local bottom = VRMod.helpMinY
-        VRMod.helpMinY = nil
-        if bottom < top then
-            VRMod:reportHudRect("help", x, bottom, x + o.lineBg.width, top)
+        for name, obj in pairs(hud) do
+            if type(obj) == "table" and obj ~= hud and type(name) == "string" and hudParts.wrapped[obj] == nil and
+                type(obj.draw) == "function" and isDisplay(obj) then
+                wrapDraw(obj, classKey(obj) or ("hud." .. name), true, false)
+            end
+        end
+    end
+    local listeners = g_modEventListeners
+    -- (again when the list changes, and every few seconds: a listener may be replaced in place)
+    hudParts.listenerScan = (hudParts.listenerScan or 0) - 1
+    if type(listeners) == "table" and (#listeners ~= hudParts.listenerCount or hudParts.listenerScan <= 0) then
+        hudParts.listenerCount = #listeners
+        hudParts.listenerScan = 300
+        for _, listener in ipairs(listeners) do
+            if listener ~= VRMod and type(listener) == "table" and hudParts.wrapped[listener] == nil and
+                type(listener.draw) == "function" then
+                local key = listenerKey(listener)
+                if key ~= nil then
+                    wrapDraw(listener, key, false, false)
+                else
+                    hudParts.wrapped[listener] = false  -- no stable key: its drawing stays on the centre panel
+                end
+            end
         end
     end
 end
 
--- Once per HUD instance (a new one each mission).
-function VRMod:hookHudRects()
-    local hud = g_currentMission ~= nil and g_currentMission.hud or nil
-    if hud == nil or hud.vrRectsHooked or self.api.setHudRect == nil then
+-- Self-check, once: the game's displays must reach the wrapped functions. Luau can bind a script's
+-- global functions when it is loaded (in a sandboxed environment); asking for the global
+-- environment (getfenv) makes it look them up again. If that does not help either, the overlays
+-- are measured through Overlay.render (texts outside them stay on the centre panel).
+function VRMod:checkRenderHits()
+    if hudParts.probe >= 3 or hudParts.probeDraws < 300 then
         return
     end
-    hud.vrRectsHooked = true
-    if hud.inputHelp ~= nil and type(hud.inputHelp.draw) == "function" then
-        self:hookInputHelp(hud.inputHelp)
-    end
-    -- the speedometer box: its background parts, laid out by its draw
-    appendDraw(hud.speedMeter, function(o)
-        local bg, right = o.speedBg, o.speedBgRight
-        if o.vehicle ~= nil and o.isVehicleDrawSafe and bg ~= nil and right ~= nil and
-            numbers(bg.x, bg.y, bg.height, right.x, right.width) then
-            VRMod:reportHudRect("vehicle", bg.x, bg.y, right.x + right.width, bg.y + bg.height)
-        end
-    end)
-    -- weather, date, clock and money: one strip of backgrounds
-    appendDraw(hud.gameInfoDisplay, function(o)
-        local left, right = o.infoBgLeft, o.moneyBgRight
-        if left ~= nil and right ~= nil and numbers(left.x, right.x, right.y, right.width, right.height) then
-            VRMod:reportHudRect("info", left.x, right.y, right.x + right.width, right.y + right.height)
-        end
-    end)
-    -- the minimap (its background, or the map itself), with the map-size glyph; the large map
-    -- layouts stay on the centre panel
-    appendDraw(hud.ingameMap, function(o)
-        local l = o.layout
-        if not o.isVisible or l == nil then
-            return
-        end
-        local x, y, w, h
-        local bg = l.background
-        if bg ~= nil and numbers(bg.x, bg.y, bg.width, bg.height) and bg.width > 0 then
-            x, y, w, h = bg.x, bg.y, bg.width, bg.height
-        elseif l.getPosition ~= nil and l.getWidth ~= nil and l.getHeight ~= nil then
-            x, y = l:getPosition()
-            w, h = l:getWidth(), l:getHeight()
-        end
-        local mini = IngameMapState == nil or o.state == IngameMapState.MINIMAP_ROUND or o.state == IngameMapState.MINIMAP_SQUARE
-        if not mini or not numbers(x, y, w, h) or w <= 0 or h <= 0 or w > 0.45 or h > 0.6 then
-            return
-        end
-        local x1, y1 = x + w, y + h
-        -- the unread-messages badge (above the square map's background)
-        local badge = l.unreadMessagesBg
-        if badge ~= nil and numbers(badge.x, badge.y, badge.width, badge.height) and badge.width > 0 and badge.width < 0.2 then
-            x, y = math.min(x, badge.x), math.min(y, badge.y)
-            x1, y1 = math.max(x1, badge.x + badge.width), math.max(y1, badge.y + badge.height)
-        end
-        local glyph = o.toggleMapSizeGlyph
-        if glyph ~= nil and l.getShowsToggleAction ~= nil and l:getShowsToggleAction() and glyph.getPosition ~= nil and
-            glyph.getWidth ~= nil and glyph.getHeight ~= nil then
-            local gx, gy = glyph:getPosition()
-            local gw, gh = glyph:getWidth(), glyph:getHeight()
-            if numbers(gx, gy, gw, gh) and gw > 0 and gh > 0 and gw < 0.2 and gh < 0.2 then
-                x, y = math.min(x, gx), math.min(y, gy)
-                x1, y1 = math.max(x1, gx + gw), math.max(y1, gy + gh)
+    local draws, seen = hudParts.probeDraws, hudParts.probeHits
+    hudParts.probeDraws, hudParts.probeHits = 0, 0
+    if seen > 0 then
+        log("HUD parts: render calls seen (%d in %d display draws)", seen, draws)
+        hudParts.probe = 3
+    elseif hudParts.probe == 0 then
+        hudParts.probe = 1
+        log("HUD parts: no render calls seen in %d display draws; refreshing the global lookups", draws)
+        pcall(getfenv, 0)
+    else
+        hudParts.probe = 3
+        log("HUD parts: still no render calls seen; measuring overlays only (Overlay.render)")
+        if Overlay ~= nil then
+            for _, name in ipairs({"render", "draw"}) do
+                local fn = Overlay[name]
+                if type(fn) == "function" then
+                    Overlay[name] = function(ov, ...)
+                        if hudParts.depth > 0 and ov.visible and type(ov.x) == "number" and type(ov.width) == "number" then
+                            local x, y = ov.x + (ov.offsetX or 0), ov.y + (ov.offsetY or 0)
+                            extend(x, y, x + ov.width, y + (ov.height or 0))
+                        end
+                        return fn(ov, ...)
+                    end
+                end
+            end
+            local custom = Overlay.renderCustom
+            if type(custom) == "function" then
+                Overlay.renderCustom = function(ov, x, y, w, h, ...)
+                    if hudParts.depth > 0 then
+                        x = x or (ov.x or 0) + (ov.offsetX or 0)
+                        y = y or (ov.y or 0) + (ov.offsetY or 0)
+                        w, h = w or ov.width, h or ov.height
+                        if type(x) == "number" and type(y) == "number" and type(w) == "number" and type(h) == "number" then
+                            extend(x, y, x + w, y + h)
+                        end
+                    end
+                    return custom(ov, x, y, w, h, ...)
+                end
             end
         end
-        VRMod:reportHudRect("map", x, y, x1, y1)
-    end)
-    log("HUD split: element rectangles hooked")
+    end
+end
+
+-- A new mission's HUD numbers its displays' keys afresh (listeners keep theirs)
+function VRMod:resetHudPartKeys()
+    hudParts.keyCount = {}
+    hudParts.hud = nil
+    hudParts.listenerCount = nil
+    VRMod.hudRectsActive = false
+end
+
+-- Each update: whether parts are collected this frame (also resets a draw that errored)
+function VRMod:updateHudParts(active)
+    hudParts.depth = 0
+    VRMod.hudRectsActive = active
+    if active then
+        self:hookHudParts()
+        self:checkRenderHits()
+    end
 end
 
 function VRMod:restoreFrameLimiter()
@@ -364,6 +635,7 @@ function VRMod:restoreFrameLimiter()
 end
 
 function VRMod:deleteMap()
+    self:resetHudPartKeys()
     if self.api == nil then
         return
     end
@@ -1038,11 +1310,9 @@ function VRMod:update(dt)
         self:updatePlaneBlocker()
     end
     self:updateHud(running and self:isStereoAllowed())
-    -- the HUD element rectangles for the split HUD panels (only while the HUD is on its layer)
-    VRMod.hudRectsActive = running and self:isStereoAllowed() and self:hudOnLayer() and self.api.setHudRect ~= nil
-    if VRMod.hudRectsActive then
-        self:hookHudRects()
-    end
+    -- the HUD parts' rectangles for their own panels (only while the HUD is on its layer, split)
+    self:updateHudParts(running and self:isStereoAllowed() and self:hudOnLayer() and self.api.hudPart ~= nil and
+        self.api.setHudRect ~= nil and self.api.hudSplit ~= nil and self.api.hudSplit())
     self:updateOffset(dt)
 
     -- leaving stereo (menus, toggle): give the camera its normal projection back

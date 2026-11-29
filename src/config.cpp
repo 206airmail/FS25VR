@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -51,17 +52,6 @@ const Key kKeys[] = {
     {L"hudHeight", kFloat, &C.hudHeight, -10.0f, 10.0f, true, kLive},
     {L"hudSplit", kBool, &C.hudSplit, 0, 1, true, kLive},
     {L"curvedPanels", kBool, &C.curvedPanels, 0, 1, true, kLive},
-    // HUD panel placements (index = vr::HudPanel; HudPlacement finds them by these names)
-    {L"hudHelpYaw", kFloat, &C.hudPanelYaw[0], -90.0f, 90.0f, true, kLive},
-    {L"hudHelpPitch", kFloat, &C.hudPanelPitch[0], -90.0f, 90.0f, true, kLive},
-    {L"hudMapYaw", kFloat, &C.hudPanelYaw[1], -90.0f, 90.0f, true, kLive},
-    {L"hudMapPitch", kFloat, &C.hudPanelPitch[1], -90.0f, 90.0f, true, kLive},
-    {L"hudVehicleYaw", kFloat, &C.hudPanelYaw[2], -90.0f, 90.0f, true, kLive},
-    {L"hudVehiclePitch", kFloat, &C.hudPanelPitch[2], -90.0f, 90.0f, true, kLive},
-    {L"hudInfoYaw", kFloat, &C.hudPanelYaw[3], -90.0f, 90.0f, true, kLive},
-    {L"hudInfoPitch", kFloat, &C.hudPanelPitch[3], -90.0f, 90.0f, true, kLive},
-    {L"hudCentreYaw", kFloat, &C.hudPanelYaw[4], -90.0f, 90.0f, true, kLive},
-    {L"hudCentrePitch", kFloat, &C.hudPanelPitch[4], -90.0f, 90.0f, true, kLive},
     {L"fitWindow", kBool, &C.fitWindow, 0, 1, true},
     {L"syncEyes", kBool, &C.syncEyes, 0, 1, true},
     {L"syncPhase", kParity, &C.syncPhase, 0, 1, true, kLive | vr::kLiveView},
@@ -84,6 +74,18 @@ const Key kKeys[] = {
     {L"deferPatches", kBool, &C.deferPatches, 0, 1, false},
     {L"debugLog", kBool, &C.debugLog, 0, 1, false},
 };
+
+// Keys of older versions that are gone (no effect now): skipped without a warning. The four fixed
+// HUD panels' placements (#22) became per-part placements in hudLayout.xml (#24).
+const wchar_t* const kRetired[] = {L"hudHelpYaw", L"hudHelpPitch", L"hudMapYaw", L"hudMapPitch", L"hudVehicleYaw",
+                                   L"hudVehiclePitch", L"hudInfoYaw", L"hudInfoPitch", L"hudCentreYaw", L"hudCentrePitch"};
+
+bool Retired(const std::wstring& name)
+{
+    for (const wchar_t* r : kRetired)
+        if (_wcsicmp(r, name.c_str()) == 0) return true;
+    return false;
+}
 
 std::wstring Trim(std::wstring s)
 {
@@ -388,6 +390,7 @@ void LoadConfig()
             int applied = 0;
             for (auto& [name, value] : entries) {
                 const Key* k = Find(name);
+                if (!k && Retired(name)) continue;
                 if (!k || !k->player) {
                     Log("config: settings.xml: %ls '%ls' ignored", k ? L"not a player setting (set it in fs25vr.ini):" : L"unknown key", name.c_str());
                     continue;
@@ -478,40 +481,107 @@ bool ApplySetting(int id, double value)
     return true;
 }
 
-// the key ids of a HUD panel's yaw and pitch (by the pointers, so the table order is free)
-bool HudPlacementIds(int panel, int& yawId, int& pitchId)
-{
-    yawId = pitchId = -1;
-    if (panel < 0 || panel >= (int)std::size(C.hudPanelYaw)) return false;
-    for (int i = 0; i < (int)std::size(kKeys); i++) {
-        if (kKeys[i].ptr == &C.hudPanelYaw[panel]) yawId = i;
-        if (kKeys[i].ptr == &C.hudPanelPitch[panel]) pitchId = i;
-    }
-    return yawId >= 0 && pitchId >= 0;
-}
-
-bool HudPlacement(int panel, float& yaw, float& pitch)
-{
-    int y, p;
-    if (!HudPlacementIds(panel, y, p)) return false;
-    yaw = C.hudPanelYaw[panel];
-    pitch = C.hudPanelPitch[panel];
-    return true;
-}
-
-bool SetHudPlacement(int panel, float yaw, float pitch)
-{
-    int y, p;
-    // both checked first: never only one applied for a bad value
-    return HudPlacementIds(panel, y, p) && std::isfinite(yaw) && std::isfinite(pitch) && ApplySetting(y, yaw) &&
-           ApplySetting(p, pitch);
-}
-
 void DeriveWidths()
 {
     constexpr float kRad = 3.14159265f / 180.0f;
     C.menuWidth = 2.0f * C.menuDistance * tanf(C.menuSize * 0.5f * kRad);
     C.hudWidth = 2.0f * C.hudDistance * tanf(C.hudSize * 0.5f * kRad);
+}
+
+namespace {
+
+std::wstring HudLayoutPath()
+{
+    return g_profileDir.empty() ? L"" : g_profileDir + L"modSettings\\FS25_VR\\hudLayout.xml";
+}
+
+std::string XmlEscape(const std::string& v)
+{
+    std::string o;
+    for (char c : v) {
+        switch (c) {
+        case '&': o += "&amp;"; break;
+        case '<': o += "&lt;"; break;
+        case '>': o += "&gt;"; break;
+        case '"': o += "&quot;"; break;
+        case '\'': o += "&apos;"; break;
+        default: o += c;
+        }
+    }
+    return o;
+}
+
+std::string XmlUnescape(std::string v)
+{
+    static const char* const kEnt[][2] = {{"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""}, {"&apos;", "'"}, {"&amp;", "&"}};
+    for (const auto& e : kEnt)
+        for (size_t p = 0; (p = v.find(e[0], p)) != std::string::npos; p += strlen(e[1])) v.replace(p, strlen(e[0]), e[1]);
+    return v;
+}
+
+} // namespace
+
+// <panel key="..." yaw="..." pitch="..." scale="..."/> entries (an entry with a value that is not a
+// finite number is skipped)
+bool LoadHudLayout(std::vector<HudLayoutEntry>& out)
+{
+    const std::wstring path = HudLayoutPath();
+    FILE* f = path.empty() ? nullptr : _wfopen(path.c_str(), L"rb");
+    if (!f) return false;
+    std::string text;
+    char chunk[4096];
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) text.append(chunk, n);
+    fclose(f);
+    for (size_t p = 0; (p = text.find("<panel", p)) != std::string::npos;) {
+        size_t e = text.find('>', p);
+        if (e == std::string::npos) break;
+        std::string tag = text.substr(p, e - p);
+        for (char& c : tag)
+            if (c == '\t' || c == '\r' || c == '\n') c = ' ';
+        p = e;
+        HudLayoutEntry entry;
+        entry.key = XmlUnescape(Attr(tag, "key"));
+        const std::string yaw = Attr(tag, "yaw"), pitch = Attr(tag, "pitch"), scale = Attr(tag, "scale");
+        entry.yaw = yaw.empty() ? 0.0f : (float)atof(yaw.c_str());
+        entry.pitch = pitch.empty() ? 0.0f : (float)atof(pitch.c_str());
+        entry.scale = scale.empty() ? 1.0f : (float)atof(scale.c_str());
+        if (entry.key.empty() || !std::isfinite(entry.yaw) || !std::isfinite(entry.pitch) || !std::isfinite(entry.scale)) continue;
+        // a key twice (hand-edited): the first entry wins, as SetHudPlacement updates the first
+        bool dup = false;
+        for (const HudLayoutEntry& o : out) dup = dup || o.key == entry.key;
+        if (dup) continue;
+        out.push_back(entry);
+    }
+    return true;
+}
+
+bool WriteHudLayout(const std::vector<HudLayoutEntry>& entries)
+{
+    const std::wstring path = HudLayoutPath();
+    if (path.empty()) return false;
+    CreateDirectoryW((g_profileDir + L"modSettings").c_str(), nullptr);
+    CreateDirectoryW((g_profileDir + L"modSettings\\FS25_VR").c_str(), nullptr);
+    std::wstring tmp = path + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+    FILE* f = _wfopen(tmp.c_str(), L"wb");
+    if (!f) return false;
+    bool ok = fputs("<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"no\" ?>\r\n"
+                    "<!-- fs25vr HUD layout: each HUD part's panel, turned yaw / pitch degrees (right / up) around you\r\n"
+                    "     from its spot on the flat HUD, and its scale. Written by the bridge; the settings screen's\r\n"
+                    "     'Reset HUD layout' puts every panel back. -->\r\n"
+                    "<hudLayout version=\"1\">\r\n", f) >= 0;
+    for (const HudLayoutEntry& e : entries)
+        ok = ok && fprintf(f, "    <panel key=\"%s\" yaw=\"%.2f\" pitch=\"%.2f\" scale=\"%.3f\" />\r\n", XmlEscape(e.key).c_str(),
+                           e.yaw, e.pitch, e.scale) > 0;
+    ok = ok && fputs("</hudLayout>\r\n", f) >= 0 && fflush(f) == 0 && !ferror(f);
+    ok = (fclose(f) == 0) && ok;  // a half-written file is deleted below, never moved into place
+    ok = ok && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+    if (!ok) {
+        DWORD err = GetLastError();
+        DeleteFileW(tmp.c_str());
+        SetLastError(err);
+    }
+    return ok;
 }
 
 const std::string& SettingsPath()

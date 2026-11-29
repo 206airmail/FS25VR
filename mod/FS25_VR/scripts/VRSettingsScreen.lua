@@ -39,16 +39,6 @@ VRSettingsScreen.SETTINGS = {
     {key = "hudSize", kind = "float", def = 60.5, lo = 10, hi = 120, from = 20, to = 100, step = 5, dec = 0, unit = "°"},
     {key = "hudHeight", kind = "float", def = -0.1, lo = -10, hi = 10, from = -1.0, to = 1.0, step = 0.05, dec = 2, unit = " m"},
     {key = "hudSplit", kind = "bool", def = 1},
-    {key = "hudHelpYaw", kind = "float", def = 0, lo = -90, hi = 90, from = -60, to = 60, step = 2, dec = 0, unit = "°"},
-    {key = "hudHelpPitch", kind = "float", def = 0, lo = -90, hi = 90, from = -60, to = 60, step = 2, dec = 0, unit = "°"},
-    {key = "hudMapYaw", kind = "float", def = 0, lo = -90, hi = 90, from = -60, to = 60, step = 2, dec = 0, unit = "°"},
-    {key = "hudMapPitch", kind = "float", def = 0, lo = -90, hi = 90, from = -60, to = 60, step = 2, dec = 0, unit = "°"},
-    {key = "hudVehicleYaw", kind = "float", def = 0, lo = -90, hi = 90, from = -60, to = 60, step = 2, dec = 0, unit = "°"},
-    {key = "hudVehiclePitch", kind = "float", def = 0, lo = -90, hi = 90, from = -60, to = 60, step = 2, dec = 0, unit = "°"},
-    {key = "hudInfoYaw", kind = "float", def = 0, lo = -90, hi = 90, from = -60, to = 60, step = 2, dec = 0, unit = "°"},
-    {key = "hudInfoPitch", kind = "float", def = 0, lo = -90, hi = 90, from = -60, to = 60, step = 2, dec = 0, unit = "°"},
-    {key = "hudCentreYaw", kind = "float", def = 0, lo = -90, hi = 90, from = -60, to = 60, step = 2, dec = 0, unit = "°"},
-    {key = "hudCentrePitch", kind = "float", def = 0, lo = -90, hi = 90, from = -60, to = 60, step = 2, dec = 0, unit = "°"},
     {key = "fitWindow", kind = "bool", def = 1},
     {key = "syncEyes", kind = "bool", def = 1},
     {key = "syncPhase", kind = "parity", def = 0, values = {0, 1}, names = {"phase0", "phase1"}},
@@ -86,6 +76,10 @@ VRSettingsScreen.TEXTS = {
         tipRestart = "Needs a restart of the game.",
         unsaved = "Unsaved changes",
         resetDone = "Defaults filled in (not saved yet)",
+        resetHud = "Reset HUD layout",
+        resetHudText = "Put every HUD panel back to its place in the flat HUD, at its normal size?",
+        resetHudDone = "HUD layout reset",
+        resetHudFailed = "Could not reset the HUD layout (see log)",
         saveFailed = "Could not save settings.xml (see log)",
         readFailed = "settings.xml could not be read: not saving over it. Fix or delete the file.",
         discardTitle = "VR settings",
@@ -125,27 +119,7 @@ VRSettingsScreen.TEXTS = {
         label_hudHeight = "HUD height",
         tip_hudHeight = "Height of the HUD panel; negative is below eye level. Default -0.10 m.",
         label_hudSplit = "Split HUD panels",
-        tip_hudSplit = "On (default): the input help, minimap, vehicle box and clock strip each get their own panel, which you can place below; everything else stays on the centre panel. Off: one HUD panel.",
-        label_hudHelpYaw = "HUD input help: right",
-        tip_hudHelpYaw = "Turns the input help panel around you, to the right (negative: left), from where it sits in the flat HUD. It keeps its size and distance. Default 0°.",
-        label_hudHelpPitch = "HUD input help: up",
-        tip_hudHelpPitch = "Turns the input help panel around you, up (negative: down), from where it sits in the flat HUD. It keeps its size and distance. Default 0°.",
-        label_hudMapYaw = "HUD minimap: right",
-        tip_hudMapYaw = "Turns the minimap panel around you, to the right (negative: left), from where it sits in the flat HUD. It keeps its size and distance. Default 0°.",
-        label_hudMapPitch = "HUD minimap: up",
-        tip_hudMapPitch = "Turns the minimap panel around you, up (negative: down), from where it sits in the flat HUD. It keeps its size and distance. Default 0°.",
-        label_hudVehicleYaw = "HUD vehicle box: right",
-        tip_hudVehicleYaw = "Turns the vehicle box panel around you, to the right (negative: left), from where it sits in the flat HUD. It keeps its size and distance. Default 0°.",
-        label_hudVehiclePitch = "HUD vehicle box: up",
-        tip_hudVehiclePitch = "Turns the vehicle box panel around you, up (negative: down), from where it sits in the flat HUD. It keeps its size and distance. Default 0°.",
-        label_hudInfoYaw = "HUD clock strip: right",
-        tip_hudInfoYaw = "Turns the clock strip panel around you, to the right (negative: left), from where it sits in the flat HUD. It keeps its size and distance. Default 0°.",
-        label_hudInfoPitch = "HUD clock strip: up",
-        tip_hudInfoPitch = "Turns the clock strip panel around you, up (negative: down), from where it sits in the flat HUD. It keeps its size and distance. Default 0°.",
-        label_hudCentreYaw = "HUD centre panel: right",
-        tip_hudCentreYaw = "Turns the centre panel panel around you, to the right (negative: left), from where it sits in the flat HUD. It keeps its size and distance. Default 0°.",
-        label_hudCentrePitch = "HUD centre panel: up",
-        tip_hudCentrePitch = "Turns the centre panel panel around you, up (negative: down), from where it sits in the flat HUD. It keeps its size and distance. Default 0°.",
+        tip_hudSplit = "On (default): each part of the HUD (input help, minimap, vehicle box, clock, notifications, and the HUD of other mods) gets its own panel; everything else stays on the centre panel. Off: one HUD panel.",
         label_displayPlanes = "Display mode",
         tip_displayPlanes = "Alternating eyes (default): one eye per game frame. Both eyes in one frame: each eye at the full frame rate; set the game resolution to two eye widths side by side, FSR, XeSS and frame generation off. Debug modes 1-3 are for testing only.",
         label_dlssStereo = "DLSS with both eyes",
@@ -180,6 +154,10 @@ VRSettingsScreen.TEXTS = {
         tipRestart = "Gilt erst nach einem Neustart des Spiels.",
         unsaved = "Ungespeicherte Änderungen",
         resetDone = "Standardwerte eingetragen (noch nicht gespeichert)",
+        resetHud = "HUD-Anordnung zurücksetzen",
+        resetHudText = "Alle HUD-Flächen an ihren Platz im flachen HUD und auf ihre normale Größe zurücksetzen?",
+        resetHudDone = "HUD-Anordnung zurückgesetzt",
+        resetHudFailed = "HUD-Anordnung konnte nicht zurückgesetzt werden (siehe Log)",
         saveFailed = "settings.xml konnte nicht gespeichert werden (siehe Log)",
         readFailed = "settings.xml ist nicht lesbar: wird nicht überschrieben. Datei reparieren oder löschen.",
         discardTitle = "VR-Einstellungen",
@@ -209,16 +187,6 @@ VRSettingsScreen.TEXTS = {
         tip_hudSize = "Wie groß die HUD-Fläche wirkt: der Winkel, den sie in deinem Blickfeld einnimmt (die Höhe folgt dem Seitenverhältnis des Spielfensters). Der Abstand ändert nur, wie weit weg sie steht. Standard 60,5°.",
         label_hudHeight = "HUD-Höhe",
         label_hudSplit = "HUD-Flächen aufteilen",
-        label_hudHelpYaw = "HUD Eingabehilfe: rechts",
-        label_hudHelpPitch = "HUD Eingabehilfe: oben",
-        label_hudMapYaw = "HUD Minikarte: rechts",
-        label_hudMapPitch = "HUD Minikarte: oben",
-        label_hudVehicleYaw = "HUD Fahrzeuganzeige: rechts",
-        label_hudVehiclePitch = "HUD Fahrzeuganzeige: oben",
-        label_hudInfoYaw = "HUD Uhrzeitleiste: rechts",
-        label_hudInfoPitch = "HUD Uhrzeitleiste: oben",
-        label_hudCentreYaw = "HUD Mittelfläche: rechts",
-        label_hudCentrePitch = "HUD Mittelfläche: oben",
         label_displayPlanes = "Darstellungsmodus",
         label_dlssStereo = "DLSS mit beiden Augen",
         label_frameLock = "Bildtakt-Kopplung",
@@ -394,6 +362,14 @@ function VRSettingsScreen:applyTexts()
     end
     if self.buttonBack ~= nil then
         self.buttonBack:setText(text("back"))
+    end
+    if self.buttonResetHud ~= nil then
+        self.buttonResetHud:setText(text("resetHud"))
+        -- (an older bridge has no HUD layout)
+        local api = self.api
+        if self.buttonResetHud.setVisible ~= nil then
+            self.buttonResetHud:setVisible(api ~= nil and api.resetHudLayout ~= nil)
+        end
     end
     if self.buttonBox ~= nil then
         self.buttonBox:invalidateLayout()
@@ -721,6 +697,23 @@ function VRSettingsScreen:onClickReset()
     end
     self:refreshOptions()
     self:setStatus(self:isDirty() and text("resetDone") or "")
+end
+
+-- The HUD panels' placements (hudLayout.xml, kept by the bridge; moved with the controllers): all
+-- back to the flat HUD layout, at once (not part of Save)
+function VRSettingsScreen:onClickResetHud()
+    if self.api == nil or self.api.resetHudLayout == nil then
+        return
+    end
+    YesNoDialog.show(self.onResetHudAnswer, self, text("resetHudText"), text("discardTitle"))
+end
+
+function VRSettingsScreen:onResetHudAnswer(yes)
+    if not yes then
+        return
+    end
+    local ok, done = pcall(self.api.resetHudLayout)
+    self:setStatus(ok and done and text("resetHudDone") or text("resetHudFailed"))
 end
 
 function VRSettingsScreen:onClickBack()

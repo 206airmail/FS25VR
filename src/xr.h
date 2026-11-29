@@ -3,6 +3,7 @@
 #include <dxgi1_4.h>
 #include <cstdint>
 #include <functional>
+#include <string>
 
 // What the Lua camera code needs to render one eye.
 struct EyeView {
@@ -56,13 +57,27 @@ bool StereoPlanesWanted();
 bool CaptureHud(ID3D12Resource* overlay, uint32_t state);
 // Whether CaptureHud can take the HUD at all now (ini, async, presentLag 0, no latency calibration).
 bool HudCaptureAllowed();
-// HUD split (hudSplit=1): the elements that get their own panel; the rest of the overlay is on the
-// centre panel. Their placements: Config::hudPanelYaw/Pitch, HudPlacement (config.h).
-enum HudPanel { kHudHelp = 0, kHudMap, kHudVehicle, kHudInfo, kHudCentre, kHudPanels };
-// Main thread (the Lua mod, while the HUD draws): where element (kHudHelp..kHudInfo) was drawn this
-// frame, in the game's screen coordinates (0..1, origin bottom left). CaptureHud hands this frame's
-// rectangles on with its overlay and clears them: an element not reported has no panel then.
-void SetHudElementRect(int element, float x, float y, float w, float h);
+// HUD split (hudSplit=1): HUD parts found by the Lua mod (each HUD display, each mod's draw) get
+// their own panels; everything else stays on the centre panel. A part is known by a stable key
+// (class or mod name) and an id for this run. Part 0 is the centre panel ("centre").
+// Main thread (Lua). Each part's placement: yaw / pitch (degrees right / up, turned around you at
+// hudDistance from where it is on the flat HUD) and scale (1 = as on the flat HUD); saved per key
+// in modSettings\FS25_VR\hudLayout.xml. This is the move / resize API (controllers, #14, drive it).
+constexpr int kHudCentrePart = 0;
+constexpr int kMaxHudPartKeys = 64;  // ids for this run (more keys: no own panel)
+// the id of the part with this key (registered on first use, its saved placement loaded); -1 if full
+int HudPartId(const std::string& key);
+// Main thread (the Lua mod, while a part draws): where part 'id' (> 0) drew this frame, in the
+// game's screen coordinates (0..1, origin bottom left); several calls in a frame add up. CaptureHud
+// turns the reports into this frame's panels (padded, held, merged where they overlap, limited to
+// the layers the runtime allows); a part not reported for a while has no panel then.
+void SetHudElementRect(int id, float x, float y, float w, float h);
+bool HudPlacement(int id, float& yaw, float& pitch, float& scale);
+// live (clamped: yaw -180..180, pitch -90..90, scale 0.2..5); saved by SaveHudLayout
+bool SetHudPlacement(int id, float yaw, float pitch, float scale);
+bool SaveHudLayout();
+// every part back to its spot on the flat HUD (and saved)
+bool ResetHudLayout();
 
 // Render thread (called from the swap chain hooks).
 void OnSwapChainCreated(ID3D12CommandQueue* queue, IDXGISwapChain* swap);

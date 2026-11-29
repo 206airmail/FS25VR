@@ -8,6 +8,7 @@
 
 #include <windows.h>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
@@ -182,35 +183,88 @@ int L_hudLayer(lua_State* L)
     return 1;
 }
 
-// vr.setHudRect(element, x, y, w, h): where a HUD element (vr::HudPanel 0-3) is drawn this frame,
-// in screen coordinates (origin bottom left); called while the HUD draws (vr::SetHudElementRect)
+// A part id argument: an integer >= 0
+bool ArgPartId(lua_State* L, int idx, int& id)
+{
+    double v;
+    if (!ArgNumber(L, idx, v) || !(v >= 0 && v < (double)vr::kMaxHudPartKeys) || v != (double)(int)v) return false;
+    id = (int)v;
+    return true;
+}
+
+// vr.hudPart(byte, byte, ...) -> id: the HUD part with this key (its bytes: the bridge cannot read a
+// Lua string argument; string.byte(key, 1, -1)), registered on first use; nothing if no id is left
+int L_hudPart(lua_State* L)
+{
+    std::string key;
+    const int n = GetTop(L);
+    for (int i = 1; i <= n && i <= 96; i++) {
+        double b;
+        if (!ArgNumber(L, i, b) || !(b >= 1 && b <= 255) || b != (double)(int)b) return 0;
+        key += (char)(unsigned char)(int)b;
+    }
+    const int id = vr::HudPartId(key);
+    if (id < 0) return 0;
+    PushNumber(L, id);
+    return 1;
+}
+
+// vr.setHudRect(part, x, y, w, h): where a HUD part (vr.hudPart, not 0) drew this frame, in screen
+// coordinates (origin bottom left); called while it draws (vr::SetHudElementRect)
 int L_setHudRect(lua_State* L)
 {
-    double id, x, y, w, h;
-    if (ArgNumber(L, 1, id) && ArgNumber(L, 2, x) && ArgNumber(L, 3, y) && ArgNumber(L, 4, w) && ArgNumber(L, 5, h) &&
-        id >= 0 && id < (double)vr::kHudPanels && id == (double)(int)id)
-        vr::SetHudElementRect((int)id, (float)x, (float)y, (float)w, (float)h);
+    int id;
+    double x, y, w, h;
+    if (ArgPartId(L, 1, id) && ArgNumber(L, 2, x) && ArgNumber(L, 3, y) && ArgNumber(L, 4, w) && ArgNumber(L, 5, h))
+        vr::SetHudElementRect(id, (float)x, (float)y, (float)w, (float)h);
     return 0;
 }
 
-// vr.hudPlacement(panel) -> yaw, pitch (degrees right / up from its flat-HUD spot), or nothing
+// vr.hudPlacement(part) -> yaw, pitch (degrees right / up from its flat-HUD spot), scale; or nothing
 int L_hudPlacement(lua_State* L)
 {
-    double id;
-    float yaw, pitch;
-    if (!ArgNumber(L, 1, id) || !(id >= 0 && id < (double)vr::kHudPanels) || id != (double)(int)id || !HudPlacement((int)id, yaw, pitch)) return 0;
+    int id;
+    float yaw, pitch, scale;
+    if (!ArgPartId(L, 1, id) || !vr::HudPlacement(id, yaw, pitch, scale)) return 0;
     PushNumber(L, yaw);
     PushNumber(L, pitch);
-    return 2;
+    PushNumber(L, scale);
+    return 3;
 }
 
-// vr.setHudPlacement(panel, yaw, pitch) -> ok: live, not saved (the settings screen saves)
+// vr.setHudPlacement(part, yaw, pitch[, scale]) -> ok: live, not saved; no scale: kept (vr.saveHudLayout)
 int L_setHudPlacement(lua_State* L)
 {
-    double id, yaw, pitch;
-    PushBool(L, ArgNumber(L, 1, id) && ArgNumber(L, 2, yaw) && ArgNumber(L, 3, pitch) && id >= 0 && id < (double)vr::kHudPanels &&
-                    id == (double)(int)id &&
-                    SetHudPlacement((int)id, (float)yaw, (float)pitch));
+    int id;
+    double yaw, pitch, scale = 1.0;
+    float cy, cp, cs;
+    bool args = ArgPartId(L, 1, id) && ArgNumber(L, 2, yaw) && ArgNumber(L, 3, pitch);
+    if (args && GetTop(L) >= 4)
+        args = ArgNumber(L, 4, scale);
+    else if (args && vr::HudPlacement(id, cy, cp, cs))
+        scale = cs;  // no scale given: the panel keeps its own
+    PushBool(L, args && vr::SetHudPlacement(id, (float)yaw, (float)pitch, (float)scale));
+    return 1;
+}
+
+// vr.saveHudLayout() -> ok: every part's placement to hudLayout.xml
+int L_saveHudLayout(lua_State* L)
+{
+    PushBool(L, vr::SaveHudLayout());
+    return 1;
+}
+
+// vr.resetHudLayout() -> ok: every part back to its flat-HUD spot, saved
+int L_resetHudLayout(lua_State* L)
+{
+    PushBool(L, vr::ResetHudLayout());
+    return 1;
+}
+
+// vr.hudSplit(): the HUD parts get their own panels (hudSplit, live)
+int L_hudSplit(lua_State* L)
+{
+    PushBool(L, g_config.hudSplit);
     return 1;
 }
 
@@ -302,9 +356,13 @@ int Hook_setStereoRendering(lua_State* L)
         {"commitView", L_commitView},
         {"setStereoBlocked", L_setStereoBlocked},
         {"hudLayer", L_hudLayer},
+        {"hudPart", L_hudPart},
         {"setHudRect", L_setHudRect},
         {"hudPlacement", L_hudPlacement},
         {"setHudPlacement", L_setHudPlacement},
+        {"saveHudLayout", L_saveHudLayout},
+        {"resetHudLayout", L_resetHudLayout},
+        {"hudSplit", L_hudSplit},
         {"settingsPath", L_settingsPath},
         {"startSettings", L_startSettings},
         {"settingIds", L_settingIds},
