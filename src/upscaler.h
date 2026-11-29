@@ -12,5 +12,7 @@
 // Same two-phase install as InstallDisplayPlanes. Safe to call repeatedly.
 bool InstallUpscalerHooks(bool final);
 
+// The upscaler dispatcher (hooked with two-plane DLSS) ran in the last second: DLSS is upscaling.
+bool UpscalerDispatchedRecently();
 // The dlssStereo mode in effect (0 when off or when the engine code was not found).
 int DlssStereoActive();

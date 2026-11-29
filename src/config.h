@@ -46,6 +46,13 @@ struct Config {
                                     // 4 = headset: both eyes in one frame (falls back to alternating eyes)
     int   dlssStereo      = 2;      // displayPlanes=4 with DLSS/DLAA: 0 = DLSS blocks two-plane mode (eyes alternate), 1 = test: allowed,
                                     // engine unchanged (eyes share one DLSS history), 2 = each eye its own DLSS viewport (see upscaler.h)
+    // foveated rendering (foveation.h): 0 = off (nothing hooked), 1 = fixed (each eye's projection
+    // centre), 2 = eye-tracked (XR_EXT_eye_gaze_interaction; fixed while the gaze is not tracked)
+    int   foveation       = 0;
+    float foveationInner  = 0.6f;   // full-rate radius, in half eye-image heights from the centre
+    float foveationOuter  = 1.0f;   // the middle ring ends here; beyond it the outer rate
+    int   foveationRate   = 1;      // 1 = middle 2x1, outer 2x2; 2 = middle 2x2, outer 4x4 (2x2 if the GPU lacks 4x4)
+    bool  foveationDepthOnly = true;  // fs25vr.ini: depth-only passes (a depth prepass) at a scene size get the same rates (0: full rate, as before)
     int   frameLock       = -1;     // displayPlanes=4: game frame every N headset frames, phase-locked (-1 = auto N, 0 = off, 1..6 = fixed N)
     float debugEyeCant    = 0;      // debug (displayPlanes=4): turn each eye outward by this many degrees, rendered and submitted
     bool  deferPatches    = false;  // debug: skip the load-time engine scan (simulates a DRM-wrapped exe)

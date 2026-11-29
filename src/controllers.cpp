@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstring>
 #include <iterator>
+#include <mutex>
 #include <vector>
 
 namespace {
@@ -91,6 +92,9 @@ struct Hand {
 
 struct Input {
     bool        enabled = false;  // attached and syncing
+    bool        gazeOn = false;   // the eye gaze action (foveation=2) attached and syncing
+    XrAction    gaze = XR_NULL_HANDLE;
+    XrSpace     gazeSpace = XR_NULL_HANDLE;
     XrInstance  instance = XR_NULL_HANDLE;
     XrSession   session = XR_NULL_HANDLE;
     XrActionSet set = XR_NULL_HANDLE;
@@ -126,6 +130,21 @@ struct Input {
     bool        grabBroke = false;  // the ray left the dead zone around the grab spot
     unsigned    warps = 0;          // GameCursorWarps() last frame
 } I;
+
+// the latest gaze (head axes), for foveation on the game thread
+std::mutex g_gazeMtx;
+bool       g_gazeValid = false;
+float      g_gazeDir[3] = {0, 0, -1};
+ULONGLONG  g_gazeTick = 0;
+
+void SetGaze(bool valid, const float* dir = nullptr)
+{
+    std::lock_guard<std::mutex> lock(g_gazeMtx);
+    g_gazeValid = valid;
+    if (!valid) return;
+    memcpy(g_gazeDir, dir, sizeof(g_gazeDir));
+    g_gazeTick = GetTickCount64();
+}
 
 // (atomics: the game thread's Watchdog reads them)
 std::atomic<unsigned>  g_buttons{0};   // bit 0 left, bit 1 right: a mouse button a controller holds
@@ -200,6 +219,16 @@ void Fail(const char* what, XrResult r)
     ReleaseButtons();
     EndGrab();
     for (Hand& h : I.hand) h.aimValid = h.gripValid = false;
+}
+
+// an eye gaze failure: logged once, no gaze for the rest of the session (fixed foveation)
+void GazeFail(const char* what, XrResult r)
+{
+    char b[XR_MAX_RESULT_STRING_SIZE] = "?";
+    if (I.instance) xrResultToString(I.instance, r, b);
+    Log("eye gaze: %s failed (%s); eye-tracked foveation uses fixed foveation for this session", what, b);
+    I.gazeOn = false;
+    SetGaze(false);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -880,46 +909,21 @@ bool AnythingToDraw()
     return false;
 }
 
-} // namespace
-
-namespace ctl {
-
-void InitSession(XrInstance instance, XrSession session, bool async)
+// The controllers' actions and their suggested bindings; false (logged, controllers off) on failure.
+bool CreateControllerActions(XrPath hands[2], int& ok)
 {
-    ShutdownSession();
-    I.instance = instance;
-    I.session = session;
-    if (!g_config.controllers) {
-        Log("controllers: off (controllers=0)");
-        return;
-    }
-    if (!async) {
-        Log("controllers: off (they need asyncSubmit=1)");
-        return;
-    }
-    XrPath hands[2];
-    XrResult r = xrStringToPath(instance, "/user/hand/left", &hands[0]);
-    if (XR_SUCCEEDED(r)) r = xrStringToPath(instance, "/user/hand/right", &hands[1]);
-    if (XR_FAILED(r)) return Fail("xrStringToPath", r);
+    XrResult r = xrStringToPath(I.instance, "/user/hand/left", &hands[0]);
+    if (XR_SUCCEEDED(r)) r = xrStringToPath(I.instance, "/user/hand/right", &hands[1]);
+    if (XR_FAILED(r)) return Fail("xrStringToPath", r), false;
     I.hand[0].path = hands[0];
     I.hand[1].path = hands[1];
-
-    XrActionSetCreateInfo si{XR_TYPE_ACTION_SET_CREATE_INFO};
-    strcpy(si.actionSetName, "fs25vr");
-    strcpy(si.localizedActionSetName, "FS25 VR");
-    si.priority = 0;
-    r = xrCreateActionSet(instance, &si, &I.set);
-    if (XR_FAILED(r)) {
-        I.set = XR_NULL_HANDLE;
-        return Fail("xrCreateActionSet", r);
-    }
     if (!CreateAction(I.aim, "aim", "Aim", XR_ACTION_TYPE_POSE_INPUT, hands) ||
         !CreateAction(I.grip, "grip", "Grip", XR_ACTION_TYPE_POSE_INPUT, hands) ||
         !CreateAction(I.select, "select", "Click", XR_ACTION_TYPE_BOOLEAN_INPUT, hands) ||
         !CreateAction(I.squeeze, "squeeze", "Right click / move HUD", XR_ACTION_TYPE_BOOLEAN_INPUT, hands) ||
         !CreateAction(I.stick, "thumbstick", "Resize HUD", XR_ACTION_TYPE_VECTOR2F_INPUT, hands) ||
         !CreateAction(I.menu, "menu", "Back (Esc)", XR_ACTION_TYPE_BOOLEAN_INPUT, hands))
-        return;
+        return false;
 
     // core 1.0 profiles (paths as in the 1.0 spec's interaction profile list)
     constexpr int kBoth = 3, kLeft = 1, kRight = 2;
@@ -938,20 +942,46 @@ void InitSession(XrInstance instance, XrSession session, bool async)
     const Bind vive[] = {{&I.aim, "/input/aim/pose", kBoth},         {&I.grip, "/input/grip/pose", kBoth},
                          {&I.select, "/input/trigger/click", kBoth}, {&I.squeeze, "/input/squeeze/click", kBoth},
                          {&I.stick, "/input/trackpad", kBoth},       {&I.menu, "/input/menu/click", kBoth}};
-    int ok = 0;
+    ok = 0;
     ok += Suggest("/interaction_profiles/khr/simple_controller", simple, (int)std::size(simple));
     ok += Suggest("/interaction_profiles/microsoft/motion_controller", wmr, (int)std::size(wmr));
     ok += Suggest("/interaction_profiles/valve/index_controller", index, (int)std::size(index));
     ok += Suggest("/interaction_profiles/oculus/touch_controller", touch, (int)std::size(touch));
     ok += Suggest("/interaction_profiles/htc/vive_controller", vive, (int)std::size(vive));
-    if (!ok) return Fail("xrSuggestInteractionProfileBindings (every profile)", XR_ERROR_PATH_UNSUPPORTED);
+    if (!ok) return Fail("xrSuggestInteractionProfileBindings (every profile)", XR_ERROR_PATH_UNSUPPORTED), false;
+    return true;
+}
 
-    XrSessionActionSetsAttachInfo ai{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
-    ai.countActionSets = 1;
-    ai.actionSets = &I.set;
-    r = xrAttachSessionActionSets(session, &ai);
-    if (XR_FAILED(r)) return Fail("xrAttachSessionActionSets", r);
+// The eye gaze action (XR_EXT_eye_gaze_interaction) and its binding; false (logged) on failure.
+bool CreateGazeAction()
+{
+    XrActionCreateInfo ci{XR_TYPE_ACTION_CREATE_INFO};
+    strcpy(ci.actionName, "eye_gaze");
+    strcpy(ci.localizedActionName, "Eye gaze (foveated rendering)");
+    ci.actionType = XR_ACTION_TYPE_POSE_INPUT;
+    XrResult r = xrCreateAction(I.set, &ci, &I.gaze);
+    if (XR_FAILED(r)) {
+        I.gaze = XR_NULL_HANDLE;
+        return GazeFail("xrCreateAction (eye gaze)", r), false;
+    }
+    XrPath prof, path;
+    r = xrStringToPath(I.instance, "/interaction_profiles/ext/eye_gaze_interaction", &prof);
+    if (XR_SUCCEEDED(r)) r = xrStringToPath(I.instance, "/user/eyes_ext/input/gaze_ext/pose", &path);
+    if (XR_FAILED(r)) return GazeFail("xrStringToPath (eye gaze)", r), false;
+    XrActionSuggestedBinding bind{I.gaze, path};
+    XrInteractionProfileSuggestedBinding sb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+    sb.interactionProfile = prof;
+    sb.countSuggestedBindings = 1;
+    sb.suggestedBindings = &bind;
+    r = xrSuggestInteractionProfileBindings(I.instance, &sb);
+    if (XR_FAILED(r)) return GazeFail("xrSuggestInteractionProfileBindings (eye gaze)", r), false;
+    return true;
+}
 
+// The hands' aim and grip spaces (after the attach); false (logged, controllers off) on failure.
+bool CreateHandSpaces(XrSession session)
+{
+    XrResult r;
     for (Hand& h : I.hand) {
         XrActionSpaceCreateInfo sc{XR_TYPE_ACTION_SPACE_CREATE_INFO};
         sc.subactionPath = h.path;
@@ -960,19 +990,80 @@ void InitSession(XrInstance instance, XrSession session, bool async)
         r = xrCreateActionSpace(session, &sc, &h.aimSpace);
         if (XR_FAILED(r)) {
             h.aimSpace = XR_NULL_HANDLE;
-            return Fail("xrCreateActionSpace (aim)", r);
+            return Fail("xrCreateActionSpace (aim)", r), false;
         }
         sc.action = I.grip;
         r = xrCreateActionSpace(session, &sc, &h.gripSpace);
         if (XR_FAILED(r)) {
             h.gripSpace = XR_NULL_HANDLE;
-            return Fail("xrCreateActionSpace (grip)", r);
+            return Fail("xrCreateActionSpace (grip)", r), false;
         }
     }
-    I.enabled = true;
-    Log("controllers: action set 'fs25vr' created and attached (aim, grip, select, squeeze, thumbstick, menu; "
-        "bindings for %d of 5 controller types); drawn: %s",
-        ok, g_config.showControllers ? "yes" : "no (showControllers=0)");
+    return true;
+}
+
+} // namespace
+
+namespace ctl {
+
+void InitSession(XrInstance instance, XrSession session, bool async, bool eyeGaze)
+{
+    ShutdownSession();
+    I.instance = instance;
+    I.session = session;
+    const bool wantCtl = g_config.controllers && async, wantGaze = eyeGaze && async;
+    if (!g_config.controllers) Log("controllers: off (controllers=0)");
+    else if (!async) Log("controllers: off (they need asyncSubmit=1)");
+    if (eyeGaze && !async) Log("eye gaze: off (it needs asyncSubmit=1); eye-tracked foveation uses fixed foveation");
+    if (!wantCtl && !wantGaze) return;
+
+    // one action set for everything (controllers, eye gaze), attached once per session
+    XrActionSetCreateInfo si{XR_TYPE_ACTION_SET_CREATE_INFO};
+    strcpy(si.actionSetName, "fs25vr");
+    strcpy(si.localizedActionSetName, "FS25 VR");
+    si.priority = 0;
+    XrResult r = xrCreateActionSet(instance, &si, &I.set);
+    if (XR_FAILED(r)) {
+        I.set = XR_NULL_HANDLE;
+        if (wantGaze) GazeFail("xrCreateActionSet", r);
+        if (wantCtl) Fail("xrCreateActionSet", r);
+        return;
+    }
+    XrPath hands[2] = {XR_NULL_PATH, XR_NULL_PATH};
+    int ok = 0;
+    const bool ctlOk = wantCtl && CreateControllerActions(hands, ok);
+    const bool gazeOk = wantGaze && CreateGazeAction();
+    if (!ctlOk && !gazeOk) return;
+
+    XrSessionActionSetsAttachInfo ai{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+    ai.countActionSets = 1;
+    ai.actionSets = &I.set;
+    r = xrAttachSessionActionSets(session, &ai);
+    if (XR_FAILED(r)) {
+        if (gazeOk) GazeFail("xrAttachSessionActionSets", r);
+        if (ctlOk) Fail("xrAttachSessionActionSets", r);
+        return;
+    }
+
+    if (gazeOk) {
+        XrActionSpaceCreateInfo sc{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+        sc.action = I.gaze;
+        sc.poseInActionSpace.orientation.w = 1;
+        r = xrCreateActionSpace(session, &sc, &I.gazeSpace);
+        if (XR_FAILED(r)) {
+            I.gazeSpace = XR_NULL_HANDLE;
+            GazeFail("xrCreateActionSpace (eye gaze)", r);
+        } else {
+            I.gazeOn = true;
+            Log("eye gaze: action attached (/user/eyes_ext/input/gaze_ext/pose)");
+        }
+    }
+    if (ctlOk && CreateHandSpaces(session)) {
+        I.enabled = true;
+        Log("controllers: action set 'fs25vr' created and attached (aim, grip, select, squeeze, thumbstick, menu; "
+            "bindings for %d of 5 controller types); drawn: %s",
+            ok, g_config.showControllers ? "yes" : "no (showControllers=0)");
+    }
 }
 
 void CancelInput()
@@ -992,8 +1083,10 @@ void ShutdownSession()
         if (h.aimSpace) xrDestroySpace(h.aimSpace);
         if (h.gripSpace) xrDestroySpace(h.gripSpace);
     }
+    if (I.gazeSpace) xrDestroySpace(I.gazeSpace);
     if (I.set) xrDestroyActionSet(I.set);  // its actions with it
     I = Input{};
+    SetGaze(false);
 }
 
 void ReleaseGpu()
@@ -1033,13 +1126,40 @@ void Sync(XrSession session, XrSpace local, XrSpace view, XrTime t)
     g_owner = GetCurrentThreadId();
 #endif
     I.headValid = view && LocateValid(view, local, t, I.head);
-    if (!I.enabled || session != I.session) return;
+    if ((!I.enabled && !I.gazeOn) || session != I.session) return;
     XrActiveActionSet as{I.set, XR_NULL_PATH};
     XrActionsSyncInfo si{XR_TYPE_ACTIONS_SYNC_INFO};
     si.countActiveActionSets = 1;
     si.activeActionSets = &as;
     XrResult r = xrSyncActions(session, &si);
-    if (XR_FAILED(r)) return Fail("xrSyncActions", r);
+    if (XR_FAILED(r)) {
+        if (I.gazeOn) GazeFail("xrSyncActions", r);
+        if (I.enabled) Fail("xrSyncActions", r);
+        return;
+    }
+    // eye gaze (head axes): only a tracked orientation counts (an untracked one is a guess)
+    if (I.gazeOn) {
+        XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+        gi.action = I.gaze;
+        XrActionStatePose ps{XR_TYPE_ACTION_STATE_POSE};
+        r = xrGetActionStatePose(session, &gi, &ps);
+        if (XR_FAILED(r)) {
+            GazeFail("xrGetActionStatePose (eye gaze)", r);
+        } else {
+            XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+            const XrSpaceLocationFlags need = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
+            if (ps.isActive && view && XR_SUCCEEDED(xrLocateSpace(I.gazeSpace, view, t, &loc)) &&
+                (loc.locationFlags & need) == need) {
+                const XrQuaternionf& q = loc.pose.orientation;  // its -z axis
+                const float dir[3] = {-2 * (q.x * q.z + q.w * q.y), -2 * (q.y * q.z - q.w * q.x),
+                                      -(1 - 2 * (q.x * q.x + q.y * q.y))};
+                SetGaze(true, dir);
+            } else {
+                SetGaze(false);
+            }
+        }
+    }
+    if (!I.enabled) return;
     // (XR_SESSION_NOT_FOCUSED: every action is inactive, read as released / not tracked)
     for (Hand& h : I.hand) {
         XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
@@ -1092,6 +1212,14 @@ void Sync(XrSession session, XrSpace local, XrSpace view, XrTime t)
             (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) && (vs.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT))
             I.viewsValid = true;
     }
+}
+
+bool Gaze(float dir[3])
+{
+    std::lock_guard<std::mutex> lock(g_gazeMtx);
+    if (!g_gazeValid || GetTickCount64() - g_gazeTick > 100) return false;
+    memcpy(dir, g_gazeDir, sizeof(g_gazeDir));
+    return true;
 }
 
 bool HeadPose(XrPosef& out)
