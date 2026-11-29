@@ -32,6 +32,9 @@
 // and the environment probe): there +0x80 returns each eye's position and +0x58 the both-eyes
 // tangents. Other frames stay one plane (menus, mod off).
 //
+// Mode 4 also hooks the per-view mirror render setup (rva 0x76E8B0) so camera monitors (custom
+// reflection cameras) use one region of the reflection target in both planes; see Hook_ReflSetup.
+//
 // RVAs below are for the Steam build with link stamp 6ae078f7 and only document the analysis:
 // everything is found by pattern or RTTI at run time.
 #include "display.h"
@@ -112,6 +115,13 @@ bool Readable(const void* p, size_t n)
     if (!VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return false;
     if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
     return (const BYTE*)p + n <= (const BYTE*)mbi.BaseAddress + mbi.RegionSize;
+}
+
+bool Writable(const void* p, size_t n)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!Readable(p, n) || !VirtualQuery(p, &mbi, sizeof(mbi))) return false;
+    return (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0;
 }
 
 bool InImage(const void* p, size_t n)
@@ -558,6 +568,101 @@ void Hook_ViewSetup(void* camera, void* display, uint32_t plane, float aspect, v
     g_ctx = saved;
 }
 
+// Camera monitors (mirrors with a custom camera, setReflectionMapCustomCamera; e.g. the Daimler
+// pack's EnterableCameraMirrors), issue #26. The render graph execute (rva 0x5EC660) first sets up
+// every view, then records the draws. For each view with mirrors it gathers the visible ones
+// (rva 0x76DFA0: entries of 0x68 bytes in ctx+0x20..+0x28; +0x1C..+0x28 the mirror's screen rect,
+// normalised, +0x2C its area, +0x44 the camera aspect, +0x60 the custom camera node, null for a
+// plain mirror) and sets up their renders (rva 0x76E8B0, hooked): each entry is rendered into the
+// view's own reflection target at its rect (a custom camera fits its whole picture into the rect,
+// rva 0x76F4E0), and the rect is written into the mirror's material (+0x240 offset, +0x244 size).
+// mirrorShader.xml samples a custom camera's picture at uvOffset + meshUV * uvSize from that
+// material value. The material value is one per mirror, not per view, so with two planes both eyes
+// read the rect of the plane set up last, while the other eye's target holds the picture at its own
+// rect: that eye showed a shifted, cut-off picture next to dark target. Plain mirrors sample by
+// screen position and do not use the region.
+// On two-plane frames the first view that sets up a custom camera fixes that camera's rect for the
+// frame; later views render it at the same rect, so every target holds the picture where the
+// material points. Plain mirrors and one-plane frames are untouched. The setup puts overlapping
+// rects on separate targets (at most 8 per view), so a shared rect that would newly overlap another
+// entry of the later view is not applied (that monitor stays as before in that eye rather than
+// costing a target).
+using PFN_ReflSetup = void (*)(BYTE* ctx, uintptr_t size, uintptr_t a3, uintptr_t a4, uintptr_t a5);
+PFN_ReflSetup o_ReflSetup = nullptr;
+constexpr size_t kReflEntry = 0x68;  // gathered mirror entry
+constexpr size_t kReflMax = 64;     // entries per view accepted (the setup sorts, then uses 16)
+constexpr int    kCamRects = 64;     // cached cameras per frame (a view has at most kReflMax)
+struct CamRect {
+    const void* cam;
+    float       aspect;
+    float       rect[5];  // entry +0x1C..+0x2C: rect and area
+};
+CamRect  g_camRects[kCamRects];
+int      g_camRectCount = 0;
+uint32_t g_camRectFrame = ~0u;  // g_frame the table is for
+uint32_t g_camRectLogs = 0;
+uint32_t g_camRectSkipLogs = 0;
+
+// Entry rects (+0x1C x0, +0x20 x1, +0x24 y1, +0x28 y0, normalised) intersect.
+bool RectsOverlap(const float* a, const float* b)
+{
+    auto lo = [](float p, float q) { return p < q ? p : q; };
+    auto hi = [](float p, float q) { return p < q ? q : p; };
+    return lo(a[0], a[1]) < hi(b[0], b[1]) && lo(b[0], b[1]) < hi(a[0], a[1]) &&
+           lo(a[2], a[3]) < hi(b[2], b[3]) && lo(b[2], b[3]) < hi(a[2], a[3]);
+}
+
+void Hook_ReflSetup(BYTE* ctx, uintptr_t size, uintptr_t a3, uintptr_t a4, uintptr_t a5)
+{
+    if (g_mode == 4 && g_stereo && Readable(ctx, 0x30)) {
+        if (g_camRectFrame != g_frame) g_camRectFrame = g_frame, g_camRectCount = 0;
+        BYTE* begin = *(BYTE**)(ctx + 0x20);
+        BYTE* end = *(BYTE**)(ctx + 0x28);
+        size_t bytes = begin && end > begin ? (size_t)(end - begin) : 0;
+        if (bytes && bytes % kReflEntry == 0 && bytes <= kReflMax * kReflEntry && Writable(begin, bytes)) {
+            for (BYTE* e = begin; e < end; e += kReflEntry) {
+                const void* cam = *(void* const*)(e + 0x60);
+                if (!cam) continue;
+                float aspect = *(const float*)(e + 0x44);
+                float* rect = (float*)(e + 0x1C);
+                // the gather merges a view's entries with the same camera and aspect into one
+                // (their rects united), so this is the engine's own key
+                CamRect* known = nullptr;
+                for (int i = 0; i < g_camRectCount; i++)
+                    if (g_camRects[i].cam == cam && g_camRects[i].aspect == aspect) known = &g_camRects[i];
+                bool clash = false;
+                if (known) {
+                    for (BYTE* o = begin; o < end && !clash; o += kReflEntry) {
+                        const float* other = (const float*)(o + 0x1C);
+                        clash = o != e && RectsOverlap(known->rect, other) && !RectsOverlap(rect, other);
+                    }
+                    if (clash && g_camRectSkipLogs < 8) {
+                        g_camRectSkipLogs++;
+                        Log("display: camera monitor %p (frame %u): shared rect would overlap another mirror, kept view rect",
+                            cam, g_frame);
+                    }
+                }
+                if (known && !clash) {
+                    if (g_camRectLogs < 8 && memcmp(rect, known->rect, sizeof(known->rect)) != 0) {
+                        g_camRectLogs++;
+                        Log("display: camera monitor %p (frame %u): view rect %.3f %.3f %.3f %.3f -> shared rect %.3f %.3f %.3f %.3f",
+                            cam, g_frame, rect[0], rect[1], rect[2], rect[3], known->rect[0], known->rect[1],
+                            known->rect[2], known->rect[3]);
+                    }
+                    memcpy(rect, known->rect, sizeof(known->rect));
+                } else if (!known && g_camRectCount < kCamRects) {
+                    CamRect& c = g_camRects[g_camRectCount++];
+                    c.cam = cam;
+                    c.aspect = aspect;
+                    memcpy(c.rect, rect, sizeof(c.rect));
+                }
+            }
+        }
+    }
+    o_ReflSetup(ctx, size, a3, a4, a5);
+}
+
+
 void BuildVtable()
 {
     g_vtbl[0] = (void*)S_Dtor;
@@ -809,6 +914,37 @@ void FindHudSites()
         g_overlayOff, Rva(g_hudRet), g_hudRet2 ? Rva(g_hudRet2) : 0ull, g_aspectRet ? Rva(g_aspectRet) : 0ull);
 }
 
+// The mirror render setup (rva 0x76E8B0) from its only call, in the render graph execute
+// (rva 0x5ECB05). Hooked when found; without it camera monitors stay wrong in one eye.
+void InstallReflSetupHook()
+{
+    // mov rdx,[r13+658h]; mov eax,[rdx+42Ch]; mov [rbp+x],eax; mov eax,[rdx+430h]; mov [rbp+x],eax;
+    // lea rcx,[r13+6A0h]; mov rax,[rdx+5A8h]; mov [rsp+20h],rax; mov r9d,[rbp+x]; mov r8,r12;
+    // mov rdx,[rbp+x]; call setup
+    BYTE* site = FindPattern("49 8B 95 ?? ?? 00 00 8B 82 2C 04 00 00 89 45 ?? 8B 82 30 04 00 00 89 45 ?? "
+                             "49 8D 8D ?? ?? 00 00 48 8B 82 A8 05 00 00 48 89 44 24 20 44 8B 4D ?? 4D 8B C4 "
+                             "48 8B 55 ?? E8 ?? ?? ?? ??");
+    if (!site) {
+        Log("display planes: mirror render setup not found (game version changed?); camera monitors may be wrong in one eye");
+        return;
+    }
+    BYTE* call = site + 55;
+    BYTE* fn = call + 5 + *(const int32_t*)(call + 1);
+    // mov rax,rsp; mov [rax+10h],rdx; push rbp/rbx/rsi/rdi/r12/r13 (15 bytes, relocated as is)
+    static const BYTE kPrologue[] = {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x50, 0x10, 0x55, 0x53,
+                                     0x56, 0x57, 0x41, 0x54, 0x41, 0x55};
+    if (!InImage(fn, sizeof(kPrologue)) || memcmp(fn, kPrologue, sizeof(kPrologue)) != 0) {
+        Log("display planes: unknown mirror render setup prologue at exe+%llx; camera monitors may be wrong in one eye", Rva(fn));
+        return;
+    }
+    void* tramp = MakeTrampoline(fn, sizeof(kPrologue));
+    if (!tramp) return;
+    o_ReflSetup = (PFN_ReflSetup)tramp;
+    bool ok = WriteJump(fn, (void*)Hook_ReflSetup);
+    Log("display planes: mirror render setup exe+%llx (called from exe+%llx) hooked %s", Rva(fn), Rva(call),
+        ok ? "ok" : "FAILED");
+}
+
 bool InstallDisplayPlanes(bool final)
 {
     static bool disabledLogged = false;
@@ -862,6 +998,7 @@ bool InstallDisplayPlanes(bool final)
             return false;
         }
         FindHudSites();  // before BuildVtable
+        InstallReflSetupHook();
     }
     void* tramp = MakeTrampoline(fn, kRelocated);
     if (!tramp) return false;  // (mode 4: the ViewSetup hook stays, passing through: g_stereo is never set)
