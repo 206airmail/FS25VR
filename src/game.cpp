@@ -182,6 +182,16 @@ int L_hudLayer(lua_State* L)
     return 1;
 }
 
+// vr.hudPanel() -> fx, fy: the centred share of the screen the HUD panel shows (1, 1 = all of it)
+int L_hudPanel(lua_State* L)
+{
+    float fx, fy;
+    vr::HudPanelFraction(fx, fy);
+    PushNumber(L, fx);
+    PushNumber(L, fy);
+    return 2;
+}
+
 int L_status(lua_State* L)
 {
     if (lua_pushstring) {
@@ -270,6 +280,7 @@ int Hook_setStereoRendering(lua_State* L)
         {"commitView", L_commitView},
         {"setStereoBlocked", L_setStereoBlocked},
         {"hudLayer", L_hudLayer},
+        {"hudPanel", L_hudPanel},
         {"settingsPath", L_settingsPath},
         {"startSettings", L_startSettings},
         {"settingIds", L_settingIds},

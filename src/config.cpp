@@ -47,6 +47,8 @@ const Key kKeys[] = {
     {L"hudFollowAngle", kFloat, &C.hudFollowAngle, 5.0f, 170.0f, true, kLive},
     {L"hudDistance", kFloat, &C.hudDistance, 0.2f, 20.0f, true, kLive | kLiveSize},
     {L"hudSize", kFloat, &C.hudSize, 5.0f, 170.0f, true, kLive | kLiveSize},
+    {L"hudPanelWidth", kFloat, &C.hudPanelWidth, 0.0f, 170.0f, true, kLive},   // 0 = the whole image
+    {L"hudPanelHeight", kFloat, &C.hudPanelHeight, 0.0f, 170.0f, true, kLive},
     {L"hudWidth", kFloat, &C.hudWidth, 0.1f, 40.0f, true, 0, true},  // old: hudSize when that is not set
     {L"hudHeight", kFloat, &C.hudHeight, -10.0f, 10.0f, true, kLive},
     {L"fitWindow", kBool, &C.fitWindow, 0, 1, true},

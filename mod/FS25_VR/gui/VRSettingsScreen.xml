@@ -71,6 +71,18 @@
                     <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudSize" text="" />
                 </Bitmap>
                 <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudPanelWidth" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudPanelWidth" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudPanelWidth" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudPanelHeight" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudPanelHeight" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudPanelHeight" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
                     <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudHeight" onClick="onClickOption">
                         <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudHeight" text="" />
                     </MultiTextOption>

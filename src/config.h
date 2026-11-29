@@ -22,6 +22,11 @@ struct Config {
     float hudSize         = 60.5f;  // degrees: how wide the HUD panel looks
     float hudWidth        = 1.4f;   // metres, derived like menuWidth (the height follows the overlay's aspect: the game window's)
     float hudHeight       = -0.1f;  // metres up (negative: below eye level)
+    // HUD panel shape (degrees, 0 = the whole overlay image): a centred part of the overlay is shown,
+    // at the same angular size per pixel (hudSize stays the content scale); the Lua mod moves the
+    // game's HUD anchors into that part (vr.hudPanel)
+    float hudPanelWidth   = 0.0f;
+    float hudPanelHeight  = 0.0f;
     bool  fitWindow       = true;   // shrink a window taller than the screen, keep rendering at full size
     bool  syncEyes        = true;   // freeze the simulation on second-eye frames
     int   syncPhase       = 0;      // 1 = freeze the other parity (if the engine pipelines physics)

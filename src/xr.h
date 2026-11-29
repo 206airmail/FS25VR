@@ -56,6 +56,9 @@ bool StereoPlanesWanted();
 bool CaptureHud(ID3D12Resource* overlay, uint32_t state);
 // Whether CaptureHud can take the HUD at all now (ini, async, presentLag 0, no latency calibration).
 bool HudCaptureAllowed();
+// The part of the HUD overlay the HUD panel shows (hudPanelWidth/Height), as fractions of the
+// overlay's width and height (1 = all of it), centred. Any thread.
+void HudPanelFraction(float& fx, float& fy);
 
 // Render thread (called from the swap chain hooks).
 void OnSwapChainCreated(ID3D12CommandQueue* queue, IDXGISwapChain* swap);

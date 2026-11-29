@@ -1914,6 +1914,8 @@ bool TryInit()
 
 namespace vr {
 
+void PanelFraction(UINT w, UINT h, float& fx, float& fy);  // (below, by HudPanelFraction)
+
 void OnSwapChainCreated(ID3D12CommandQueue* queue, IDXGISwapChain* swap)
 {
     // called from the swap chain creation hook, never with S.mtx already held (StopCompositor
@@ -2469,9 +2471,16 @@ void CompositorFrame()
                     hudQuad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
                     hudQuad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
                     hudQuad.subImage.swapchain = S.hud.handle;
-                    hudQuad.subImage.imageRect = {{0, 0}, {(int32_t)S.hud.w, (int32_t)S.hud.h}};
+                    // hudPanelWidth/Height: a centred part of the overlay at the same metres per
+                    // pixel, so the HUD's content keeps its angular size and only the panel changes
+                    float fx, fy;
+                    PanelFraction(S.hud.w, S.hud.h, fx, fy);
+                    const int32_t cw = std::max(1, (int32_t)(S.hud.w * fx + 0.5f));
+                    const int32_t ch = std::max(1, (int32_t)(S.hud.h * fy + 0.5f));
+                    hudQuad.subImage.imageRect = {{((int32_t)S.hud.w - cw) / 2, ((int32_t)S.hud.h - ch) / 2}, {cw, ch}};
                     hudQuad.pose = follow ? offset : PoseCompose(base, offset);
-                    hudQuad.size = {g_config.hudWidth, g_config.hudWidth * (float)S.hud.h / (float)S.hud.w};
+                    const float mPerPx = g_config.hudWidth / (float)S.hud.w;
+                    hudQuad.size = {mPerPx * (float)cw, mPerPx * (float)ch};
                     layers[layerCount++] = (XrCompositionLayerBaseHeader*)&hudQuad;
                 }
             } else if (!S.showStereo && S.quadValid && S.quad.handle) {
@@ -2928,6 +2937,30 @@ bool CaptureHud(ID3D12Resource* overlay, uint32_t state)
     }
     rec.hud = overlay;
     return true;
+}
+
+// Fractions of a w x h overlay that the HUD panel shows: hudSize spans the whole width, so the
+// panel's angles give the share of the image's tangent extent (the distance cancels out)
+void PanelFraction(UINT w, UINT h, float& fx, float& fy)
+{
+    constexpr float kHalfRad = 3.14159265f / 360.0f;
+    constexpr float kMinShare = 0.3f;  // floor (a guess, untested): the fixed-size elements (map, speedometer) need room
+    fx = fy = 1.0f;
+    if (!w || !h) return;
+    const float tanW = tanf(g_config.hudSize * kHalfRad);  // half-width tangent of the whole image
+    const float tanH = tanW * (float)h / (float)w;
+    if (g_config.hudPanelWidth > 0 && tanW > 0) fx = std::clamp(tanf(g_config.hudPanelWidth * kHalfRad) / tanW, kMinShare, 1.0f);
+    if (g_config.hudPanelHeight > 0 && tanH > 0) fy = std::clamp(tanf(g_config.hudPanelHeight * kHalfRad) / tanH, kMinShare, 1.0f);
+}
+
+void HudPanelFraction(float& fx, float& fy)
+{
+    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    // the overlay has the backbuffer's size (the HUD swapchain may not exist yet)
+    if (S.hud.w && S.hud.h)
+        PanelFraction(S.hud.w, S.hud.h, fx, fy);
+    else
+        PanelFraction(S.bbW, S.bbH, fx, fy);
 }
 
 bool HudCaptureAllowed()

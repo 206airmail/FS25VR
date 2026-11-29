@@ -168,6 +168,46 @@ function VRMod:updateHud(inVr)
     end
 end
 
+-- hudPanelWidth/Height: the bridge shows a centred part of the HUD overlay at the same size per
+-- pixel; the game's HUD anchors move into that part so the HUD lays out inside it (the elements
+-- keep their size). HUD:setScale re-reads the anchors (each display's storeScaledValues).
+function VRMod:updateHudPanel(active)
+    if g_hudAnchorLeft == nil then
+        return
+    end
+    local fx, fy = 1, 1
+    if active and self.api.hudPanel ~= nil and self:hudOnLayer() then
+        fx, fy = self.api.hudPanel()
+    end
+    local whole = fx >= 0.999 and fy >= 0.999
+    local a = self.hudAnchors
+    if a == nil and whole then
+        return  -- never moved
+    end
+    if a ~= nil and not whole and math.abs(fx - self.hudPanelFx) < 0.002 and math.abs(fy - self.hudPanelFy) < 0.002 then
+        return
+    end
+    if a == nil then
+        a = {left = g_hudAnchorLeft, right = g_hudAnchorRight, bottom = g_hudAnchorBottom, top = g_hudAnchorTop}
+        self.hudAnchors = a
+    end
+    if whole then
+        -- exactly where the game had them
+        g_hudAnchorLeft, g_hudAnchorRight, g_hudAnchorBottom, g_hudAnchorTop = a.left, a.right, a.bottom, a.top
+        self.hudAnchors, self.hudPanelFx, self.hudPanelFy = nil, nil, nil
+    else
+        local mx, my = (1 - fx) * 0.5, (1 - fy) * 0.5
+        g_hudAnchorLeft, g_hudAnchorRight = a.left + mx, a.right - mx
+        g_hudAnchorBottom, g_hudAnchorTop = a.bottom + my, a.top - my
+        self.hudPanelFx, self.hudPanelFy = fx, fy
+    end
+    local hud = g_currentMission ~= nil and g_currentMission.hud or nil
+    if hud ~= nil and hud.setScale ~= nil then
+        hud:setScale(g_gameSettings:getValue(GameSettings.SETTING.UI_SCALE))
+    end
+    log("HUD panel %.0f%% x %.0f%% of the screen", fx * 100, fy * 100)
+end
+
 function VRMod:restoreFrameLimiter()
     if not self.limiterOverridden then
         return
@@ -187,6 +227,7 @@ function VRMod:deleteMap()
     self:restoreFrameLimiter()
     self:restoreSSAO()
     self:updateHud(false)
+    self:updateHudPanel(false)
     if self.offsetDirty then
         self:saveOffsets()
     end
@@ -855,6 +896,7 @@ function VRMod:update(dt)
         self:updatePlaneBlocker()
     end
     self:updateHud(running and self:isStereoAllowed())
+    self:updateHudPanel(running and self:isStereoAllowed())
     self:updateOffset(dt)
 
     -- leaving stereo (menus, toggle): give the camera its normal projection back
