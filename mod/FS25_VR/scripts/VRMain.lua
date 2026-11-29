@@ -184,7 +184,8 @@ end
 -- centre panel).
 
 local hudParts = {
-    frame = 0,          -- update counter (a part's boxes belong to one frame)
+    frame = 0,          -- frame counter (see hudFrame; a part's boxes belong to one frame)
+    loop = nil,         -- g_updateLoopIndex of the current frame
     depth = 0,          -- > 0 while an attributed draw runs (nested draws belong to the outer part)
     wrapped = setmetatable({}, {__mode = "k"}),  -- object -> its part (draw wrapped)
     keyCount = {},      -- key -> instances seen (a second instance of a class gets "#2")
@@ -216,6 +217,23 @@ end
 -- belong to, so several draw calls in one frame add to them. A group's slot (its number) is the one
 -- whose box in an earlier frame (part.prev[slot]) is nearest to it, not its draw order, so a group keeps
 -- its number when another is hidden.
+-- A frame starts at the first attributed or wrapped call (or update) with a new g_updateLoopIndex, which
+-- advances while the game is paused too (the mods' update does not): the attribution state is reset (a draw
+-- that raised an error never reached its end), and a part's boxes belong to one frame.
+local function hudFrame()
+    local loop = g_updateLoopIndex or 0
+    if hudParts.loop == loop then
+        return
+    end
+    hudParts.loop = loop
+    hudParts.frame = hudParts.frame + 1
+    if hudParts.depth > 0 and curPart ~= nil then
+        curPart.n = 0  -- (the failed draw's partial boxes)
+    end
+    hudParts.depth = 0
+    maskOn, multi, curPart = false, false, nil
+end
+
 local function startFrame(part)
     local frame = hudParts.frame
     if part.frame == frame then
@@ -230,40 +248,77 @@ local function startFrame(part)
         end
     end
     for i = 1, part.n or 0 do
-        local b, p = part.cur[i], part.prev[part.cur[i][5]]
-        p[1], p[2], p[3], p[4], p[5] = b[1], b[2], b[3], b[4], true
+        local b = part.cur[i]
+        local p = part.prev[b[5]]
+        if p ~= nil then
+            p[1], p[2], p[3], p[4], p[5] = b[1], b[2], b[3], b[4], true
+        end
     end
     part.n = 0
 end
 
 local function newBox(part, x0, y0, x1, y1)
     local n = part.n + 1
-    local slot, slotD = nil, huge
-    for s = 1, kMaxBoxes do
-        local taken = false
-        for i = 1, part.n do
-            if part.cur[i][5] == s then
-                taken = true
-            end
-        end
-        if not taken then
-            local p = part.prev[s]
-            -- (near an earlier box: that slot; else a never used slot; else a stale one)
-            local d = 1e9
-            if p[5] then
-                d = gap(x0, y0, x1, y1, p[1], p[2], p[3], p[4])
-                if d > 2 * kBoxGap then
-                    d = 1e8
-                end
-            end
-            if slot == nil or d < slotD then
-                slot, slotD = s, d
-            end
-        end
-    end
     part.n = n
     local b = part.cur[n]
-    b[1], b[2], b[3], b[4], b[5] = x0, y0, x1, y1, slot
+    b[1], b[2], b[3], b[4], b[5] = x0, y0, x1, y1, 0  -- (slot: assignSlots)
+end
+
+-- Gives every box of the frame its slot: the nearest pairs of box and earlier box (within 2 * kBoxGap)
+-- first, whatever the draw order; then the rest take a never used slot, then a stale one.
+local function assignSlots(part)
+    local n = part.n or 0
+    -- (a box that already has its slot, from an earlier draw call of this frame, keeps it: its rect went to the bridge)
+    local slotOf, taken = {}, {}
+    for i = 1, n do
+        local k = part.cur[i][5]
+        if k > 0 then
+            slotOf[i], taken[k] = k, true
+        end
+    end
+    while true do
+        local bi, bs, bd, bc = nil, nil, 2 * kBoxGap, huge
+        for i = 1, n do
+            if slotOf[i] == nil then
+                local b = part.cur[i]
+                for s = 1, kMaxBoxes do
+                    local p = part.prev[s]
+                    if not taken[s] and p[5] then
+                        local d = gap(b[1], b[2], b[3], b[4], p[1], p[2], p[3], p[4])
+                        -- (ties: the nearer centres)
+                        local c = math.abs((b[1] + b[3] - p[1] - p[3]) * 0.5) + math.abs((b[2] + b[4] - p[2] - p[4]) * 0.5)
+                        if d < bd or (d <= bd and c < bc) then
+                            bi, bs, bd, bc = i, s, d, c
+                        end
+                    end
+                end
+            end
+        end
+        if bi == nil then
+            break
+        end
+        slotOf[bi], taken[bs] = bs, true
+    end
+    for i = 1, n do
+        if slotOf[i] == nil then
+            local pick = nil
+            for s = 1, kMaxBoxes do
+                if not taken[s] and not part.prev[s][5] then
+                    pick = s
+                    break
+                end
+            end
+            for s = 1, kMaxBoxes do
+                if pick == nil and not taken[s] then
+                    pick = s
+                end
+            end
+            slotOf[i], taken[pick] = pick, true
+        end
+    end
+    for i = 1, n do
+        part.cur[i][5] = slotOf[i]
+    end
 end
 
 local function addBox(x0, y0, x1, y1)
@@ -517,6 +572,7 @@ local function finishPart(part, ...)
     hudParts.depth = 0
     if part.multi then
         multi = false
+        assignSlots(part)
         for i = 1, part.n or 0 do
             local b = part.cur[i]
             local slot = b[5]
@@ -545,15 +601,20 @@ local function finishPart(part, ...)
 end
 
 -- draw(...) as part 'part' (the arguments and results pass through unchanged). No pcall: a mod's error
--- is raised from its own stack; the next update resets the attribution (updateHudParts), and that
+-- is raised from its own stack; the next frame (hudFrame) resets the attribution, and that
 -- frame's draw loses its bounds.
 local function attributed(part, draw, ...)
-    if not VRMod.hudRectsActive or hudParts.depth > 0 then
+    if not VRMod.hudRectsActive then
+        return draw(...)
+    end
+    hudFrame()
+    if hudParts.depth > 0 then
         return draw(...)
     end
     hudParts.depth = 1
     bx0, by0, bx1, by1, hits = huge, huge, -huge, -huge, 0
     maskOn, multi = false, part.multi == true
+    curPart = nil
     if multi then
         startFrame(part)
         curPart = part
@@ -896,8 +957,8 @@ end
 
 -- Each update: whether parts are collected this frame (also resets a draw that errored)
 function VRMod:updateHudParts(active)
+    hudFrame()
     hudParts.depth = 0
-    hudParts.frame = (hudParts.frame or 0) + 1
     maskOn, multi, curPart = false, false, nil  -- (the game turns its mask off after each masked draw)
     VRMod.hudRectsActive = active
     if active then

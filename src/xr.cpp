@@ -3364,7 +3364,7 @@ HudRects UpdateHudParts()
             }
             if (r[2] > r[0] && r[3] > r[1]) p.tooLarge = tooLarge;
             if (tooLarge || r[2] <= r[0] || r[3] <= r[1]) {
-                p.shown = p.accValid = false;  // all of it on the centre panel, at once
+                p.shown = p.accValid = p.groupLarge = false;  // all of it on the centre panel, at once
                 continue;
             }
             if (!p.shown) {
@@ -3384,7 +3384,7 @@ HudRects UpdateHudParts()
         }
         if (!p.shown) continue;
         if (!drawn && Seconds(p.lastSeen, now) > kHudHold) {
-            p.shown = p.accValid = false;
+            p.shown = p.accValid = p.groupLarge = false;
             continue;
         }
         if (p.accValid && Seconds(p.accStart, now) >= kHudShrinkWindow) {
@@ -3413,6 +3413,10 @@ HudRects UpdateHudParts()
     // merged (or held) into a large part of the screen: on the centre panel too
     // (a group left there for its size comes back under kHudLeaveArea, as a single part does: no flipping)
     const int nparts = std::min((int)S.hudParts.size(), vr::kMaxHudPartKeys);
+    uint64_t inGroup = 0;
+    for (int i = 0; i < ng; i++) inGroup |= g[i].members;
+    for (int id = 1; id < nparts; id++)
+        if (!((inGroup >> id) & 1)) S.hudParts[id].groupLarge = false;  // (a part that left starts afresh)
     for (int i = 0; i < ng;) {
         bool wasLarge = false;
         for (int id = 1; id < nparts; id++)
