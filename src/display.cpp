@@ -27,7 +27,10 @@
 // relative to the head (rotation included, for canted displays), +0x58 that eye's tangents.
 // ViewSetup has two callers: the per-plane view builder (rva 0x40C5C0: eye views, and the plane-0
 // main view) and SceneUpdate (rva 0x40E420), which builds the frustum for the one scene-wide culling
-// pass; that call gets a frustum enclosing both eyes. Other frames stay one plane (menus, mod off).
+// pass; that call gets a frustum enclosing both eyes. The engine also builds one view enclosing all
+// planes from their eyeOffset and frustum slots outside ViewSetup (rva 0x40C6F0, from SceneRender
+// and the environment probe): there +0x80 returns each eye's position and +0x58 the both-eyes
+// tangents. Other frames stay one plane (menus, mod off).
 //
 // RVAs below are for the Steam build with link stamp 6ae078f7 and only document the analysis:
 // everything is found by pattern or RTTI at run time.
@@ -263,6 +266,18 @@ void S_Frustum(Wrapper* w, uint32_t plane, bool* ortho, float* l, float* r, floa
         *l = tan[0], *r = tan[1], *b = tan[2], *t = tan[3];
         return;
     }
+    if (g_mode == 4 && g_stereo && g_ctx == kCtxNone && plane < 2 && !*ortho) {
+        // Outside ViewSetup: the engine's enclosing view over all planes (rva 0x40C6F0, from
+        // SceneRender and the environment probe) combines each plane's eyeOffset with this
+        // frustum. The both-eyes culling tangents (head axes) are wider than either eye, so the
+        // combined view holds both eyes, canted ones too.
+        const float* tan = g_sf.cullTan;
+        if (Verbose())
+            Log("display +0x58 frustum(%u, enclosing view): engine l=%.4f r=%.4f b=%.4f t=%.4f -> l=%.4f r=%.4f b=%.4f t=%.4f",
+                plane, *l, *r, *b, *t, tan[0], tan[1], tan[2], tan[3]);
+        *l = tan[0], *r = tan[1], *b = tan[2], *t = tan[3];
+        return;
+    }
     if (Verbose()) Log("display +0x58 frustum(%u) ortho=%d l=%.4f r=%.4f b=%.4f t=%.4f", plane, *ortho, *l, *r, *b, *t);
 }
 
@@ -340,6 +355,9 @@ void S_EyeOffset(Wrapper* w, uint32_t plane, float* out)
     Count(16);
     ((void (*)(void*, uint32_t, float*))RealVt()[16])(w->real, plane, out);
     if ((g_mode == 2 || g_mode == 3) && out && plane < 2) out[0] += plane == 0 ? -kHalfIpd : kHalfIpd;
+    // Mode 4 outside ViewSetup (the enclosing view, rva 0x40C6F0): the eye's position relative to
+    // the head. Inside ViewSetup it stays 0, since the whole eye pose is in +0x78 there.
+    if (g_mode == 4 && g_stereo && g_ctx == kCtxNone && out && plane < 2) memcpy(out, Plane(plane).pos, 3 * sizeof(float));
     if (Verbose() && out) Log("display +0x80 eyeOffset(%u) -> %.4f %.4f %.4f", plane, out[0], out[1], out[2]);
 }
 
