@@ -30,7 +30,9 @@
 namespace {
 
 constexpr int kRing = 16;
-constexpr int kAllocs = 3;
+// Game-thread command allocators in flight: three frames of two copies (two-plane frames copy each
+// eye half separately), so reusing one never waits for the GPU to finish the previous frame.
+constexpr int kAllocs = 6;
 // Largest presentLag: a frame record (ring slot target % kRing) must survive from GetView until its
 // Present, with room for the frames in between.
 constexpr int kMaxLag = kRing / 2;
@@ -79,7 +81,11 @@ struct Chain {
     ID3D12Resource*                          staging[2] = {};     // rest in RENDER_TARGET
     D3D12_CPU_DESCRIPTOR_HANDLE              stagingRtv[2]{};
     int                                      writeSet = 0;        // staging texture the game draws into
-    bool                                     staged = false;      // menu screen: new image not yet copied
+    // Async mode, per staging texture: S.fence value of the game-queue draw into it, and S.cFence
+    // value of the last compositor copy out of it (the two queues GPU-wait on each other's values)
+    UINT64                                   stagingWritten[2] = {};
+    UINT64                                   stagingRead[2] = {};
+    bool                                    staged = false;      // menu screen: new image not yet copied
     // Swapchain image checked out across calls: acquired but not yet waited on (the wait timed
     // out or failed: wait on the same image again, never release it or acquire another), or
     // waited on but not written (kept until written: releasing it would make the runtime show it)
@@ -103,6 +109,12 @@ struct State {
     UINT64                     cFenceValue = 0;
     HANDLE                     cEvent = nullptr;
     int                        cIndex = 0;
+    // Async mode: the compositor's own high-priority queue (the session is bound to it), so a
+    // headset frame never waits behind the game's GPU backlog. Game-thread drain of that queue uses
+    // its own fence: cFenceValue belongs to the compositor thread.
+    ID3D12CommandQueue*        cQueue = nullptr;
+    ID3D12Fence*               cIdleFence = nullptr;
+    UINT64                     cIdleValue = 0;
 
     // compositor timing (seconds, summed over the stats window)
     double               cWait = 0, cBegin = 0, cAcquire = 0, cEnd = 0;
@@ -462,15 +474,22 @@ bool WaitFence(ID3D12Fence* fence, UINT64 v, HANDLE ev)
     return false;
 }
 
-// Waits until the queue has executed everything submitted so far (the compositor's copies go to
-// the same queue, so they are covered too). False if the GPU did not get there (device lost or
-// hung): the caller must not read results or free resources the queued work may still use.
+// Waits until the game queue and the compositor's queue have executed everything submitted so far
+// (the compositor submits only under the state lock, which the caller holds). False if the GPU did
+// not get there (device lost or hung): the caller must not read results or free resources the
+// queued work may still use.
 bool WaitGpuIdle()
 {
     if (!S.fence || !S.queue) return true;  // nothing was ever submitted
     UINT64 v = ++S.fenceValue;
     S.queue->Signal(S.fence, v);
-    if (WaitFence(S.fence, v, S.fenceEvent)) return true;
+    bool idle = WaitFence(S.fence, v, S.fenceEvent);
+    if (idle && S.cQueue && S.cIdleFence) {
+        UINT64 c = ++S.cIdleValue;
+        S.cQueue->Signal(S.cIdleFence, c);
+        idle = WaitFence(S.cIdleFence, c, S.fenceEvent);
+    }
+    if (idle) return true;
     Log("GPU did not go idle (device removed reason 0x%08lx)", (unsigned long)S.device->GetDeviceRemovedReason());
     return false;
 }
@@ -540,6 +559,21 @@ bool InitGpu()
         S.readback = nullptr;
     S.lag = std::clamp(g_config.presentLag, 0, kMaxLag);
     S.async = g_config.asyncSubmit;
+    if (S.async) {
+        D3D12_COMMAND_QUEUE_DESC qd = {D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_HIGH};
+        if (FAILED(S.device->CreateCommandQueue(&qd, IID_PPV_ARGS(&S.cQueue)))) {
+            S.cQueue = nullptr;
+            qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+            if (FAILED(S.device->CreateCommandQueue(&qd, IID_PPV_ARGS(&S.cQueue)))) {
+                S.cQueue = nullptr;
+                return false;
+            }
+        }
+        Log("compositor queue created (%s priority)", qd.Priority == D3D12_COMMAND_QUEUE_PRIORITY_HIGH ? "high" : "normal");
+        // made here, not lazily by the compositor: the game thread reads cFence under the lock
+        if (!S.cFence && FAILED(S.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&S.cFence)))) return false;
+        if (FAILED(S.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&S.cIdleFence)))) return false;
+    }
     return true;
 }
 
@@ -561,6 +595,8 @@ void ReleaseGpuObjects()
     for (auto*& a : S.cAlloc) drop(a);
     drop(S.cList);
     drop(S.cFence);
+    drop(S.cQueue);
+    drop(S.cIdleFence);
     S.blit.Shutdown();
     for (HANDLE* ev : {&S.fenceEvent, &S.cEvent}) {
         if (*ev) CloseHandle(*ev);
@@ -568,7 +604,7 @@ void ReleaseGpuObjects()
     }
     for (auto& v : S.allocFence) v = 0;
     for (auto& v : S.cAllocFence) v = 0;
-    S.fenceValue = S.cFenceValue = 0;
+    S.fenceValue = S.cFenceValue = S.cIdleValue = 0;
     S.allocIndex = S.cIndex = 0;
     S.sampleCount = 0;  // their fence values belong to the old fence
     S.nextSlot = 0;
@@ -709,7 +745,7 @@ bool InitSession()
 
     XrGraphicsBindingD3D12KHR binding{XR_TYPE_GRAPHICS_BINDING_D3D12_KHR};
     binding.device = S.device;
-    binding.queue = S.queue;
+    binding.queue = S.async ? S.cQueue : S.queue;  // the queue that writes the swapchain images
     XrSessionCreateInfo sci{XR_TYPE_SESSION_CREATE_INFO};
     sci.next = &binding;
     sci.systemId = S.system;
@@ -1073,10 +1109,15 @@ bool CopyToChain(Chain& chain, ID3D12Resource* bb, DXGI_FORMAT bbFormat, bool sa
         if (!S.async) HoldImage(chain, idx);
         return false;
     }
+    // Async: the compositor's copy out of this staging texture runs on its own queue; the game queue
+    // waits for it on the GPU before drawing over it (never the CPU: that would pace the game)
+    const int set = chain.writeSet;
+    if (S.async && S.cFence && chain.stagingRead[set]) S.queue->Wait(S.cFence, chain.stagingRead[set]);
     ID3D12CommandList* lists[] = {S.cl};
     S.queue->ExecuteCommandLists(1, lists);
     S.allocFence[a] = ++S.fenceValue;
     S.queue->Signal(S.fence, S.allocFence[a]);
+    if (S.async) chain.stagingWritten[set] = S.allocFence[a];
     if (markerSlot >= 0) S.samples[S.sampleCount++] = {S.presentCount, S.allocFence[a], markerSlot, bbFormat};
 
     if (!S.async) {
@@ -1439,8 +1480,8 @@ void OnSwapChainCreated(ID3D12CommandQueue* queue, IDXGISwapChain* swap)
     ID3D12Device* dev = nullptr;  // a new reference: S.device keeps one, any other is released
     if (FAILED(queue->GetDevice(IID_PPV_ARGS(&dev)))) return;
     const bool newDevice = S.device && S.device != dev;
-    // the session is bound to the queue it was created with, and the runtime waits on that queue
-    // for our copies: a new queue needs a new session too
+    // sync mode binds the session to the game queue, and the runtime waits on that queue for our
+    // copies: a new queue needs a new session too (async binds our own queue; restarted anyway)
     const bool newQueue = S.queue && S.queue != queue;
     if (newDevice || newQueue) {
         Log(newDevice ? "swap chain created on a new device; restarting VR"
@@ -1725,9 +1766,10 @@ bool PrepareStagingCopies(ID3D12Device* device)
 }
 
 // Compositor thread: copies each marked staging texture into its acquired swapchain image. Only
-// after PrepareStagingCopies succeeded. Called with the state lock held, so the game thread cannot
-// draw into a staging texture until the copy has been submitted (the GPU executes the queue in
-// submission order).
+// after PrepareStagingCopies succeeded. Runs on the compositor's own queue, called with the state
+// lock held: the copy GPU-waits for the game-queue draws into the staging textures it reads, and
+// records its own fence value on them before the game thread can draw into them again (CopyToChain
+// makes the game queue wait for it).
 int RecordStagingCopies(Chain* chains[3], const bool copy[3], const uint32_t idx[3], const int set[3])
 {
     int a = S.cIndex;
@@ -1735,8 +1777,10 @@ int RecordStagingCopies(Chain* chains[3], const bool copy[3], const uint32_t idx
     S.cAlloc[a]->Reset();
     S.cList->Reset(S.cAlloc[a], nullptr);
     int n = 0;
+    UINT64 written = 0;
     for (int i = 0; i < 3; i++) {
         if (!copy[i]) continue;
+        written = std::max(written, chains[i]->stagingWritten[set[i]]);
         ID3D12Resource* img = chains[i]->images[idx[i]];
         ID3D12Resource* src = chains[i]->staging[set[i]];
         D3D12_RESOURCE_BARRIER b[2] = {};
@@ -1758,10 +1802,13 @@ int RecordStagingCopies(Chain* chains[3], const bool copy[3], const uint32_t idx
         n++;
     }
     if (FAILED(S.cList->Close())) return 0;  // recording failed (device lost): nothing copied
+    if (written) S.cQueue->Wait(S.fence, written);
     ID3D12CommandList* lists[] = {S.cList};
-    S.queue->ExecuteCommandLists(1, lists);
+    S.cQueue->ExecuteCommandLists(1, lists);
     S.cAllocFence[a] = ++S.cFenceValue;
-    S.queue->Signal(S.cFence, S.cAllocFence[a]);
+    S.cQueue->Signal(S.cFence, S.cAllocFence[a]);
+    for (int i = 0; i < 3; i++)
+        if (copy[i]) chains[i]->stagingRead[set[i]] = S.cAllocFence[a];
     return n;
 }
 
