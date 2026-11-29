@@ -206,7 +206,12 @@ struct State {
     int            winAge[kMaxAge + 1]{};  // pairs by the earliest age they could have been shown at
     int            winPairs = 0, winDropped = 0, winFrames = 0, winOverruns = 0;
     int            nDownStreak = 0, dDownStreak = 0;
-    int64_t        nDecreasedAt = -1, nHoldUntil = -1;
+    int64_t        nHoldUntil = -1;      // no step down before this headset frame
+    bool           probing = false;      // trying N-1 since probeAt
+    int            probeGood = 0;        // full windows the try has held
+    bool           probeGrace = false;   // first window of a try: pairs waiting from before do not count as dropped
+    int64_t        probeAt = -1;
+    double         probeBackoff = 30;    // seconds to wait after a failed try
     uint64_t       statOnTime = 0, statLate = 0, statDropped = 0, statOverrun = 0, statLockFrames = 0;
     double         tLockSleep = 0;       // game thread time paced away (seconds, stats window)
     // live heading reported by the mod every game frame, newest last
@@ -408,13 +413,16 @@ void LockSample(const Published& p, int64_t tick)
 
 // Every ~2 s: the image age D that ~97% of pairs were ready for, and (frameLock=auto) the frame
 // interval N: up when the game overruns its slots or its pairs need more than two frames in flight
-// (two staging sets), down when pairs were complete within N-1 headset frames for ~10 s.
+// (two staging sets). Down by trying: after ~10 s without an overrun it steps to N-1; if that
+// overruns it steps back and waits twice as long before the next try (30 s doubling to 5 min).
 void LockControl(int64_t tick)
 {
     if (S.winStart < 0) S.winStart = tick;
     if ((double)(tick - S.winStart) * S.tickPeriod < 2e9) return;
-    const int n = S.winPairs + S.winDropped;
+    const int n = S.winPairs + (S.probeGrace ? 0 : S.winDropped);
+    S.probeGrace = false;
     const int cap = std::min(kMaxAge, (2 + S.lag) * S.lockN);  // the pair after next overwrites its set
+    if (n < 10 && S.winFrames < 10) S.nDownStreak = 0;  // too little to judge (paused, loading): start over
     if (n >= 10 || S.winFrames >= 10) {
         int need = n >= 10 ? kMaxAge + 1 : 0, sum = 0;  // dropped pairs count as never ready
         for (int a = 0; a <= kMaxAge; a++) {
@@ -428,24 +436,40 @@ void LockControl(int64_t tick)
         const double overrun = (double)S.winOverruns / std::max(1, S.winFrames);
         const double hz = 1e9 / S.tickPeriod;
         if (g_config.frameLock < 0) {
-            if ((overrun > 0.05 || need > cap) && S.lockN < 6) {
+            const bool bad = (overrun > 0.05 && S.winOverruns > 1) || need > cap;  // one hitch is not a verdict
+            if (bad) S.nDownStreak = 0;
+            if (bad && S.lockN < 6) {
                 S.lockN++;
-                if (S.nDecreasedAt >= 0 && (double)(tick - S.nDecreasedAt) * S.tickPeriod < 30e9)
-                    S.nHoldUntil = tick + (int64_t)(120e9 / S.tickPeriod);  // it bounced: stay longer
+                if (S.probing) {  // the faster rate did not hold: wait longer before the next try
+                    S.nHoldUntil = tick + (int64_t)(S.probeBackoff * 1e9 / S.tickPeriod);
+                    S.probeBackoff = std::min(300.0, S.probeBackoff * 2);
+                }
+                S.probing = false;
                 S.nDownStreak = 0;
                 Log("frame lock: %.1f fps (every %d headset frames at %.1f Hz): game overran %.0f%% of its slots, "
                     "%.0f%% of pairs needed more than %d headset frames",
                     hz / S.lockN, S.lockN, hz, overrun * 100, n ? 100.0 * (n - std::min(sum, n)) / n : 0.0, cap);
-            } else if (n >= 10 && S.lockN > 1 && S.winOverruns == 0 && need <= S.lockN - 1 && tick >= S.nHoldUntil) {
-                if (++S.nDownStreak >= 5) {
-                    S.lockN--;
-                    S.nDecreasedAt = tick;
-                    S.nDownStreak = 0;
-                    Log("frame lock: %.1f fps (every %d headset frames at %.1f Hz): pairs were ready within %d",
-                        hz / S.lockN, S.lockN, hz, need);
+            } else if (!bad) {
+                if (S.probing && n >= 10) S.probeGood++;
+                if (S.probing && S.probeGood >= 5) {  // ~10 s of full windows
+                    S.probing = false;  // the faster rate held
+                    S.probeBackoff = 30;
+                    Log("frame lock: %.1f fps holds", hz / S.lockN);
                 }
-            } else {
-                S.nDownStreak = 0;
+                if (n >= 10 && S.lockN > 1 && S.winOverruns <= 1 && tick >= S.nHoldUntil) {  // one hitch (autosave, loading) is not a verdict
+                    if (++S.nDownStreak >= 5) {
+                        S.lockN--;
+                        S.probing = true;
+                        S.probeAt = tick;
+                        S.probeGood = 0;
+                        S.probeGrace = true;
+                        S.nDownStreak = 0;
+                        Log("frame lock: trying %.1f fps (every %d headset frames at %.1f Hz)", hz / S.lockN, S.lockN,
+                            hz);
+                    }
+                } else {
+                    S.nDownStreak = 0;
+                }
             }
         }
         const int capNow = std::min(kMaxAge, (2 + S.lag) * S.lockN);
@@ -477,7 +501,12 @@ void LockReset()
     std::fill(std::begin(S.winAge), std::end(S.winAge), 0);
     S.winPairs = S.winDropped = S.winFrames = S.winOverruns = 0;
     S.nDownStreak = S.dDownStreak = 0;
-    S.nDecreasedAt = S.nHoldUntil = -1;
+    S.nHoldUntil = -1;
+    S.probing = false;
+    S.probeGood = 0;
+    S.probeGrace = false;
+    S.probeAt = -1;
+    S.probeBackoff = 30;
 }
 
 // Compositor, right after xrWaitFrame: advance the headset frame clock (refreshes the runtime
