@@ -5,7 +5,7 @@
 static const char* kShader = R"(
 cbuffer C : register(b0)
 {
-    float2 scale; float decode; float pad;
+    float2 scale; float decode; float srcX;              // srcX: first source column (side-by-side halves)
     float2 cursorPos; float cursorUnit; float cursorOn;   // cursor tip in source pixels, size of one arrow unit
 };
 Texture2D<float4> src : register(t0);
@@ -44,7 +44,7 @@ bool InArrow(float2 q)
 float4 ps(V i) : SV_Target
 {
     float2 sp = i.pos.xy * scale;
-    float4 c = src.Load(int3(sp, 0));
+    float4 c = src.Load(int3(sp + float2(srcX, 0), 0));
     c.rgb = saturate(c.rgb);
     if (cursorOn > 0.5) {
         float2 q = (sp - cursorPos) / cursorUnit;
@@ -172,7 +172,8 @@ void Blitter::Shutdown()
 }
 
 void Blitter::Record(ID3D12GraphicsCommandList* cl, ID3D12Resource* src, DXGI_FORMAT srcFormat,
-                     D3D12_CPU_DESCRIPTOR_HANDLE rtv, UINT dstW, UINT dstH, const CursorDraw* cursor)
+                     D3D12_CPU_DESCRIPTOR_HANDLE rtv, UINT dstW, UINT dstH, const CursorDraw* cursor, UINT srcX,
+                     UINT srcW)
 {
     // Ring of 16 descriptors; at most a few blits are in flight at once.
     UINT slot = m_srvNext++ % 16;
@@ -189,8 +190,9 @@ void Blitter::Record(ID3D12GraphicsCommandList* cl, ID3D12Resource* src, DXGI_FO
     m_device->CreateShaderResourceView(src, &sd, cpu);
 
     D3D12_RESOURCE_DESC srcDesc = src->GetDesc();
-    float consts[8] = {(float)srcDesc.Width / (float)dstW, (float)srcDesc.Height / (float)dstH,
-                       m_decodeSrgb ? 1.0f : 0.0f, 0.0f, 0, 0, 1, 0};
+    if (srcW == 0 || srcX + srcW > (UINT)srcDesc.Width) srcX = 0, srcW = (UINT)srcDesc.Width;
+    float consts[8] = {(float)srcW / (float)dstW, (float)srcDesc.Height / (float)dstH,
+                       m_decodeSrgb ? 1.0f : 0.0f, (float)srcX, 0, 0, 1, 0};
     if (cursor && cursor->visible) {
         consts[4] = cursor->x;
         consts[5] = cursor->y;

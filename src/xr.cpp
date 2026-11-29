@@ -10,6 +10,7 @@
 #include "xr.h"
 #include "blit.h"
 #include "config.h"
+#include "display.h"
 #include "log.h"
 #include "profile.h"
 #include "window.h"
@@ -30,6 +31,9 @@ namespace {
 
 constexpr int kRing = 16;
 constexpr int kAllocs = 3;
+// Largest presentLag: a frame record (ring slot target % kRing) must survive from GetView until its
+// Present, with room for the frames in between.
+constexpr int kMaxLag = kRing / 2;
 
 struct FrameRecord {
     uint64_t frame = ~0ull;
@@ -39,6 +43,16 @@ struct FrameRecord {
     float    yaw = 0;  // game heading of the camera anchor the image was rendered with (radians)
     bool     hasYaw = false;
     uint32_t turnGen = 0;  // turn history it belongs to (see State::turnGen)
+    // Two-plane frame: both eyes in this one image. 'pose' is then the head pose the camera is placed
+    // at; the eyes' raw LOCAL poses and rendered frusta are here (from one xrLocateViews).
+    bool     both = false;
+    bool     committed = false;  // the mod placed the camera for it (CommitView)
+    bool     latched = false;    // the engine renders it with two planes (BeginStereoFrame)
+    bool     rejected = false;   // a render of it was mono after all: never shown as a pair
+    XrPosef  eyePose[2]{};
+    XrFovf   eyeFov[2]{};
+    StereoFrame planes{};        // what the display planes were given (backbuffer rectangles)
+    EyeView  headView{};         // what GetView handed out for it
 };
 
 // Turning by mouse, stick or vehicle (the camera anchor's heading in the game world) is invisible
@@ -79,7 +93,7 @@ struct State {
     std::mutex           chainMtx;  // swapchain acquire/release (game thread) vs xrEndFrame (compositor)
     uint64_t             chainGen = 0;  // bumped (under chainMtx) whenever swapchains are destroyed
     bool                 compUsingChains = false;  // compositor is between acquire and xrEndFrame
-    UINT                 chainFailW = 0, chainFailH = 0;  // size whose swapchain build failed
+    UINT                 chainFailW = 0, chainFailH = 0, chainFailEyeW = 0;  // size whose swapchain build failed
 
     // compositor thread GPU objects (staging -> swapchain copies)
     ID3D12CommandAllocator*    cAlloc[3] = {};
@@ -214,6 +228,12 @@ struct State {
     int                        allocIndex = 0;
     Blitter                    blit;
 
+    // two-plane stereo (displayPlanes=4): the mod reports when it cannot be used (upscaler on)
+    bool           stereoBlocked = false;
+    // the headset's views cannot share one culling frustum (a view edge 90 degrees or more off the
+    // head axis): eyes alternate for the rest of the session
+    bool           planesUnfit = false;
+
     char status[256] = "not started";
 };
 
@@ -222,6 +242,15 @@ State S;
 // Frames alternate between the eyes, and the simulation is frozen on the second frame of each pair.
 int  EyeOfFrame(uint64_t f) { return (int)((f + (uint64_t)g_config.eyeOrder) & 1); }
 bool IsSecondOfPair(uint64_t f) { return ((f + (uint64_t)g_config.syncPhase) & 1) == 1; }
+
+// Two-plane stereo: every game frame renders both eyes (no pairs of frames, no simulation freeze).
+// Needs displayPlanes=4 with the display hook live, and nothing blocking it. Caller holds S.mtx.
+// Needs asynchronous submission: only the staging textures let a pair be published at once
+// (synchronous mode writes the swapchain images directly, one eye at a time).
+bool PlanesMode()
+{
+    return g_config.displayPlanes == 4 && DisplayPlanesActive() == 4 && !S.stereoBlocked && !S.planesUnfit && S.async;
+}
 
 double Seconds(const LARGE_INTEGER& a, const LARGE_INTEGER& b)
 {
@@ -442,19 +471,30 @@ bool WaitGpuIdle()
     return false;
 }
 
-void DestroySwapchains()
+// The eye chains and/or the menu quad chain. Their RTV heap stays (DestroySwapchains releases it).
+// drained: the caller has just drained the GPU (no second wait)
+void DestroyChains(bool eyes, bool quad, bool drained = false)
 {
-    bool idle = WaitGpuIdle();
+    bool idle = drained || WaitGpuIdle();
     std::lock_guard<std::mutex> chains(S.chainMtx);  // never while the compositor submits them
     S.chainGen++;
-    DestroyChain(S.eyes[0], idle);
-    DestroyChain(S.eyes[1], idle);
-    DestroyChain(S.quad, idle);
+    if (eyes) {
+        DestroyChain(S.eyes[0], idle);
+        DestroyChain(S.eyes[1], idle);
+        S.eyeValid[0] = S.eyeValid[1] = false;
+        S.pairReady = false;
+        S.pairMask = 0;
+    }
+    if (quad) {
+        DestroyChain(S.quad, idle);
+        S.quadValid = false;
+    }
+}
+
+void DestroySwapchains()
+{
+    DestroyChains(true, true);
     if (S.rtvHeap) S.rtvHeap->Release(), S.rtvHeap = nullptr;
-    S.eyeValid[0] = S.eyeValid[1] = false;
-    S.pairReady = false;
-    S.pairMask = 0;
-    S.quadValid = false;
 }
 
 void DestroySession()
@@ -494,7 +534,7 @@ bool InitGpu()
     if (FAILED(S.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
                                                  nullptr, IID_PPV_ARGS(&S.readback))))
         S.readback = nullptr;
-    S.lag = std::max(0, g_config.presentLag);
+    S.lag = std::clamp(g_config.presentLag, 0, kMaxLag);
     S.async = g_config.asyncSubmit;
     return true;
 }
@@ -596,6 +636,8 @@ void ProcessSamples()
             FinishCalibration("confirmed");
         } else if (++S.calibRounds > 4) {
             FinishCalibration("did not converge, keeping current value");
+        } else if (clear && S.lag + best > kMaxLag) {
+            FinishCalibration("measured latency out of range, keeping current value");
         } else if (clear) {
             S.lag += best;
             Log("latency calibration: adjusting presentLag by %d", best);
@@ -626,6 +668,7 @@ bool InitInstance()
 
 bool InitSession()
 {
+    S.planesUnfit = false;  // another headset may fit one culling frustum
     XrSystemGetInfo sgi{XR_TYPE_SYSTEM_GET_INFO};
     sgi.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
     XrResult r = xrGetSystem(S.instance, &sgi, &S.system);
@@ -764,29 +807,49 @@ bool CreateChain(Chain& c, uint32_t w, uint32_t h, UINT rtvOffset, UINT stagingR
     return true;
 }
 
-bool EnsureSwapchains(UINT w, UINT h)
+// Eye chains are eyeW x h (half the backbuffer in two-plane mode), the menu quad is the whole w x h.
+// Only the chains whose size changed are rebuilt: switching between two-plane (half-width eyes) and
+// alternating (full-width eyes) frames keeps the menu quad and its last image.
+bool EnsureSwapchains(UINT w, UINT h, UINT eyeW)
 {
-    if (S.eyes[0].handle && S.eyes[1].handle && S.quad.handle && S.eyes[0].w == w && S.eyes[0].h == h)
-        return true;
+    const bool eyesOk = S.eyes[0].handle && S.eyes[1].handle && S.eyes[0].w == eyeW && S.eyes[1].w == eyeW &&
+                        S.eyes[0].h == h && S.eyes[1].h == h;
+    const bool quadOk = S.quad.handle && S.quad.w == w && S.quad.h == h;
+    if (eyesOk && quadOk) return true;
     // a failed build is not retried every frame for the same size (only after a new session)
-    if (w == S.chainFailW && h == S.chainFailH) return false;
+    if (w == S.chainFailW && h == S.chainFailH && eyeW == S.chainFailEyeW) return false;
     if (S.compUsingChains) return false;  // compositor is submitting them; rebuild on a later frame
-    DestroySwapchains();
-    D3D12_DESCRIPTOR_HEAP_DESC hd = {};
-    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-    hd.NumDescriptors = 29;  // 3 chains x 8 swapchain images + 2+2+1 staging textures
-    if (FAILED(S.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&S.rtvHeap)))) return false;
-    S.rtvInc = S.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    if (!S.rtvHeap) {
+        D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        hd.NumDescriptors = 29;  // 3 chains x 8 swapchain images + 2+2+1 staging textures
+        if (FAILED(S.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&S.rtvHeap)))) return false;
+        S.rtvInc = S.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    }
+    // Queued copies may still use the old images: nothing is changed unless the GPU drains (else a
+    // later frame tries again), and both sets are judged by that one drain.
+    const bool destroyEyes = !eyesOk && (S.eyes[0].handle || S.eyes[1].handle);
+    const bool destroyQuad = !quadOk && S.quad.handle;
+    if ((destroyEyes || destroyQuad) && !WaitGpuIdle()) return false;
     int sets = S.async ? 2 : 0;
-    if (!CreateChain(S.eyes[0], w, h, 0, 24, sets) || !CreateChain(S.eyes[1], w, h, 8, 26, sets) ||
-        !CreateChain(S.quad, w, h, 16, 28, S.async ? 1 : 0)) {
-        Log("could not create the OpenXR swapchains %ux%u", w, h);
+    bool ok = true;
+    if (!eyesOk) {
+        if (destroyEyes) DestroyChains(true, false, true);
+        ok = CreateChain(S.eyes[0], eyeW, h, 0, 24, sets) && CreateChain(S.eyes[1], eyeW, h, 8, 26, sets);
+    }
+    if (ok && !quadOk) {
+        if (destroyQuad) DestroyChains(false, true, true);
+        ok = CreateChain(S.quad, w, h, 16, 28, S.async ? 1 : 0);
+    }
+    if (!ok) {
+        Log("could not create the OpenXR swapchains %ux%u (eyes %ux%u)", w, h, eyeW, h);
         DestroySwapchains();  // no half-built set (the size check above looks at every chain)
-        S.chainFailW = w, S.chainFailH = h;
+        S.chainFailW = w, S.chainFailH = h, S.chainFailEyeW = eyeW;
         return false;
     }
-    S.chainFailW = S.chainFailH = 0;
-    Log("OpenXR swapchains created %ux%u", w, h);
+    S.chainFailW = S.chainFailH = S.chainFailEyeW = 0;
+    if (!eyesOk) Log("OpenXR eye swapchains created %ux%u", eyeW, h);
+    if (!quadOk) Log("OpenXR menu swapchain created %ux%u", w, h);
     return true;
 }
 
@@ -941,7 +1004,7 @@ void RecordMirror(ID3D12Resource* bb, Mirror mode)
 }
 
 bool CopyToChain(Chain& chain, ID3D12Resource* bb, DXGI_FORMAT bbFormat, bool sampleMarker = false,
-                 Mirror mirror = Mirror::None, const CursorDraw* cursor = nullptr)
+                 Mirror mirror = Mirror::None, const CursorDraw* cursor = nullptr, UINT srcX = 0, UINT srcW = 0)
 {
     // Async mode draws into the chain's staging texture and never calls OpenXR here: on some
     // runtimes (Quest via Steam Link) swapchain calls block until the next headset refresh, which
@@ -995,7 +1058,7 @@ bool CopyToChain(Chain& chain, ID3D12Resource* bb, DXGI_FORMAT bbFormat, bool sa
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = chain.rtvBase;
     rtv.ptr += (SIZE_T)idx * S.rtvInc;
     if (S.async) rtv = chain.stagingRtv[chain.writeSet];
-    S.blit.Record(S.cl, bb, bbFormat, rtv, chain.w, chain.h, cursor);
+    S.blit.Record(S.cl, bb, bbFormat, rtv, chain.w, chain.h, cursor, srcX, srcW);
 
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
@@ -1022,6 +1085,30 @@ bool CopyToChain(Chain& chain, ID3D12Resource* bb, DXGI_FORMAT bbFormat, bool sa
 // Frustum that the game renders for an eye given the backbuffer aspect, plus the matching
 // setFovY / setProjectionOffset parameters. GIANTS builds its projection as
 //   t = tan(fovY/2), w = t*aspect, left/right = 2w*offX -/+ w, bottom/top = 2t*offY -/+ t
+// The frustum rendered for an eye on an image of the given aspect (width / height): the eye's field
+// of view, centred when symmetricFrustum is on, widened in one direction to the image's aspect (the
+// image is never stretched). t = tangents left, right, bottom, top; 'rendered' = the same as angles
+// (what is submitted to OpenXR).
+void FitTangents(const XrFovf& eye, float aspect, float t[4], XrFovf& rendered)
+{
+    float l = tanf(eye.angleLeft), r = tanf(eye.angleRight);
+    float d = tanf(eye.angleDown), u = tanf(eye.angleUp);
+    if (g_config.symmetricFrustum) {
+        // Centred frustum enclosing the eye's field of view. Some screen-space effects rebuild
+        // positions assuming a centred projection; costs some extra pixels at the edges.
+        float h = std::max(r, -l), v = std::max(u, -d);
+        l = -h, r = h, d = -v, u = v;
+    }
+    float cx = 0.5f * (r + l), cy = 0.5f * (u + d);
+    float halfH = std::max(0.5f * (u - d), 0.5f * (r - l) / aspect);
+    float halfW = halfH * aspect;
+    t[0] = cx - halfW, t[1] = cx + halfW, t[2] = cy - halfH, t[3] = cy + halfH;
+    rendered.angleLeft = atanf(t[0]);
+    rendered.angleRight = atanf(t[1]);
+    rendered.angleDown = atanf(t[2]);
+    rendered.angleUp = atanf(t[3]);
+}
+
 void ComputeProjection(const XrFovf& eye, float aspect, EyeView& out, XrFovf& rendered)
 {
     float l = tanf(eye.angleLeft), r = tanf(eye.angleRight);
@@ -1038,22 +1125,12 @@ void ComputeProjection(const XrFovf& eye, float aspect, EyeView& out, XrFovf& re
             Log("  recommended render size for the centred frustum: %ux%u (current %ux%u)", w, h, S.bbW, S.bbH);
         }
     }
-    if (g_config.symmetricFrustum) {
-        // Centred frustum enclosing the eye's field of view. Some screen-space effects rebuild
-        // positions assuming a centred projection; costs some extra pixels at the edges.
-        float h = std::max(r, -l), v = std::max(u, -d);
-        l = -h, r = h, d = -v, u = v;
-    }
-    float cx = 0.5f * (r + l), cy = 0.5f * (u + d);
-    float halfH = std::max(0.5f * (u - d), 0.5f * (r - l) / aspect);
-    float halfW = halfH * aspect;
+    float t[4];
+    FitTangents(eye, aspect, t, rendered);
+    float halfW = 0.5f * (t[1] - t[0]), halfH = 0.5f * (t[3] - t[2]);
     out.fovY = 2.0f * atanf(halfH);
-    out.offX = cx / (2.0f * halfW);
-    out.offY = cy / (2.0f * halfH);
-    rendered.angleLeft = atanf(cx - halfW);
-    rendered.angleRight = atanf(cx + halfW);
-    rendered.angleDown = atanf(cy - halfH);
-    rendered.angleUp = atanf(cy + halfH);
+    out.offX = 0.5f * (t[1] + t[0]) / (2.0f * halfW);
+    out.offY = 0.5f * (t[3] + t[2]) / (2.0f * halfH);
 }
 
 // Debug: writes the backbuffer (half resolution) to x64\fs25vr_dump_<frame>_eye<n>.bmp. Stalls the GPU.
@@ -1146,6 +1223,185 @@ void DumpBackbuffer(ID3D12Resource* bb, int eye)
         buf->Unmap(0, nullptr);
     }
     buf->Release();
+}
+
+// ---------------------------------------------------------------------------------------------
+// two-plane stereo (displayPlanes=4)
+
+// Normalised average of two orientations along the shortest arc.
+XrQuaternionf QAverage(const XrQuaternionf& a, XrQuaternionf b)
+{
+    if (a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w < 0) b = {-b.x, -b.y, -b.z, -b.w};
+    XrQuaternionf q{a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w};
+    float n = sqrtf(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    if (n < 1e-6f) return a;
+    return {q.x / n, q.y / n, q.z / n, q.w / n};
+}
+
+// GetView for a two-plane frame: ONE xrLocateViews gives both eyes for one display time (one head
+// pose, like a stereo camera); the camera goes to the head pose between them and each display plane
+// adds its eye's pose relative to it (BeginStereoFrame). Caller holds S.mtx.
+bool GetHeadView(uint64_t target, EyeView& out)
+{
+
+    XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
+    li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    li.displayTime = S.predictedTime + (XrTime)(S.lag + (S.async ? 1 : 0)) * S.predictedPeriod;
+    li.space = S.local;
+    XrViewState vs{XR_TYPE_VIEW_STATE};
+    XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+    uint32_t n = 0;
+    if (XR_FAILED(xrLocateViews(S.session, &li, &vs, 2, &n, views)) || n != 2) return false;
+    if (!(vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT)) return false;
+
+    if (g_config.debugEyeCant != 0) {
+        // Test of the canted-display path on any headset: each eye turned outward about its own up
+        // axis, both for rendering and in the submitted pose, so the image must still look right
+        // (with less overlap). A wrong rotation convention shows as double vision.
+        for (int e = 0; e < 2; e++) {
+            float a = (e == 0 ? 0.5f : -0.5f) * g_config.debugEyeCant / 57.2958f;  // left eye turns left (+Y)
+            views[e].pose.orientation = QMul(views[e].pose.orientation, {0, sinf(a), 0, cosf(a)});
+        }
+    }
+    FrameRecord& rec = S.ring[target % kRing];
+    rec = FrameRecord{};
+    rec.frame = target;
+    rec.both = true;
+    for (int e = 0; e < 2; e++) {
+        rec.eyePose[e] = views[e].pose;
+        rec.eyeFov[e] = views[e].fov;
+    }
+    const XrVector3f& a = views[0].pose.position;
+    const XrVector3f& b = views[1].pose.position;
+    rec.pose.position = {0.5f * (a.x + b.x), 0.5f * (a.y + b.y), 0.5f * (a.z + b.z)};
+    rec.pose.orientation = QAverage(views[0].pose.orientation, views[1].pose.orientation);
+
+    // the camera's own field of view (anything in the engine that reads it, e.g. LOD): vertical,
+    // enclosing both eyes; the planes override the projection itself
+    float up = std::max(tanf(views[0].fov.angleUp), tanf(views[1].fov.angleUp));
+    float down = std::max(-tanf(views[0].fov.angleDown), -tanf(views[1].fov.angleDown));
+    out.fovY = 2.0f * atanf(std::max(up, down));
+    out.offX = out.offY = 0;
+
+    XrPosef p = PoseCompose(PoseInverse(S.recenter), rec.pose);
+    float s = g_config.worldScale;
+    out.eye = 0;
+    out.pos[0] = p.position.x * s;
+    out.pos[1] = p.position.y * s;
+    out.pos[2] = p.position.z * s;
+    out.quat[0] = p.orientation.x;
+    out.quat[1] = p.orientation.y;
+    out.quat[2] = p.orientation.z;
+    out.quat[3] = p.orientation.w;
+    out.frame = target;
+    out.second = false;
+    rec.headView = out;
+    S.cached = out;
+    S.cachedFrame = target;
+    return true;
+}
+
+// The two planes' views for a committed two-plane frame: eye poses relative to the head pose, each
+// eye's frustum fitted to its plane, and one culling frustum enclosing both. Caller holds S.mtx.
+void BuildStereoFrame(FrameRecord& rec, uint32_t bbW, uint32_t bbH, StereoFrame& f)
+{
+    f = StereoFrame{};
+    const uint32_t half = bbW / 2;  // equal halves side by side (an odd last column stays unused)
+    const XrPosef invHead = PoseInverse(rec.pose);
+    const float s = g_config.worldScale;
+    XrQuaternionf rel[2];
+    XrVector3f relPos[2];
+    float recScale[2] = {1, 1};
+    for (int e = 0; e < 2; e++) {
+        StereoPlane& pl = f.plane[e];
+        pl.x = e == 0 ? 0 : half;
+        pl.w = half;
+        pl.h = bbH;
+        XrPosef r = PoseCompose(invHead, rec.eyePose[e]);
+        rel[e] = r.orientation;
+        relPos[e] = {r.position.x * s, r.position.y * s, r.position.z * s};
+        pl.pos[0] = relPos[e].x, pl.pos[1] = relPos[e].y, pl.pos[2] = relPos[e].z;
+        pl.quat[0] = r.orientation.x, pl.quat[1] = r.orientation.y;
+        pl.quat[2] = r.orientation.z, pl.quat[3] = r.orientation.w;
+        XrFovf rendered;
+        const XrFovf& raw = rec.eyeFov[e];
+        FitTangents(raw, (float)pl.w / (float)pl.h, pl.tan, rendered);
+        if (e == 0) {
+            // the frustum's span before fitting it to the plane / the eye's own span (which the
+            // runtime's recommended size covers): independent of the current plane shape
+            float l = tanf(raw.angleLeft), r = tanf(raw.angleRight), d = tanf(raw.angleDown), u = tanf(raw.angleUp);
+            float sw = g_config.symmetricFrustum ? 2.0f * std::max(r, -l) : r - l;
+            float sh = g_config.symmetricFrustum ? 2.0f * std::max(u, -d) : u - d;
+            recScale[0] = sw / std::max(1e-4f, r - l);
+            recScale[1] = sh / std::max(1e-4f, u - d);
+        }
+        rec.eyeFov[e] = rendered;  // submitted with the image
+    }
+
+    // Culling frustum in head axes: the tangents of every eye frustum edge (eye rotation applied),
+    // then the apex moved back (+Z) until both eye positions are inside. A cone that contains a
+    // point and all of that point's ray directions contains that point's whole frustum. Depth: an
+    // eye's far corner (eye + far * d, d = (tx, ty, -1) rotated) lies at head depth far * -d.z plus
+    // the eye's own depth, which a rotated eye makes more than far: the display hook scales the
+    // culling far distance by cullFarScale and adds cullFarAdd. The near plane, measured from the
+    // apex behind the eyes, is nearer than the eyes' own (conservative).
+    // The near distance is scaled by the smallest such forward component: an eye's near corner lies
+    // at head depth (from the apex) >= near * -d.z, as the apex is behind both eyes.
+    constexpr float kMinFwd = 0.001f;  // tangent 1000
+    float maxFwd = 1.0f, minFwd = 1.0f;
+    float t[4] = {1e9f, -1e9f, 1e9f, -1e9f};
+    for (int e = 0; e < 2; e++) {
+        const float* et = f.plane[e].tan;
+        for (int i = 0; i < 4; i++) {
+            XrVector3f d = QRot(rel[e], {et[i & 1], et[2 + (i >> 1)], -1.0f});
+            float fwd = -d.z;
+            maxFwd = std::max(maxFwd, fwd);
+            if (fwd < kMinFwd) {
+                // an edge at or beyond ~89.9 degrees off the head's forward axis: no frustum holds
+                // it (BeginStereoFrame then falls back to alternating eyes)
+                f.cullClipped = true;
+                fwd = kMinFwd;
+            }
+            minFwd = std::min(minFwd, fwd);
+            t[0] = std::min(t[0], d.x / fwd), t[1] = std::max(t[1], d.x / fwd);
+            t[2] = std::min(t[2], d.y / fwd), t[3] = std::max(t[3], d.y / fwd);
+        }
+    }
+    t[0] = std::min(t[0], -0.01f), t[1] = std::max(t[1], 0.01f);
+    t[2] = std::min(t[2], -0.01f), t[3] = std::max(t[3], 0.01f);
+    float back = 0;
+    for (int e = 0; e < 2; e++) {
+        const XrVector3f& q = relPos[e];
+        // forward distance from the apex (0,0,back) to q is back - q.z; need t0 <= q.x/(back-q.z) <= t1
+        back = std::max(back, q.z + (q.x < 0 ? q.x / t[0] : q.x / t[1]));
+        back = std::max(back, q.z + (q.y < 0 ? q.y / t[2] : q.y / t[3]));
+    }
+    f.cullPos[0] = 0, f.cullPos[1] = 0, f.cullPos[2] = back;
+    memcpy(f.cullTan, t, sizeof(t));
+    f.cullFarScale = maxFwd;
+    f.cullNearScale = minFwd;
+    float eyeDepth = 0;
+    for (int e = 0; e < 2; e++) eyeDepth = std::max(eyeDepth, -relPos[e].z);
+    f.cullFarAdd = back + eyeDepth;
+
+    static ULONGLONG lastLog = 0;
+    if (GetTickCount64() - lastLog > 10000) {
+        lastLog = GetTickCount64();
+        for (int e = 0; e < 2; e++) {
+            const StereoPlane& pl = f.plane[e];
+            float angle = 2.0f * acosf(std::min(1.0f, fabsf(pl.quat[3]))) * 57.2958f;
+            Log("two-plane eye %d: offset %.1f %.1f %.1f mm, rotation %.2f deg, tangents l %.4f r %.4f b %.4f t %.4f, plane %u,0 %ux%u",
+                e, pl.pos[0] * 1000, pl.pos[1] * 1000, pl.pos[2] * 1000, angle, pl.tan[0], pl.tan[1], pl.tan[2],
+                pl.tan[3], pl.x, pl.w, pl.h);
+        }
+        Log("two-plane cull frustum: apex +%.1f mm back, tangents l %.4f r %.4f b %.4f t %.4f, near x%.4f, far x%.4f + %.1f mm",
+            back * 1000, t[0], t[1], t[2], t[3], f.cullNearScale, f.cullFarScale, f.cullFarAdd * 1000);
+        if (S.recW && S.recH) {
+            // backbuffer giving the runtime's recommended pixel density over the rendered frusta
+            UINT w = ((UINT)(S.recW * recScale[0]) + 7) & ~7u, h = ((UINT)(S.recH * recScale[1]) + 7) & ~7u;
+            Log("  recommended game resolution for two planes: %ux%u (current %ux%u)", 2 * w, h, bbW, bbH);
+        }
+    }
 }
 
 bool TryInit()
@@ -1276,22 +1532,69 @@ void CopyFrame(IDXGISwapChain* swap)
     S.bbW = (UINT)desc.Width;
     S.bbH = desc.Height;
 
-    if ((S.shouldRender || g_config.forceRender || S.async) && EnsureSwapchains(S.bbW, S.bbH)) {
+    // Each presented frame is routed by the layout it was RENDERED with (latched in the display hook),
+    // never by the current mode: with presentLag > 0 a mode change reaches Present frames later.
+    // A head view the engine did not render with two planes (the mod did not confirm placing the
+    // camera, or the frame was not two-plane after all) is one centred image: shown flat.
+    const FrameRecord& rec = S.ring[S.presentCount % kRing];
+    const bool current = rec.frame == S.presentCount;
+    const StereoPlane* pl = rec.planes.plane;
+    const bool both = current && rec.both && rec.latched && pl[0].w == S.bbW / 2 && pl[0].w > 0 &&
+                      pl[1].w == pl[0].w && pl[1].x == pl[0].w && pl[0].h == S.bbH && pl[1].h == S.bbH;
+    const bool stereo = current && (!rec.both || both);
+    // eye swapchains: half the backbuffer for two-plane frames, all of it for alternating eyes; flat
+    // frames keep whatever eye chains exist (no rebuild on every menu)
+    UINT eyeW = both ? pl[0].w : stereo ? S.bbW : (PlanesMode() ? S.bbW / 2 : S.bbW);
+    if (!stereo && S.eyes[0].handle && S.eyes[0].h == S.bbH) eyeW = S.eyes[0].w;  // flat: eyes untouched
+    if ((S.shouldRender || g_config.forceRender || S.async) && EnsureSwapchains(S.bbW, S.bbH, eyeW)) {
         // the game draws the OS cursor, which is not part of the backbuffer; draw one into the copy
         CursorDraw cursor;
         if (g_config.showCursor && CursorInBackbuffer(S.bbW, S.bbH, cursor.x, cursor.y)) {
             cursor.visible = true;
             cursor.unit = std::max(1.0f, (float)S.bbH / 1080.0f * 1.25f);
         }
-        const FrameRecord& rec = S.ring[S.presentCount % kRing];
-        bool stereo = rec.frame == S.presentCount;
         S.cur.shouldRender = S.shouldRender;
         S.cur.eye = stereo ? rec.eye : -1;
         if (stereo && S.dumpRemaining > 0) {
             DumpBackbuffer(bb, rec.eye);
             S.dumpRemaining--;
         }
-        if (stereo) {
+        if (both) {
+            if (S.calibrating && !IsCalibFormat(desc.Format))
+                FinishCalibration("backbuffer format cannot be sampled, keeping configured value");
+            S.pairMask = 0;  // nothing from alternating frames carries over
+            if (!S.lastWasStereo) S.eyeValid[0] = S.eyeValid[1] = false;  // stale images from before a menu
+            // Both halves, then the pair is published at once (async: the compositor takes it with its
+            // poses under the lock; a failed copy publishes nothing and the previous pair stays shown).
+            // The cursor is drawn only into the flat menu screen: in one eye it would not fuse.
+            bool ok = true;
+            for (int e = 0; e < 2 && ok; e++) {
+                ok = CopyToChain(S.eyes[e], bb, desc.Format, e == 0 && S.calibrating, Mirror::None, nullptr, pl[e].x, pl[e].w);
+            }
+            if (ok && S.async) {
+                int set = S.eyes[0].writeSet;
+                S.readySet = set;
+                for (int e = 0; e < 2; e++) {
+                    S.readyPose[e] = rec.eyePose[e];
+                    S.readyFov[e] = rec.eyeFov[e];
+                    S.readyYaw[e] = rec.yaw;
+                    S.readyHasYaw[e] = rec.hasYaw;
+                    S.readyGen[e] = rec.turnGen;
+                    S.eyes[e].writeSet = set ^ 1;  // the next pair goes into the other textures
+                }
+                S.pairReady = true;
+            } else if (ok) {
+                for (int e = 0; e < 2; e++) {
+                    S.eyeValid[e] = true;
+                    S.eyePose[e] = rec.eyePose[e];
+                    S.eyeFov[e] = rec.eyeFov[e];
+                    S.eyeYaw[e] = rec.yaw;
+                    S.eyeHasYaw[e] = rec.hasYaw;
+                    S.eyeGen[e] = rec.turnGen;
+                }
+            }
+            S.mirrorValid = false;
+        } else if (stereo) {
             if (S.calibrating && !IsCalibFormat(desc.Format))
                 FinishCalibration("backbuffer format cannot be sampled, keeping configured value");
             Mirror m = EnsureMirror(bb) ? (rec.eye == 0 ? Mirror::Save : Mirror::Restore) : Mirror::None;
@@ -1345,7 +1648,8 @@ void CopyFrame(IDXGISwapChain* swap)
         S.lastWasStereo = stereo;
         if (!stereo) S.mirrorValid = false;
         if (g_config.debugLog)
-            Log("present %llu: %s eye %d", S.presentCount, stereo ? "stereo" : "flat", stereo ? rec.eye : -1);
+            Log("present %llu: %s eye %d", S.presentCount, both ? "two-plane" : stereo ? "stereo" : "flat",
+                stereo && !both ? rec.eye : -1);
     }
     bb->Release();
 }
@@ -1794,6 +2098,18 @@ bool GetView(EyeView& out)
         return true;
     }
 
+    // A view asked again for the same frame (cache reset in between, e.g. the mode changed) after
+    // the engine already rendered or rejected it as a two-plane frame: the record must stay as
+    // rendered, so the same head pose is returned whatever the mode is now.
+    const FrameRecord& used = S.ring[target % kRing];
+    if (used.frame == target && used.both && (used.latched || used.rejected)) {
+        out = used.headView;
+        S.cached = out;
+        S.cachedFrame = target;
+        return true;
+    }
+    if (PlanesMode()) return GetHeadView(target, out);
+
     int eye = EyeOfFrame(target);
     XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
     li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
@@ -1825,6 +2141,7 @@ bool GetView(EyeView& out)
     rec.eye = eye;
     rec.pose = views[eye].pose;
     rec.hasYaw = false;  // set by SetTurn once the mod has placed the camera
+    rec.both = rec.committed = rec.latched = false;
     ComputeProjection(views[eye].fov, (float)S.bbW / (float)S.bbH, out, rec.fov);
 
     XrPosef p = PoseCompose(PoseInverse(S.recenter), views[eye].pose);
@@ -1844,6 +2161,56 @@ bool GetView(EyeView& out)
     return true;
 }
 
+bool BeginStereoFrame(uint32_t bbW, uint32_t bbH, StereoFrame& out)
+{
+    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    if (!S.running || !PlanesMode() || bbW < 2 || bbH == 0) return false;
+    // the view the mod placed the camera for this frame (GetView's target)
+    uint64_t target = S.presentCount + (uint64_t)S.lag;
+    FrameRecord& rec = S.ring[target % kRing];
+    if (rec.frame != target || !rec.both || !rec.committed || rec.rejected) return false;
+    if (!rec.latched) {
+        BuildStereoFrame(rec, bbW, bbH, rec.planes);
+        if (rec.planes.cullClipped) {
+            S.planesUnfit = true;
+            rec.rejected = true;
+            Log("two-plane: an eye view reaches 90 degrees or more off the head axis, which one culling frustum cannot hold; eyes alternate");
+            return false;
+        }
+        rec.latched = true;
+    } else if (rec.planes.plane[0].w != bbW / 2 || rec.planes.plane[0].h != bbH) {
+        // a second render with another backbuffer size in the same frame renders mono: this
+        // frame is then not shown as a pair (for good: later renders do not re-arm it)
+        rec.latched = false;
+        rec.rejected = true;
+        return false;
+    }
+    out = rec.planes;
+    return true;
+}
+
+void CommitView(uint64_t frame)
+{
+    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    FrameRecord& rec = S.ring[frame % kRing];
+    if (rec.frame == frame && rec.both) rec.committed = true;
+}
+
+void SetStereoBlocked(bool blocked)
+{
+    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    if (blocked == S.stereoBlocked) return;
+    S.stereoBlocked = blocked;
+    S.cachedFrame = ~0ull;  // the next view is of the other kind
+    Log("two-plane stereo %s", blocked ? "blocked by the mod (upscaler or frame generation on): eyes alternate" : "allowed again");
+}
+
+bool StereoPlanesWanted()
+{
+    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    return S.running && PlanesMode();
+}
+
 void SetSymmetricFrustum(bool on)
 {
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
@@ -1857,7 +2224,7 @@ void SetTurn(double renderYaw, double liveYaw, double key, int context)
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
     if (!S.running) return;
     // the live heading, unwrapped against the previous sample
-    bool second = S.cachedFrame != ~0ull && IsSecondOfPair(S.cachedFrame);
+    bool second = !PlanesMode() && S.cachedFrame != ~0ull && IsSecondOfPair(S.cachedFrame);
     if (S.turnCount > 0) {
         const TurnSample& prev = S.turn[S.turnCount - 1];
         double yaw = prev.yaw + WrapAngle(liveYaw - prev.yaw);
@@ -1902,7 +2269,7 @@ void RequestRecenter()
 bool NextFrameIsSecondEye()
 {
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
-    if (!S.running || !S.lastWasStereo) return false;
+    if (!S.running || !S.lastWasStereo || PlanesMode()) return false;  // two planes: no frozen frames
     uint64_t next = S.presentCount + (uint64_t)S.lag;
     return IsSecondOfPair(next);
 }

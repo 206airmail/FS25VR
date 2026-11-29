@@ -79,7 +79,8 @@ The head position offset is remembered separately for each vehicle's cab and for
 | `menuDistance`, `menuWidth` | Placement of the flat menu screen (metres) |
 | `fitWindow`, `clipMouse`, `showCursor` | Desktop window fitting, keeping the mouse in the window, pointer in the headset |
 | `presentLag` | Starting guess for frame latency; measured automatically at VR start |
-| `displayPlanes` | Experimental, default 0 (off: nothing is hooked). Uses the engine's leftover multi-plane display path. 1 = probe: logs every call the engine makes to its display object, no visible change. 2 = renders two views (eyes 64 mm apart) side by side in one frame on the desktop window; turn the mod's VR camera off (F9) and DLSS/FSR/XeSS off. 3 = as 2, with the second view's render origin also moved (try only if 2 shows the right half empty or wrong). No headset output yet. |
+| `displayPlanes` | Experimental, default 0 (off: nothing is hooked). Uses the engine's leftover multi-plane display path. 1 = probe: logs every call the engine makes to its display object, no visible change. 2 = renders two views (eyes 64 mm apart) side by side in one frame on the desktop window; turn the mod's VR camera off (F9) and DLSS/FSR/XeSS off. 3 = as 2, with the second view's render origin also moved (try only if 2 shows the right half empty or wrong). **4 = headset: both eyes are rendered in one game frame** (each eye updates at the full frame rate, no simulation freeze). Set the game resolution to two eye widths side by side (the log suggests one: "recommended game resolution for two planes"); the desktop window shows both eyes. Needs DLSS, FSR, XeSS, DLAA and frame generation off (use TAA); while any of them is on, eyes alternate as with 0. Also needs `asyncSubmit=1` (the default). |
+| `debugEyeCant` | Debug for `displayPlanes=4`, default 0: turns each eye outward by this many degrees (as on headsets with angled displays). The image must still look right, with less overlap between the eyes. |
 | `profile`, `debugLog` | Diagnostics: GPU timing, a per-frame CSV, verbose logging |
 
 ## How it works
@@ -90,6 +91,8 @@ The head position offset is remembered separately for each vehicle's cab and for
 | `FS25_VR` mod | Every frame it asks the bridge which eye to draw. It then places the game camera at that eye's exact position and orientation, with that eye's field of view. |
 
 Eyes are rendered alternately: one game frame per eye. Each image goes to the headset with the pose it was rendered from, and the OpenXR compositor re-aligns both eyes to your current head pose every refresh.
+
+With `displayPlanes=4` (experimental) the game renders both eyes in one frame instead, through a multi-view display path the engine still contains: the mod places the camera between your eyes, and each eye's view adds that eye's own offset, rotation and field of view. The bridge copies each half of the frame to its eye.
 
 ## Known limitations
 

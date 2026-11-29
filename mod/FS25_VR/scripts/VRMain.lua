@@ -303,6 +303,7 @@ function VRMod:applyEye(cam, anchorFn)
     if cam == nil or cam == 0 then
         return false
     end
+    self:updatePlaneBlocker()  -- before getView, which hands out head or eye views accordingly
     local ok, eye, px, py, pz, qx, qy, qz, qw, fovY, offX, offY, frame, second = self.api.getView()
     if not ok then
         return false
@@ -354,6 +355,10 @@ function VRMod:applyEye(cam, anchorFn)
     s.vfov = fovY
     s.applied = true
     s.projApplied = true
+    -- two-plane mode (bridge 0.1.12+): only a frame whose camera is placed renders both eyes
+    if self.api.commitView ~= nil then
+        self.api.commitView(frame)
+    end
     self.lastFrame = frame
     self.markerFrame = frame
     -- The headset turns each image by the heading change since it was rendered, so turns by
@@ -695,6 +700,84 @@ end
 
 ---------------------------------------------------------------------------------------------------
 
+-- The engine runs its upscalers (DLSS, FSR, XeSS, also as DLAA/native AA) and frame generation for
+-- display plane 0 only. With any of them on, both eyes cannot be rendered in one frame
+-- (displayPlanes=4); the bridge then alternates eyes. Returns the name of the first one that is on.
+function VRMod.getPlaneBlocker()
+    -- A setting this game has (its enum exists) but whose state cannot be read counts as on: two-plane
+    -- rendering is only used when every one of them is known to be off.
+    local function state(enum, getter, offValue)
+        if enum == nil then
+            return "off"  -- not in this game version
+        end
+        if getter == nil or offValue == nil then
+            return "unknown"
+        end
+        local ok, value = pcall(getter)
+        if not ok or value == nil then
+            return "unknown"
+        end
+        return value ~= offValue and "on" or "off"
+    end
+    local checks = {
+        {"DLSS", DLSSQuality, getDLSSQuality, DLSSQuality ~= nil and DLSSQuality.OFF or nil},
+        {"XeSS", XeSSQuality, getXeSSQuality, XeSSQuality ~= nil and XeSSQuality.OFF or nil},
+        {"FSR 3/4", FidelityFxSR30Quality, getFidelityFxSR30Quality, FidelityFxSR30Quality ~= nil and FidelityFxSR30Quality.OFF or nil},
+        {"FSR 1", FidelityFxSRQuality, getFidelityFxSRQuality, FidelityFxSRQuality ~= nil and FidelityFxSRQuality.OFF or nil},
+    }
+    -- frame generation shares one enum: a backend exists when its getter does (the getter stands in
+    -- for the enum); its state is unknown if the getter fails or the OFF constant is missing
+    local fi = FrameInterpolationMode
+    local fiOff = fi ~= nil and fi.FRAME_INTERPOLATION_OFF or nil
+    for _, g in ipairs({{"DLSS", getDLSSFrameInterpolation}, {"XeSS", getXeSSFrameInterpolation},
+        {"FSR", getFidelityFxSR30FrameInterpolation}}) do
+        table.insert(checks, {g[1] .. " frame generation", g[2], g[2], fiOff})
+    end
+    for _, c in ipairs(checks) do
+        local s = state(c[2], c[3], c[4])
+        if s == "on" then
+            return c[1]
+        elseif s == "unknown" then
+            return c[1] .. " (setting unreadable)"
+        end
+    end
+    local aa = PostProcessAntiAliasing
+    if aa ~= nil then
+        local ok, value = false, nil
+        if getPostProcessAntiAliasing ~= nil then
+            ok, value = pcall(getPostProcessAntiAliasing)
+        end
+        if not ok or value == nil then
+            return "anti-aliasing (setting unreadable)"
+        end
+        if value ~= aa.OFF and value ~= aa.TAA then
+            return "anti-aliasing other than TAA (DLAA/FSR/XeSS)"
+        end
+    end
+    return nil
+end
+
+function VRMod:updatePlaneBlocker()
+    if self.api.setStereoBlocked == nil or self.api.displayPlanes == nil or self.api.displayPlanes() ~= 4 then
+        return
+    end
+    -- every frame (a few cheap engine getters): closing the settings menu must not render even one
+    -- two-plane frame with an upscaler that was just turned on
+    local blocker = VRMod.getPlaneBlocker()
+    if blocker ~= self.planeBlocker or self.planeBlockerChecked == nil then
+        self.planeBlocker = blocker
+        self.planeBlockerChecked = true
+        local inUse = self.api.setStereoBlocked(blocker ~= nil)
+        if blocker ~= nil then
+            log("both-eye rendering blocked by %s; eyes alternate", blocker)
+            self:showMessage("VR: turn " .. blocker .. " off to render both eyes in one frame")
+        elseif inUse then
+            log("both eyes render in one frame")
+            self:showMessage("VR: both eyes in one frame", true)
+        end
+    end
+end
+
 function VRMod:update(dt)
     if self.api == nil then
         return
@@ -719,6 +802,7 @@ function VRMod:update(dt)
             self.limiterOverridden = true
         end
         self:updateSSAO()
+        self:updatePlaneBlocker()
     end
     self:updateHud(running and self:isStereoAllowed())
     self:updateOffset(dt)

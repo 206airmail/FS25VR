@@ -139,11 +139,29 @@ int L_setTurn(lua_State* L)
     return 0;
 }
 
-// Experimental: the displayPlanes mode the engine is rendering with (0 = off, 2 = both eyes in
-// one frame as two display planes; the mod should then not move the camera per eye).
+// Experimental: the displayPlanes mode the engine is rendering with (0 = off, 2/3 = probe planes,
+// 4 = headset, both eyes in one frame).
 int L_displayPlanes(lua_State* L)
 {
     PushNumber(L, DisplayPlanesActive());
+    return 1;
+}
+
+// vr.commitView(frame): the camera is placed for the view getView returned for 'frame'. In
+// two-plane mode only a committed frame is rendered with both eyes (otherwise it is shown flat).
+int L_commitView(lua_State* L)
+{
+    double frame;
+    if (ArgNumber(L, 1, frame) && frame >= 0) vr::CommitView((uint64_t)frame);
+    return 0;
+}
+
+// vr.setStereoBlocked(blocked): two-plane stereo cannot be used now (upscaler or frame generation
+// on); getView then hands out alternating eyes. Returns whether two-plane stereo is in use.
+int L_setStereoBlocked(lua_State* L)
+{
+    vr::SetStereoBlocked(ArgBool(L, 1));
+    PushBool(L, vr::StereoPlanesWanted());
     return 1;
 }
 
@@ -171,6 +189,8 @@ int Hook_setStereoRendering(lua_State* L)
         {"setTurn", L_setTurn},
         {"status", L_status},
         {"displayPlanes", L_displayPlanes},
+        {"commitView", L_commitView},
+        {"setStereoBlocked", L_setStereoBlocked},
     };
     lua_createtable(L, 0, (int)std::size(funcs) + 1);
     for (auto& f : funcs) {
