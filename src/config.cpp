@@ -123,6 +123,17 @@ std::wstring Format(const Key& k)
     return s;
 }
 
+std::string g_settingsPath;                                    // SettingsPath()
+std::vector<std::pair<std::string, std::string>> g_startSettings;  // StartSettings()
+
+std::string Utf8(const std::wstring& w)
+{
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s(n, '\0');
+    if (n) WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
 std::wstring Widen(const std::string& s)
 {
     int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
@@ -292,6 +303,8 @@ void LoadConfig()
     } else {
         std::wstring dir = profile + L"modSettings\\FS25_VR\\";
         std::wstring path = dir + L"settings.xml";
+        g_settingsPath = Utf8(path);
+        std::replace(g_settingsPath.begin(), g_settingsPath.end(), '\\', '/');
         std::vector<std::pair<std::wstring, std::wstring>> entries;
         if (ReadSettings(path, entries)) {
             int applied = 0;
@@ -325,12 +338,26 @@ void LoadConfig()
         }
     }
 
+    g_startSettings.clear();
+    for (const Key& k : kKeys)
+        if (k.player) g_startSettings.emplace_back(Utf8(k.name), Utf8(Format(k)));
+
     Log("config: hudLayer=%d hudFollow=%d (%.0f deg) hud=%.2fm away, %.2fm wide, %.2fm up", C.hudLayer, C.hudFollow,
         C.hudFollowAngle, C.hudDistance, C.hudWidth, C.hudHeight);
     Log("config: enabled=%d forceNoVsync=%d presentLag=%d worldScale=%.2f menu=%.1fm/%.1fm fitWindow=%d syncEyes=%d/%d eyeOrder=%d symmetric=%d async=%d turn=%d displayPlanes=%d dlssStereo=%d frameLock=%d eyeCant=%.1f debug=%d",
         C.enabled, C.forceNoVsync, C.presentLag, C.worldScale, C.menuDistance, C.menuWidth, C.fitWindow, C.syncEyes,
         C.syncPhase, C.eyeOrder, C.symmetricFrustum, C.asyncSubmit, C.turnReprojection, C.displayPlanes, C.dlssStereo,
         C.frameLock, C.debugEyeCant, C.debugLog);
+}
+
+const std::string& SettingsPath()
+{
+    return g_settingsPath;
+}
+
+const std::vector<std::pair<std::string, std::string>>& StartSettings()
+{
+    return g_startSettings;
 }
 
 // After DllMain (the game's swap chain exists): asks the shell for the Documents folder and warns if

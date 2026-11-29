@@ -1,5 +1,9 @@
 #pragma once
 
+#include <string>
+#include <utility>
+#include <vector>
+
 struct Config {
     bool  enabled         = true;   // master switch; when false the DLL is a pure dinput8 passthrough
     bool  forceNoVsync    = true;   // the HMD paces the game, the desktop mirror must not
@@ -39,5 +43,11 @@ struct Config {
 
 extern Config g_config;
 void LoadConfig();
+// The player settings file LoadConfig used, UTF-8 with forward slashes (as the game's XML functions
+// take paths); empty if the profile folder was not found.
+const std::string& SettingsPath();
+// Every player key with its value after LoadConfig (fs25vr.ini, then settings.xml), formatted as in
+// settings.xml; in settings.xml order. Fixed at load: runtime changes (projection key) do not show.
+const std::vector<std::pair<std::string, std::string>>& StartSettings();
 // Outside DllMain, once: logs whether the shell agrees with the profile folder LoadConfig used.
 void CheckProfileDir();

@@ -18,6 +18,7 @@ Left Alt + V: VR camera on/off
 Left Alt + H: HUD on/off in VR (own panel with both-eye rendering, else hidden)
 Left Alt + O: ambient occlusion: game setting / force SAO
 Left Alt + J: projection centred / off-centre
+Left Alt + S: VR settings screen (changes apply at the next game start)
 Right Alt + numpad 4/6, 8/2, 9/3: move your head position left/right, forward/back, up/down
 Right Alt + numpad 5: reset the head position
 (rebindable under Controls, category of this mod)]]></en>
@@ -30,6 +31,7 @@ Right Alt + numpad 5: reset the head position
         <action name="FS25VR_HUD" axisType="HALF" />
         <action name="FS25VR_SSAO" axisType="HALF" />
         <action name="FS25VR_PROJECTION" axisType="HALF" />
+        <action name="FS25VR_SETTINGS" axisType="HALF" />
         <action name="FS25VR_HEAD_LEFT" axisType="HALF" />
         <action name="FS25VR_HEAD_RIGHT" axisType="HALF" />
         <action name="FS25VR_HEAD_FORWARD" axisType="HALF" />
@@ -53,6 +55,9 @@ Right Alt + numpad 5: reset the head position
         </actionBinding>
         <actionBinding action="FS25VR_PROJECTION">
             <binding device="KB_MOUSE_DEFAULT" input="KEY_lalt KEY_j" />
+        </actionBinding>
+        <actionBinding action="FS25VR_SETTINGS">
+            <binding device="KB_MOUSE_DEFAULT" input="KEY_lalt KEY_s" />
         </actionBinding>
         <actionBinding action="FS25VR_HEAD_LEFT">
             <binding device="KB_MOUSE_DEFAULT" input="KEY_ralt KEY_KP_4" />
@@ -97,6 +102,10 @@ Right Alt + numpad 5: reset the head position
             <en>VR: projection centred / off-centre</en>
             <de>VR: Projektion zentriert / versetzt</de>
         </text>
+        <text name="input_FS25VR_SETTINGS">
+            <en>VR: settings</en>
+            <de>VR: Einstellungen</de>
+        </text>
         <text name="input_FS25VR_HEAD_LEFT">
             <en>VR: head position left</en>
             <de>VR: Kopfposition links</de>
@@ -127,6 +136,7 @@ Right Alt + numpad 5: reset the head position
         </text>
     </l10n>
     <extraSourceFiles>
+        <sourceFile filename="scripts/VRSettingsScreen.lua" />
         <sourceFile filename="scripts/VRMain.lua" />
     </extraSourceFiles>
 </modDesc>

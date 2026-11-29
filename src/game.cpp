@@ -191,6 +191,31 @@ int L_status(lua_State* L)
     return 0;
 }
 
+// vr.settingsPath() -> the settings.xml the bridge read at game start (UTF-8, forward slashes), or
+// nothing if it has none (profile folder not found) or strings cannot be pushed.
+int L_settingsPath(lua_State* L)
+{
+    const std::string& path = SettingsPath();
+    if (!lua_pushstring || path.empty()) return 0;
+    lua_pushstring(L, path.c_str());
+    return 1;
+}
+
+// vr.startSettings() -> {key = value text} for every player key, the values the bridge started with
+// (fs25vr.ini, then settings.xml), formatted as in settings.xml. Nothing if strings cannot be pushed.
+// A table rather than getSetting(key): the bridge has no way to read a Lua string argument.
+int L_startSettings(lua_State* L)
+{
+    if (!lua_pushstring) return 0;
+    const auto& settings = StartSettings();
+    lua_createtable(L, 0, (int)settings.size());
+    for (const auto& [key, value] : settings) {
+        lua_pushstring(L, value.c_str());
+        lua_setfield(L, -2, key.c_str());
+    }
+    return 1;
+}
+
 // Replaces the engine's empty setStereoRendering binding.
 // setStereoRendering(true) returns the VR API table; any other call is a no-op as before.
 int Hook_setStereoRendering(lua_State* L)
@@ -210,6 +235,8 @@ int Hook_setStereoRendering(lua_State* L)
         {"commitView", L_commitView},
         {"setStereoBlocked", L_setStereoBlocked},
         {"hudLayer", L_hudLayer},
+        {"settingsPath", L_settingsPath},
+        {"startSettings", L_startSettings},
     };
     lua_createtable(L, 0, (int)std::size(funcs) + 1);
     for (auto& f : funcs) {
