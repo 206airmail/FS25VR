@@ -10,7 +10,7 @@ fs25vr turns Farming Simulator 25 into a real VR game through OpenXR. It works w
 - **Smooth headset pacing.** The headset runs at its own refresh rate on a separate thread, so the game never waits for it. Each eye's image is shown with the exact head pose it was rendered from.
 - **Synchronised eyes.** The simulation holds still between the left and right image of a pair, so moving vehicles and turning stay solid.
 - **Comfortable menus.** Menus, the map and the shop appear on a flat screen in front of you, with a visible mouse pointer.
-- **HUD on its own panel in VR** (both-eye rendering: fixed in front of you, F8 recentres it; `hudFollow` can make it follow your head; otherwise hidden, F10 toggles). Your desktop window stays usable and can be larger than your monitor.
+- **HUD on its own panel in VR** (both-eye rendering: fixed in front of you, Left Alt + R recentres it; `hudFollow` can make it follow your head; otherwise hidden, Left Alt + H toggles). Your desktop window stays usable and can be larger than your monitor.
 
 ## Requirements
 
@@ -53,17 +53,17 @@ With a streaming runtime such as WiVRn the headset only gets the stream's resolu
 
 | Key | Action |
 |---|---|
-| F8 | Recentre (sit or stand in your neutral position first) |
-| F9 | VR camera on/off (flat screen in the headset) |
-| F10 | HUD on/off in VR (by default on its own panel when both eyes render in one frame, with hudLayer=1 and presentLag=0; otherwise hidden) |
-| F6 | Projection: centred (default) / exact off-centre |
-| F7 | Ambient occlusion: game setting (default) / force SAO |
+| Left Alt + R | Recentre (sit or stand in your neutral position first) |
+| Left Alt + V | VR camera on/off (flat screen in the headset) |
+| Left Alt + H | HUD on/off in VR (by default on its own panel when both eyes render in one frame, with hudLayer=1 and presentLag=0; otherwise hidden) |
+| Left Alt + J | Projection: centred (default) / exact off-centre |
+| Left Alt + O | Ambient occlusion: game setting (default) / force SAO |
 | Right Alt + Numpad 4 / 6 | Move your head position left / right (hold) |
 | Right Alt + Numpad 8 / 2 | Move your head position forward / back (hold) |
 | Right Alt + Numpad 9 / 3 | Move your head position up / down (hold) |
 | Right Alt + Numpad 5 | Reset the head position offset |
 
-The head position keys are game controls: change them under **Options > Controls**, in this mod's category. Right Alt is part of the default so they don't clash with the base game's numpad bindings (work lights, indicators).
+All of these are game controls: change them under **Options > Controls**, in this mod's category. The defaults use Left Alt + a letter (the F keys open the game's debug views) and Right Alt + numpad (the plain numpad keys drive work lights and indicators).
 
 The head position offset is remembered separately for each vehicle's cab and for walking, in `Documents\My Games\FarmingSimulator2025\modSettings\FS25_VR.xml`. Use it to sit higher or further forward in a cab, or to fix your height on foot.
 
@@ -79,7 +79,7 @@ The head position offset is remembered separately for each vehicle's cab and for
 | `menuDistance`, `menuWidth` | Placement of the flat menu screen (metres) |
 | `fitWindow`, `clipMouse`, `showCursor` | Desktop window fitting, keeping the mouse in the window, pointer in the headset |
 | `presentLag` | Starting guess for frame latency; measured automatically at VR start |
-| `displayPlanes` | Experimental, default 0 (off: nothing is hooked). Uses the engine's leftover multi-plane display path. 1 = probe: logs every call the engine makes to its display object, no visible change. 2 = renders two views (eyes 64 mm apart) side by side in one frame on the desktop window; turn the mod's VR camera off (F9) and DLSS/FSR/XeSS off. 3 = as 2, with the second view's render origin also moved (try only if 2 shows the right half empty or wrong). **4 = headset: both eyes are rendered in one game frame** (each eye updates at the full frame rate, no simulation freeze). Set the game resolution to two eye widths side by side (the log suggests one: "recommended game resolution for two planes"); the desktop window shows both eyes. Works with TAA, DLSS Super Resolution and DLAA (see `dlssStereo`); needs FSR, XeSS and frame generation off: while any of them is on, eyes alternate as with 0. Also needs `asyncSubmit=1` (the default). |
+| `displayPlanes` | Experimental, default 0 (off: nothing is hooked). Uses the engine's leftover multi-plane display path. 1 = probe: logs every call the engine makes to its display object, no visible change. 2 = renders two views (eyes 64 mm apart) side by side in one frame on the desktop window; turn the mod's VR camera off (Left Alt + V) and DLSS/FSR/XeSS off. 3 = as 2, with the second view's render origin also moved (try only if 2 shows the right half empty or wrong). **4 = headset: both eyes are rendered in one game frame** (each eye updates at the full frame rate, no simulation freeze). Set the game resolution to two eye widths side by side (the log suggests one: "recommended game resolution for two planes"); the desktop window shows both eyes. Works with TAA, DLSS Super Resolution and DLAA (see `dlssStereo`); needs FSR, XeSS and frame generation off: while any of them is on, eyes alternate as with 0. Also needs `asyncSubmit=1` (the default). |
 | `dlssStereo` | With `displayPlanes=4`, default 2: DLSS Super Resolution or DLAA may stay on, and each eye gets its own DLSS history (the second eye runs on its own Streamline viewport; about twice the DLSS memory, a short hitch when DLSS starts; until the bridge has checked the engine on the first DLSS frame, the eyes alternate for a moment). 1 = test only: both eyes share one DLSS history (wrong image, "eErrorDuplicatedConstants" in the game log). 0 = DLSS/DLAA make the eyes alternate. The log reports DLSS calls per eye every 5 s ("dlss: last 5 s"). |
 | `frameLock` | With `displayPlanes=4`, default `auto`: the game starts a frame just after every Nth headset refresh, and each image is shown a fixed number of refreshes after its frame started, so every image has the same age (no drifting of near objects) and the head pose is predicted for the refresh it is really shown at. `auto` picks N from how the game keeps up (e.g. 45 or 30 fps at 90 Hz); 1-6 fixes N; 0 = off (the game runs as fast as it can). The log reports it every 10 s ("frame lock:"). If SteamVR halves the headset rate ("compositor: 45 headset frames/s" at 90 Hz), set its per-app throttling to a fixed 90 Hz. |
 | `debugEyeCant` | Debug for `displayPlanes=4`, default 0: turns each eye outward by this many degrees (as on headsets with angled displays). The image must still look right, with less overlap between the eyes. |
@@ -106,7 +106,7 @@ With `displayPlanes=4` (experimental) the game renders both eyes in one frame in
 
 ## FAQ
 
-### I can see the mod in the list in game, but it stays a flat screen and none of the keys (F8, F9, F10…) respond
+### I can see the mod in the list in game, but it stays a flat screen and none of the keys (Left Alt + R, V, H…) respond
 
 Windows has most likely **blocked the DLLs**. Files downloaded from the internet are marked *"This file came from another computer and might be blocked"*. On some PCs, Windows then refuses to let the game load `dinput8.dll` and `openxr_loader.dll`, because they are not digitally signed. The mod loads, but the part that does VR never starts.
 
@@ -137,7 +137,7 @@ Open `<game>\x64\fs25vr.log`. If the file doesn't exist at all, the DLL never lo
 
 ### Everything is a flat screen in the headset, but the keys work
 
-The game shows menus, the map, the shop and loading screens on a flat screen on purpose. In a savegame, check that **VR (OpenXR, stereoscopic 6DOF)** is ticked in the mod list, and press **F9** in case the VR camera was switched off.
+The game shows menus, the map, the shop and loading screens on a flat screen on purpose. In a savegame, check that **VR (OpenXR, stereoscopic 6DOF)** is ticked in the mod list, and press **Left Alt + V** in case the VR camera was switched off.
 
 ### The image stutters or looks doubled when I turn or drive
 

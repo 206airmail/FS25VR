@@ -13,11 +13,11 @@ Mod for Farming Simulator. Unofficial - not affiliated with or endorsed by GIANT
 Requires the fs25vr bridge (dinput8.dll + openxr_loader.dll in the game's x64 folder) and an
 OpenXR runtime (SteamVR, Oculus, WMR, Virtual Desktop...).
 
-F6: projection centred / off-centre
-F7: ambient occlusion: game setting / force SAO
-F8: recentre the view
-F9: VR camera on/off
-F10: HUD on/off in VR (own panel with both-eye rendering, else hidden)
+Left Alt + R: recentre the view
+Left Alt + V: VR camera on/off
+Left Alt + H: HUD on/off in VR (own panel with both-eye rendering, else hidden)
+Left Alt + O: ambient occlusion: game setting / force SAO
+Left Alt + J: projection centred / off-centre
 Right Alt + numpad 4/6, 8/2, 9/3: move your head position left/right, forward/back, up/down
 Right Alt + numpad 5: reset the head position
 (rebindable under Controls, category of this mod)]]></en>
@@ -25,6 +25,11 @@ Right Alt + numpad 5: reset the head position
     <iconFilename>icon_vr.dds</iconFilename>
     <multiplayer supported="true" />
     <actions>
+        <action name="FS25VR_RECENTER" axisType="HALF" />
+        <action name="FS25VR_TOGGLE" axisType="HALF" />
+        <action name="FS25VR_HUD" axisType="HALF" />
+        <action name="FS25VR_SSAO" axisType="HALF" />
+        <action name="FS25VR_PROJECTION" axisType="HALF" />
         <action name="FS25VR_HEAD_LEFT" axisType="HALF" />
         <action name="FS25VR_HEAD_RIGHT" axisType="HALF" />
         <action name="FS25VR_HEAD_FORWARD" axisType="HALF" />
@@ -34,6 +39,21 @@ Right Alt + numpad 5: reset the head position
         <action name="FS25VR_HEAD_RESET" axisType="HALF" />
     </actions>
     <inputBinding>
+        <actionBinding action="FS25VR_RECENTER">
+            <binding device="KB_MOUSE_DEFAULT" input="KEY_lalt KEY_r" />
+        </actionBinding>
+        <actionBinding action="FS25VR_TOGGLE">
+            <binding device="KB_MOUSE_DEFAULT" input="KEY_lalt KEY_v" />
+        </actionBinding>
+        <actionBinding action="FS25VR_HUD">
+            <binding device="KB_MOUSE_DEFAULT" input="KEY_lalt KEY_h" />
+        </actionBinding>
+        <actionBinding action="FS25VR_SSAO">
+            <binding device="KB_MOUSE_DEFAULT" input="KEY_lalt KEY_o" />
+        </actionBinding>
+        <actionBinding action="FS25VR_PROJECTION">
+            <binding device="KB_MOUSE_DEFAULT" input="KEY_lalt KEY_j" />
+        </actionBinding>
         <actionBinding action="FS25VR_HEAD_LEFT">
             <binding device="KB_MOUSE_DEFAULT" input="KEY_ralt KEY_KP_4" />
         </actionBinding>
@@ -57,6 +77,26 @@ Right Alt + numpad 5: reset the head position
         </actionBinding>
     </inputBinding>
     <l10n>
+        <text name="input_FS25VR_RECENTER">
+            <en>VR: recentre the view</en>
+            <de>VR: Ansicht zentrieren</de>
+        </text>
+        <text name="input_FS25VR_TOGGLE">
+            <en>VR: VR camera on/off</en>
+            <de>VR: VR-Kamera an/aus</de>
+        </text>
+        <text name="input_FS25VR_HUD">
+            <en>VR: HUD on/off in VR</en>
+            <de>VR: HUD in VR an/aus</de>
+        </text>
+        <text name="input_FS25VR_SSAO">
+            <en>VR: ambient occlusion (game setting / SAO)</en>
+            <de>VR: Umgebungsverdeckung (Spieleinstellung / SAO)</de>
+        </text>
+        <text name="input_FS25VR_PROJECTION">
+            <en>VR: projection centred / off-centre</en>
+            <de>VR: Projektion zentriert / versetzt</de>
+        </text>
         <text name="input_FS25VR_HEAD_LEFT">
             <en>VR: head position left</en>
             <de>VR: Kopfposition links</de>
