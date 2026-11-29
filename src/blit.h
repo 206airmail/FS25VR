@@ -20,9 +20,11 @@ public:
     // Records the draw. 'src' must be in PIXEL_SHADER_RESOURCE state, the RTV in RENDER_TARGET.
     // srcX/srcW: the source columns to copy (0, 0 = the whole width); pixels are read 1:1 when
     // srcW == dstW, never filtered, so nothing bleeds in from beyond the rectangle.
+    // hud: src is the engine's UI overlay (transmittance alpha, premultiplied linear colour through
+    // its sRGB view); written as coverage alpha with premultiplied colour for a blended layer.
     void Record(ID3D12GraphicsCommandList* cl, ID3D12Resource* src, DXGI_FORMAT srcFormat,
                 D3D12_CPU_DESCRIPTOR_HANDLE rtv, UINT dstW, UINT dstH, const CursorDraw* cursor = nullptr,
-                UINT srcX = 0, UINT srcW = 0);
+                UINT srcX = 0, UINT srcW = 0, bool hud = false);
 
     bool Ready() const { return m_pso != nullptr; }
 

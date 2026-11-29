@@ -233,13 +233,105 @@ bool S_PlaneActive(Wrapper* w, uint32_t plane)
     return r;
 }
 
-// +0x48 composite wanted(plane) (rva 0x16BF30: [this+0x18] == 0)
-int S_Composite(Wrapper* w, uint32_t plane)
+// HUD layer (hudLayer=1). The overlay composite (rva 0x3EA780: manager, device, display, plane, ...)
+// asks +0x48 whether to blend the UI overlay texture (manager+0x4848, "textureOverlayTexture") into
+// the plane, else it blends the manager's 1x1 black texture (transmittance 1: no UI). At that call
+// rsi holds the manager (it reads [rsi+0x4A5D] just before); the slot's stub passes rsi along.
+// Engine texture object (D3D12TextureObject): type int at +0x10; ID3D12Resource at [[+0x98]+0x40]
+// (type 4: [[[+0xA0]+0x28]+0x38]); current D3D12 state (per subresource) at [[+0x78]].
+void*    g_hudRet = nullptr;       // return address of that +0x48 call (null: HUD layer unavailable)
+uint32_t g_overlayOff = 0;         // manager offset of the overlay texture pointer
+uint32_t g_hudFrame = ~0u;         // g_frame the result below is for (both planes ask)
+bool     g_hudStrip = false;
+bool     g_hudWarned = false;
+bool     g_hudFound = true;        // the last overlay lookup worked (or none was made yet)
+
+bool IsD3D12Object(void* p)
+{
+    void* vt = *(void**)p;
+    HMODULE m = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)vt, &m) || !m)
+        return false;
+    wchar_t name[MAX_PATH];
+    DWORD n = GetModuleFileNameW(m, name, MAX_PATH);
+    if (!n || n >= MAX_PATH) return false;
+    const wchar_t* base = wcsrchr(name, L'\\');
+    base = base ? base + 1 : name;
+    return _wcsnicmp(base, L"d3d12", 5) == 0;  // d3d12.dll, d3d12core.dll, d3d12SDKLayers.dll
+}
+
+// The overlay's resource and state from the manager; false if anything does not look as expected.
+// (No C++ objects here: __try.)
+bool ReadOverlay(const BYTE* mgr, ID3D12Resource*& res, uint32_t& state)
+{
+    __try {
+        const BYTE* tex = *(BYTE* const*)(mgr + g_overlayOff);
+        if (!tex) return false;
+        void* r;
+        if (*(const int*)(tex + 0x10) != 4)
+            r = *(void* const*)(*(BYTE* const*)(tex + 0x98) + 0x40);
+        else
+            r = *(void* const*)(*(BYTE* const*)(*(BYTE* const*)(tex + 0xA0) + 0x28) + 0x38);
+        const uint32_t* st = *(const uint32_t* const*)(tex + 0x78);
+        if (!r || !st || !IsD3D12Object(r)) return false;
+        state = *st;
+        res = (ID3D12Resource*)r;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// True: the bridge shows this frame's overlay on its own layer; the eyes get none.
+bool StripHud(const BYTE* mgr)
+{
+    if (g_hudFrame == g_frame) return g_hudStrip;
+    g_hudFrame = g_frame;
+    g_hudStrip = false;
+    ID3D12Resource* res = nullptr;
+    uint32_t state = 0;
+    g_hudFound = ReadOverlay(mgr, res, state);
+    if (!g_hudFound) {
+        if (!g_hudWarned) g_hudWarned = true, Log("HUD layer: the overlay texture was not found (game version changed?); HUD stays in the eye images");
+        return false;
+    }
+    ID3D12Resource* checked = nullptr;
+    if (FAILED(res->QueryInterface(IID_PPV_ARGS(&checked))) || !checked) return false;
+    checked->Release();  // the engine keeps it alive; CaptureHud takes its own reference
+    g_hudStrip = vr::CaptureHud(res, state);
+    return g_hudStrip;
+}
+
+// +0x48 composite wanted(plane) (rva 0x16BF30: [this+0x18] == 0). 'rsi': the caller's rsi (stub).
+int S_Composite(Wrapper* w, uint32_t plane, uintptr_t rsi)
 {
     Count(9);
     int r = ((int (*)(void*, uint32_t))RealVt()[9])(w->real, plane);
+    void* ret = RETURN_ADDRESS();
+    if (g_hudRet && ret == g_hudRet && g_mode == 4 && g_stereo && plane < 2 && r && rsi &&
+        StripHud((const BYTE*)rsi))
+        r = 0;
     if (Verbose()) Log("display +0x48 composite(%u) -> %d", plane, r);
     return r;
+}
+
+// mov r8, rsi; jmp [rip+0] -> S_Composite (the slot's own arguments stay in rcx/rdx)
+void* MakeCompositeStub()
+{
+    BYTE* p = (BYTE*)VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!p) return nullptr;
+    static const BYTE kCode[] = {0x49, 0x89, 0xF0, 0xFF, 0x25, 0, 0, 0, 0};
+    memcpy(p, kCode, sizeof(kCode));
+    void* target = (void*)S_Composite;
+    memcpy(p + sizeof(kCode), &target, 8);
+    DWORD old;
+    if (!VirtualProtect(p, 64, PAGE_EXECUTE_READ, &old)) {
+        VirtualFree(p, 0, MEM_RELEASE);
+        return nullptr;
+    }
+    FlushInstructionCache(GetCurrentProcess(), p, 64);
+    return p;
 }
 
 // +0x50 mode(plane): tail call to window->vt+0x18 (rva 0x16BF80); SceneUpdate treats 5/6/7 specially
@@ -451,7 +543,9 @@ void BuildVtable()
     g_vtbl[6] = (void*)Gen<6>;    // +0x30 hidden-return-pointer call to window->vt+0x28
     g_vtbl[7] = (void*)S_NumPlanes;
     g_vtbl[8] = (void*)S_PlaneActive;
-    g_vtbl[9] = (void*)S_Composite;
+    static void* compositeStub = MakeCompositeStub();
+    if (!compositeStub) g_hudRet = nullptr;  // the slot's third argument is then garbage: never read
+    g_vtbl[9] = compositeStub ? compositeStub : (void*)S_Composite;
     g_vtbl[10] = (void*)S_Mode;
     g_vtbl[11] = (void*)S_Frustum;
     g_vtbl[12] = (void*)S_Origin;
@@ -586,6 +680,8 @@ void* Hook_GetDisplay(void* manager, void* device, float aspect)
 
 int DisplayPlanesActive() { return g_active ? g_mode : 0; }
 
+bool HudLayerAvailable() { return g_installed && g_mode == 4 && g_hudRet != nullptr && g_hudFound; }
+
 // Copies the first n bytes of fn (whole instructions, no rip-relative operands) and a jump back.
 void* MakeTrampoline(BYTE* fn, size_t n)
 {
@@ -645,6 +741,28 @@ BYTE* FindViewSetup(bool log)
     return fn;
 }
 
+// HUD layer: the overlay composite's +0x48 call and the overlay texture's manager offset (mode 4).
+void FindHudSites()
+{
+    if (!g_config.hudLayer) {
+        Log("HUD layer: off (hudLayer=0)");
+        return;
+    }
+    // overlay begin (rva 0x3EA280): mov [rdi+off],rax (the new overlay texture); then the aspect
+    // xorps; mov rcx,r14; cvtsi2ss x2; divss; movss [rdi+4A58h],xmm1
+    BYTE* begin = FindPattern("48 89 87 ?? ?? 00 00 0F 57 C0 49 8B CE F3 49 0F 2A CF F3 49 0F 2A C4 F3 0F 5E C8 F3 0F 11 8F");
+    // composite (rva 0x3EA780): cmp byte [rsi+4A5Dh],0; cmovne ebx,eax; mov rax,[r14]; add rbx,rcx;
+    // mov rcx,r14; call [rax+48h]  (r14 = display, rsi = manager)
+    BYTE* call = FindPattern("80 BE ?? ?? 00 00 00 0F 45 D8 49 8B 06 48 03 D9 49 8B CE FF 50 48");
+    if (!begin || !call) {
+        Log("HUD layer: engine overlay code not found (game version changed?); HUD stays in the eye images");
+        return;
+    }
+    g_overlayOff = *(const uint32_t*)(begin + 3);
+    g_hudRet = call + 22;
+    Log("HUD layer: overlay texture at manager+0x%X, composite query returns to exe+%llx", g_overlayOff, Rva(g_hudRet));
+}
+
 bool InstallDisplayPlanes(bool final)
 {
     static bool disabledLogged = false;
@@ -697,6 +815,7 @@ bool InstallDisplayPlanes(bool final)
             Log("display planes: ViewSetup hook FAILED; engine untouched");
             return false;
         }
+        FindHudSites();  // before BuildVtable
     }
     void* tramp = MakeTrampoline(fn, kRelocated);
     if (!tramp) return false;  // (mode 4: the ViewSetup hook stays, passing through: g_stereo is never set)

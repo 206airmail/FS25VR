@@ -26,9 +26,10 @@ VRMod.KEY_TOGGLE = Input.KEY_f9 or 290
 VRMod.KEY_SSAO = Input.KEY_f7 or 288
 VRMod.KEY_FRUSTUM = Input.KEY_f6 or 287
 VRMod.KEY_HUD = Input.KEY_f10 or 291
--- The HUD is drawn flat into each eye's image, so in the headset it sits in the corners of your
--- vision at screen depth. Hidden while the 3D view is in VR (F10 shows it again).
-VRMod.hideHud = true
+-- With both eyes in one frame the bridge shows the HUD on its own panel in front of you (hudLayer
+-- in fs25vr.ini; api.hudLayer()). Otherwise the HUD is drawn flat into each eye's image, at the
+-- edges of your vision: then it is hidden while the 3D view is in VR. F10 overrides either default.
+VRMod.hideHud = nil  -- nil: the default above; true/false: the player's choice (F10)
 VRMod.symmetric = true
 
 -- Ambient occlusion: quality 1 ("Low") is SAO, a purely spatial pass; quality 2 and up is XeGTAO.
@@ -120,12 +121,23 @@ function VRMod:restoreSSAO()
     end
 end
 
+function VRMod:hudOnLayer()
+    return self.api ~= nil and self.api.hudLayer ~= nil and self.api.hudLayer()
+end
+
+function VRMod:hudHiddenInVr()
+    if VRMod.hideHud ~= nil then
+        return VRMod.hideHud
+    end
+    return not self:hudOnLayer()
+end
+
 function VRMod:updateHud(inVr)
     local hud = g_currentMission ~= nil and g_currentMission.hud or nil
     if hud == nil or hud.setIsVisible == nil then
         return
     end
-    if inVr and VRMod.hideHud then
+    if inVr and self:hudHiddenInVr() then
         local visible = hud.getIsVisible == nil or hud:getIsVisible()
         -- also when the game showed the HUD again behind our back (the flag alone would latch)
         if visible then
@@ -862,7 +874,7 @@ function VRMod:keyEvent(unicode, sym, modifier, isDown)
         self.api.setSymmetric(VRMod.symmetric)
         self:showMessage(VRMod.symmetric and "Projection: centred" or "Projection: off-centre (exact)")
     elseif sym == VRMod.KEY_HUD then
-        VRMod.hideHud = not VRMod.hideHud
+        VRMod.hideHud = not self:hudHiddenInVr()
         self:showMessage(VRMod.hideHud and "HUD hidden in VR" or "HUD shown in VR")
     elseif sym == VRMod.KEY_SSAO then
         VRMod.forceSAO = not VRMod.forceSAO

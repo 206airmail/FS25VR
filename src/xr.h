@@ -49,6 +49,12 @@ void CommitView(uint64_t frame);
 void SetStereoBlocked(bool blocked);
 // True while GetView hands out head poses for two-plane frames (not alternating eyes).
 bool StereoPlanesWanted();
+// Main thread, in the engine's overlay composite of a two-plane frame: the engine's UI overlay
+// texture and its current D3D12 state. True: the bridge copies it at this frame's Present and shows
+// it on its own layer, so the engine must composite no overlay into the eye images.
+bool CaptureHud(ID3D12Resource* overlay, uint32_t state);
+// Whether CaptureHud can take the HUD at all now (ini, async, presentLag 0, no latency calibration).
+bool HudCaptureAllowed();
 
 // Render thread (called from the swap chain hooks).
 void OnSwapChainCreated(ID3D12CommandQueue* queue, IDXGISwapChain* swap);
