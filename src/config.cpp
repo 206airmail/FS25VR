@@ -77,6 +77,7 @@ const Key kKeys[] = {
     {L"controllers", kBool, &C.controllers, 0, 1, false},
     {L"showControllers", kBool, &C.showControllers, 0, 1, false},
     {L"pointerLayer", kInt, &C.pointerLayer, 0, 1, false},
+    {L"controllerModel", kBool, &C.controllerModel, 0, 1, false},
     {L"profile", kBool, &C.profile, 0, 1, false},
     {L"forceRender", kBool, &C.forceRender, 0, 1, false},
     {L"debugEyeCant", kFloat, &C.debugEyeCant, -30.0f, 30.0f, false},

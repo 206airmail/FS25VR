@@ -39,6 +39,7 @@ struct Config {
     bool  controllers     = true;   // hand controllers point at the menu and HUD panels and click (needs asyncSubmit)
     bool  showControllers = true;   // draw the controllers and their rays in the headset
     int   pointerLayer    = 1;      // the controllers' layer: 0 = a projection layer, 1 = one quad per eye (like the panels)
+    bool  controllerModel = true;   // 1 = the runtime's controller models when it has them (XR_EXT_interaction_render_model), 0 = always the built-in mesh
     int   turnReprojection = 1;     // headset smooths turns: 0 off, 1 on foot, 2 also vehicles/other cameras
     bool  profile         = false;  // GPU timestamps + per-frame CSV
     bool  forceRender     = false;  // debug: do the full VR copy even when the headset is idle

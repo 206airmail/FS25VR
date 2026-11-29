@@ -21,8 +21,9 @@ namespace ctl {
 // Session lifetime. Init after the session and its reference spaces exist; Shutdown before the
 // session is destroyed (after the GPU drained: it destroys the pointer swapchain). eyeGaze: the
 // instance has XR_EXT_eye_gaze_interaction and the system supports it (foveation=2): the action set
-// gets an eye gaze action too (the set exists then even with the controllers off).
-void InitSession(XrInstance instance, XrSession session, bool async, bool eyeGaze);
+// gets an eye gaze action too (the set exists then even with the controllers off). renderModels:
+// the instance has XR_EXT_render_model + XR_EXT_interaction_render_model (rendermodels.h).
+void InitSession(XrInstance instance, XrSession session, bool async, bool eyeGaze, bool renderModels);
 void ShutdownSession();
 // The session stops running frames (XR_SESSION_STATE_STOPPING): lets go of any mouse button a
 // controller holds down and ends a HUD part grab (saved). Under the state lock.

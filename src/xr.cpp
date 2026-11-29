@@ -15,6 +15,7 @@
 #include "foveation.h"
 #include "log.h"
 #include "profile.h"
+#include "rendermodels.h"
 #include "window.h"
 
 #include <openxr/openxr.h>
@@ -190,6 +191,7 @@ struct State {
     XrVersion      apiVersion = 0;  // OpenXR core version the instance was created with
     bool           hasCylinder = false;  // XR_KHR_composition_layer_cylinder enabled (curvedPanels)
     bool           hasEyeGaze = false;   // XR_EXT_eye_gaze_interaction enabled (foveation=2 at start)
+    bool           hasRenderModels = false;  // XR_EXT_render_model + XR_EXT_interaction_render_model enabled (controllerModel)
     const char*    gazeNote = nullptr;   // why eye-tracked foveation has no gaze (nullptr: it has)
     FovFrame       fovFrame;             // the frame CopyFrame just routed, for fov::OnPresent
     XrSystemId     system = XR_NULL_SYSTEM_ID;
@@ -804,7 +806,7 @@ bool AcquireWritable(Chain& c, uint32_t& idx, XrDuration timeout = 100000000 /* 
 // Resetting the chain also clears its held / waitPending image (the swapchain is destroyed with it).
 void DestroyChain(Chain& c, bool gpuIdle)
 {
-    if (c.handle) xrDestroySwapchain(c.handle);
+    if (c.handle && !rm::LoaderStuck()) xrDestroySwapchain(c.handle);  // (stuck: leaked, see DestroySession)
     for (auto* t : c.staging)
         if (t && gpuIdle) t->Release();
     c = Chain{};
@@ -950,8 +952,20 @@ void DestroySwapchains()
 
 void DestroySession()
 {
+    // the controller model loaders first (bounded wait): if one is stuck in the runtime, no OpenXR
+    // object of this session is destroyed below (each is leaked), as the runtime may not answer
+    rm::ShutdownSession();
     DestroySwapchains();
     ctl::ShutdownSession();  // its swapchain, action spaces and action set (the GPU drained above)
+    if (rm::LoaderStuck()) {
+        // a controller model loader is still inside an OpenXR call on this session (the runtime
+        // stopped answering): the session is not destroyed under it but kept (leaked), with its
+        // spaces, and VR stays off (the instance too is never destroyed, see the instance loss)
+        if (!S.fatal) Log("VR is off for this session: the OpenXR session is kept (leaked), a controller model loader is stuck in the runtime");
+        S.fatal = true;
+        S.local = S.view = XR_NULL_HANDLE;
+        S.session = XR_NULL_HANDLE;
+    }
     if (S.local) xrDestroySpace(S.local), S.local = XR_NULL_HANDLE;
     if (S.view) xrDestroySpace(S.view), S.view = XR_NULL_HANDLE;
     if (S.session) xrDestroySession(S.session), S.session = XR_NULL_HANDLE;
@@ -1161,15 +1175,35 @@ bool InitInstance()
         Log("OpenXR: eye gaze (XR_EXT_eye_gaze_interaction): %s",
             !gazeListed ? "not offered by the runtime" : gaze ? "offered, enabled" : "offered, not enabled (foveation is not 2)");
     gazeLogged = true;
-    const char* exts[3] = {XR_KHR_D3D12_ENABLE_EXTENSION_NAME};
-    uint32_t extCount = 1;
-    if (cylinder) exts[extCount++] = XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME;
-    if (gaze) exts[extCount++] = XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME;  // (always last: dropped first)
+    // the runtime's controller models (#40: XR_EXT_render_model, XR_EXT_interaction_render_model and
+    // XR_EXT_uuid) only when the runtime lists them and controllerModel=1
+    const char* rmExts[3] = {};
+    uint32_t rmCount = rm::InstanceExtensions(LogInstanceExtensions, rmExts);
+    // XR_EXT_render_model needs XrUuid: core in 1.1, XR_EXT_uuid under 1.0 (the third name, when listed)
+    const bool rmUuid = rmCount == 3;
+    bool rmOn = false;  // the controller model extensions are in this attempt
+    const char* exts[6] = {};
+    uint32_t extCount = 0;
     XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
+    auto buildExts = [&](XrVersion version) {
+        extCount = 0;
+        exts[extCount++] = XR_KHR_D3D12_ENABLE_EXTENSION_NAME;
+        if (cylinder) exts[extCount++] = XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME;
+        rmOn = rmCount && (version != XR_API_VERSION_1_0 || rmUuid);
+        static bool uuidLogged = false;
+        if (rmCount && !rmOn && !uuidLogged) {
+            Log("OpenXR: a 1.0 instance without XR_EXT_uuid: the controller models are left out (the built-in mesh is drawn)");
+            uuidLogged = true;
+        }
+        if (rmOn)
+            for (uint32_t i = 0; i < rmCount; i++) exts[extCount++] = rmExts[i];
+        if (gaze) exts[extCount++] = XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME;
+        ci.enabledExtensionCount = extCount;
+    };
+    buildExts(XR_API_VERSION_1_1);
     strcpy(ci.applicationInfo.applicationName, "Farming Simulator 25 VR");
     ci.applicationInfo.applicationVersion = 1;
     strcpy(ci.applicationInfo.engineName, "GIANTS Engine 10 + fs25vr");
-    ci.enabledExtensionCount = extCount;
     ci.enabledExtensionNames = exts;
     // Ask for OpenXR 1.1; runtimes that only implement 1.0 reject it, so fall back to 1.0. Some
     // runtimes report that with another error than XR_ERROR_API_VERSION_UNSUPPORTED, so any
@@ -1181,21 +1215,27 @@ bool InitInstance()
     if (XR_FAILED(r) && r != XR_ERROR_RUNTIME_UNAVAILABLE) {
         Log("OpenXR: creating a 1.1 instance failed (%d), retrying with 1.0", (int)r);
         ci.applicationInfo.apiVersion = XR_API_VERSION_1_0;
+        buildExts(XR_API_VERSION_1_0);
         inst = XR_NULL_HANDLE;
         r = xrCreateInstance(&ci, &inst);
     }
     // a runtime that lists an optional extension but refuses it: first the same without eye gaze
-    // (fixed foveation, curved panels kept), then without the cylinder too (flat panels)
-    for (int drop = 0; drop < 2 && XR_FAILED(r) && r != XR_ERROR_RUNTIME_UNAVAILABLE; drop++) {
+    // (fixed foveation), then without the controller models too (the built-in mesh), then without
+    // the cylinder too (flat panels)
+    for (int drop = 0; drop < 3 && XR_FAILED(r) && r != XR_ERROR_RUNTIME_UNAVAILABLE; drop++) {
         if (drop == 0 && !gaze) continue;
-        if (drop == 1 && !cylinder) break;
+        if (drop == 1 && !rmCount) continue;
+        if (drop == 2 && !cylinder) break;
         Log("OpenXR: creating the instance failed (%d), retrying without %s", (int)r,
-            drop == 0 ? "XR_EXT_eye_gaze_interaction" : "XR_KHR_composition_layer_cylinder");
-        if (drop == 0) gaze = false, extCount--;
-        else cylinder = false, extCount = 1;
-        ci.enabledExtensionCount = extCount;
+            drop == 0   ? "XR_EXT_eye_gaze_interaction"
+            : drop == 1 ? "XR_EXT_render_model / XR_EXT_interaction_render_model (the built-in controller mesh is drawn)"
+                        : "XR_KHR_composition_layer_cylinder");
+        if (drop == 0) gaze = false;
+        else if (drop == 1) rmCount = 0;
+        else cylinder = false;
         for (XrVersion v : {XR_API_VERSION_1_1, XR_API_VERSION_1_0}) {
             ci.applicationInfo.apiVersion = v;
+            buildExts(v);
             inst = XR_NULL_HANDLE;
             r = xrCreateInstance(&ci, &inst);
             if (XR_SUCCEEDED(r) || r == XR_ERROR_RUNTIME_UNAVAILABLE) break;
@@ -1206,6 +1246,7 @@ bool InitInstance()
     S.apiVersion = ci.applicationInfo.apiVersion;
     S.hasCylinder = cylinder;
     S.hasEyeGaze = gaze;
+    S.hasRenderModels = rmOn;
     S.gazeNote = gaze                         ? nullptr
                  : !gazeListed                ? "the headset runtime has no XR_EXT_eye_gaze_interaction"
                  : g_config.foveation != 2    ? "eye gaze is enabled only when foveation is 2 at game start"
@@ -1307,7 +1348,8 @@ bool InitSession()
     }
     snprintf(S.status, sizeof(S.status), "session created, waiting for headset");
     Log("OpenXR session created (swapchain format %d)", S.chainFormat);
-    ctl::InitSession(S.instance, S.session, S.async, eyeGaze);  // (a failure is logged: no controllers / gaze then)
+    // (a failure is logged: no controllers / gaze / controller models then)
+    ctl::InitSession(S.instance, S.session, S.async, eyeGaze, S.hasRenderModels);
     return true;
 }
 
@@ -1499,7 +1541,7 @@ void BeginFrame()
 void PollEvents()
 {
     XrEventDataBuffer ev{XR_TYPE_EVENT_DATA_BUFFER};
-    while (S.instance && xrPollEvent(S.instance, &ev) == XR_SUCCESS) {
+    while (S.instance && !rm::LoaderStuck() && xrPollEvent(S.instance, &ev) == XR_SUCCESS) {
         switch (ev.type) {
         case XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED: {
             auto* e = (XrEventDataSessionStateChanged*)&ev;
@@ -1534,10 +1576,11 @@ void PollEvents()
         }
         case XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING:
             DestroySession();
-            xrDestroyInstance(S.instance);
+            if (!rm::LoaderStuck()) xrDestroyInstance(S.instance);  // (else kept, leaked: see DestroySession)
             S.instance = XR_NULL_HANDLE;
             S.apiVersion = 0;
             S.hasCylinder = false;
+            S.hasRenderModels = false;
             S.nextInitAttempt = S.presentCount + 600;
             break;
         case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING:
@@ -1545,6 +1588,9 @@ void PollEvents()
             break;
         case XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED:
             ctl::OnProfileChanged(S.session);
+            break;
+        case XR_TYPE_EVENT_DATA_INTERACTION_RENDER_MODELS_CHANGED_EXT:
+            rm::Refresh();  // (queued by xrSyncActions: the controller models to enumerate again)
             break;
         default:
             break;
@@ -2101,7 +2147,8 @@ void OnSwapChainCreated(ID3D12CommandQueue* queue, IDXGISwapChain* swap)
             return;
         }
         DestroySession();
-        if (newDevice) ReleaseGpuObjects();  // everything made on the old device
+        // (a stuck controller model loader: VR is off and the old objects are kept, see DestroySession)
+        if (newDevice && !rm::LoaderStuck()) ReleaseGpuObjects();  // everything made on the old device
         S.nextInitAttempt = 0;
     }
     if (S.device == dev) {

@@ -23,6 +23,7 @@ add_library(dinput8 SHARED
     src/game.cpp
     src/xr.cpp
     src/controllers.cpp
+    src/rendermodels.cpp
     src/blit.cpp
     src/window.cpp
     src/sync.cpp
@@ -43,7 +44,7 @@ if(MSVC)
     target_link_options(dinput8 PRIVATE /DEBUG /OPT:REF)
     target_link_libraries(dinput8 PRIVATE
         ${OPENXR_DIR}/x64/lib/openxr_loader.lib
-        d3d12 dxgi dxguid version)
+        d3d12 dxgi dxguid version ole32 windowscodecs)
     # The loader is delay-loaded from our own folder so the proxy never fails to load if it is missing.
     target_link_options(dinput8 PRIVATE /DELAYLOAD:openxr_loader.dll)
     target_link_libraries(dinput8 PRIVATE delayimp)
@@ -55,7 +56,7 @@ else()
     target_link_options(dinput8 PRIVATE -static -Wl,--kill-at)
     target_link_libraries(dinput8 PRIVATE
         ${OPENXR_DIR}/mingw/libopenxr_loader.a
-        d3d12 dxgi dxguid version advapi32)
+        d3d12 dxgi dxguid version advapi32 ole32 windowscodecs)
     set_target_properties(dinput8 PROPERTIES PREFIX "")
 endif()
 
