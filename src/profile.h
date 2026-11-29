@@ -9,6 +9,7 @@ namespace prof {
 bool Enabled();
 void Init(ID3D12Device* device, ID3D12CommandQueue* queue);
 void Disable();  // for good: the game moved to another queue (Init binds to the first one)
+void MarkOurs(bool on);  // this thread submits work of its own: the GPU start marker skips it
 void HookQueue(ID3D12CommandQueue* queue);  // marks the GPU start of each frame's work
 
 // Called from the Present path, in order, for frame 'frame' (= present index).

@@ -52,6 +52,8 @@ VRSettingsScreen.SETTINGS = {
     {key = "dlssStereo", kind = "int", def = 2, lo = 0, hi = 2, values = {2, 0, 1}, names = {"dlss2", "dlss0", "dlss1"}},
     {key = "frameLock", kind = "lock", def = -1, lo = 0, hi = 6, values = {-1, 0, 1, 2, 3, 4, 5, 6},
         names = {"lockAuto", "lockOff", "lock1", "lock2", "lock3", "lock4", "lock5", "lock6"}},
+    -- foveationInner / foveationOuter / foveationRate: settings.xml or fs25vr.ini only (kept on Save)
+    {key = "foveation", kind = "int", def = 0, lo = 0, hi = 2, values = {0, 1, 2}, names = {"fov0", "fov1", "fov2"}},
 }
 -- Old keys the bridge still reads to migrate (the width in metres, now derived from the size and the
 -- distance): dropped from the file on Save, so it never holds a size and a width that disagree.
@@ -94,6 +96,7 @@ VRSettingsScreen.TEXTS = {
         planes0 = "Alternating eyes", planes4 = "Both eyes in one frame", planes1 = "Debug 1: probe",
         planes2 = "Debug 2: two views", planes3 = "Debug 3: two views, origin",
         dlss0 = "Off (eyes alternate)", dlss1 = "Shared (test only)", dlss2 = "Per eye",
+        fov0 = "Off", fov1 = "Fixed", fov2 = "Eye-tracked",
         lockAuto = "Auto", lockOff = "Off", lock1 = "Every refresh", lock2 = "Every 2nd refresh",
         lock3 = "Every 3rd refresh", lock4 = "Every 4th refresh", lock5 = "Every 5th refresh", lock6 = "Every 6th refresh",
         label_worldScale = "World scale",
@@ -126,6 +129,8 @@ VRSettingsScreen.TEXTS = {
         tip_dlssStereo = "Both eyes in one frame with DLSS or DLAA on. Per eye (default): each eye keeps its own DLSS history (about twice the DLSS memory). Shared: test only, wrong image. Off: DLSS makes the eyes alternate.",
         label_frameLock = "Frame lock",
         tip_frameLock = "Both eyes in one frame: a game frame starts after every Nth headset refresh, so every image has the same age. Auto (default) picks N from how the game keeps up; Off lets the game run as fast as it can.",
+        label_foveation = "Foveated rendering",
+        tip_foveation = "Shades the 3D scene at a lower rate away from where you look, for more fps (needs a GPU with variable rate shading tier 2). Fixed: around each eye's lens centre. Eye-tracked: follows your gaze on headsets with eye tracking, fixed while the gaze is lost. Off (default): nothing changes. Turning it on from Off, or switching to eye-tracked, takes a game restart (the save message says so).",
         label_turnReprojection = "Turn smoothing",
         tip_turnReprojection = "The headset smooths turning the view (mouse or stick) between game frames. Default: on foot.",
         label_syncEyes = "Freeze simulation between eyes",
@@ -171,6 +176,7 @@ VRSettingsScreen.TEXTS = {
         turn0 = "Aus", turn1 = "Zu Fuß", turn2 = "Zu Fuß und in Fahrzeugen",
         planes0 = "Augen abwechselnd", planes4 = "Beide Augen in einem Bild",
         dlss0 = "Aus (Augen abwechselnd)", dlss1 = "Geteilt (nur Test)", dlss2 = "Pro Auge",
+        fov0 = "Aus", fov1 = "Fest", fov2 = "Blickgesteuert",
         lockAuto = "Auto", lockOff = "Aus",
         label_worldScale = "Weltmaßstab",
         label_symmetricFrustum = "Zentrierte Projektion",
@@ -190,6 +196,8 @@ VRSettingsScreen.TEXTS = {
         label_displayPlanes = "Darstellungsmodus",
         label_dlssStereo = "DLSS mit beiden Augen",
         label_frameLock = "Bildtakt-Kopplung",
+        label_foveation = "Foveated Rendering",
+        tip_foveation = "Berechnet die 3D-Szene abseits deines Blickpunkts mit geringerer Schattierungsrate, für mehr fps (braucht eine GPU mit Variable Rate Shading Tier 2). Fest: um die Linsenmitte jedes Auges. Blickgesteuert: folgt deinem Blick bei Headsets mit Eye-Tracking, fest solange der Blick nicht erfasst wird. Aus (Standard): nichts ändert sich. Einschalten aus Aus oder Wechsel zu blickgesteuert braucht einen Neustart des Spiels (die Meldung beim Speichern sagt es).",
         label_turnReprojection = "Drehungen glätten",
         label_syncEyes = "Simulation zwischen den Augen anhalten",
         label_syncPhase = "Phase des Anhaltens",
