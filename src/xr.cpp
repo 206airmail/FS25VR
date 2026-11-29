@@ -12,6 +12,7 @@
 #include "config.h"
 #include "controllers.h"
 #include "display.h"
+#include "foveation.h"
 #include "log.h"
 #include "profile.h"
 #include "window.h"
@@ -185,6 +186,9 @@ struct State {
     XrInstance     instance = XR_NULL_HANDLE;
     XrVersion      apiVersion = 0;  // OpenXR core version the instance was created with
     bool           hasCylinder = false;  // XR_KHR_composition_layer_cylinder enabled (curvedPanels)
+    bool           hasEyeGaze = false;   // XR_EXT_eye_gaze_interaction enabled (foveation=2 at start)
+    const char*    gazeNote = nullptr;   // why eye-tracked foveation has no gaze (nullptr: it has)
+    FovFrame       fovFrame;             // the frame CopyFrame just routed, for fov::OnPresent
     XrSystemId     system = XR_NULL_SYSTEM_ID;
     XrSession      session = XR_NULL_HANDLE;
     XrSpace        local = XR_NULL_HANDLE;
@@ -1146,12 +1150,23 @@ bool InitInstance()
 {
     // the cylinder layer (curvedPanels) only when the runtime has it; quads otherwise
     bool cylinder = LogInstanceExtensions(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
-    const char* exts[] = {XR_KHR_D3D12_ENABLE_EXTENSION_NAME, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME};
+    // eye gaze (eye-tracked foveation, foveation=2) only when the runtime lists it
+    const bool gazeListed = LogInstanceExtensions(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
+    bool gaze = gazeListed && g_config.foveation == 2;
+    static bool gazeLogged = false;  // (InitInstance runs again while no headset runtime answers)
+    if (!gazeLogged)
+        Log("OpenXR: eye gaze (XR_EXT_eye_gaze_interaction): %s",
+            !gazeListed ? "not offered by the runtime" : gaze ? "offered, enabled" : "offered, not enabled (foveation is not 2)");
+    gazeLogged = true;
+    const char* exts[3] = {XR_KHR_D3D12_ENABLE_EXTENSION_NAME};
+    uint32_t extCount = 1;
+    if (cylinder) exts[extCount++] = XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME;
+    if (gaze) exts[extCount++] = XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME;  // (always last: dropped first)
     XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
     strcpy(ci.applicationInfo.applicationName, "Farming Simulator 25 VR");
     ci.applicationInfo.applicationVersion = 1;
     strcpy(ci.applicationInfo.engineName, "GIANTS Engine 10 + fs25vr");
-    ci.enabledExtensionCount = cylinder ? 2 : 1;
+    ci.enabledExtensionCount = extCount;
     ci.enabledExtensionNames = exts;
     // Ask for OpenXR 1.1; runtimes that only implement 1.0 reject it, so fall back to 1.0. Some
     // runtimes report that with another error than XR_ERROR_API_VERSION_UNSUPPORTED, so any
@@ -1166,11 +1181,16 @@ bool InitInstance()
         inst = XR_NULL_HANDLE;
         r = xrCreateInstance(&ci, &inst);
     }
-    // a runtime that lists the cylinder extension but refuses it: the same without it (flat panels)
-    if (XR_FAILED(r) && r != XR_ERROR_RUNTIME_UNAVAILABLE && cylinder) {
-        Log("OpenXR: creating the instance with the cylinder extension failed (%d), retrying without", (int)r);
-        cylinder = false;
-        ci.enabledExtensionCount = 1;
+    // a runtime that lists an optional extension but refuses it: first the same without eye gaze
+    // (fixed foveation, curved panels kept), then without the cylinder too (flat panels)
+    for (int drop = 0; drop < 2 && XR_FAILED(r) && r != XR_ERROR_RUNTIME_UNAVAILABLE; drop++) {
+        if (drop == 0 && !gaze) continue;
+        if (drop == 1 && !cylinder) break;
+        Log("OpenXR: creating the instance failed (%d), retrying without %s", (int)r,
+            drop == 0 ? "XR_EXT_eye_gaze_interaction" : "XR_KHR_composition_layer_cylinder");
+        if (drop == 0) gaze = false, extCount--;
+        else cylinder = false, extCount = 1;
+        ci.enabledExtensionCount = extCount;
         for (XrVersion v : {XR_API_VERSION_1_1, XR_API_VERSION_1_0}) {
             ci.applicationInfo.apiVersion = v;
             inst = XR_NULL_HANDLE;
@@ -1182,6 +1202,11 @@ bool InitInstance()
     S.instance = inst;
     S.apiVersion = ci.applicationInfo.apiVersion;
     S.hasCylinder = cylinder;
+    S.hasEyeGaze = gaze;
+    S.gazeNote = gaze                         ? nullptr
+                 : !gazeListed                ? "the headset runtime has no XR_EXT_eye_gaze_interaction"
+                 : g_config.foveation != 2    ? "eye gaze is enabled only when foveation is 2 at game start"
+                                              : "the runtime refused XR_EXT_eye_gaze_interaction";
     if (!cylinder) Log("OpenXR: no cylinder layers (XR_KHR_composition_layer_cylinder), curvedPanels uses flat panels");
 
     XrInstanceProperties ip{XR_TYPE_INSTANCE_PROPERTIES};
@@ -1206,9 +1231,19 @@ bool InitSession()
     XR_CHECK(r);
 
     XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES};
-    xrGetSystemProperties(S.instance, S.system, &sp);
+    XrSystemEyeGazeInteractionPropertiesEXT gazeProps{XR_TYPE_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT};
+    if (S.hasEyeGaze) sp.next = &gazeProps;
+    const bool spOk = XR_SUCCEEDED(xrGetSystemProperties(S.instance, S.system, &sp));
     S.maxLayers = std::max<uint32_t>(sp.graphicsProperties.maxLayerCount, 2);
     Log("OpenXR system: %s (up to %u layers)", sp.systemName, sp.graphicsProperties.maxLayerCount);
+    bool eyeGaze = false;
+    if (S.hasEyeGaze) {
+        eyeGaze = spOk && gazeProps.supportsEyeGazeInteraction;
+        Log("OpenXR system eye tracking (supportsEyeGazeInteraction): %s", eyeGaze ? "yes" : "no");
+        if (!eyeGaze) S.gazeNote = "the headset reports no eye tracking";
+        else if (!S.async) S.gazeNote = "eye gaze needs asyncSubmit=1";
+        else S.gazeNote = nullptr;
+    }
 
     PFN_xrGetD3D12GraphicsRequirementsKHR getReq = nullptr;
     XR_CHECK(xrGetInstanceProcAddr(S.instance, "xrGetD3D12GraphicsRequirementsKHR",
@@ -1269,7 +1304,7 @@ bool InitSession()
     }
     snprintf(S.status, sizeof(S.status), "session created, waiting for headset");
     Log("OpenXR session created (swapchain format %d)", S.chainFormat);
-    ctl::InitSession(S.instance, S.session, S.async);  // (a failure is logged: no controllers then)
+    ctl::InitSession(S.instance, S.session, S.async, eyeGaze);  // (a failure is logged: no controllers / gaze then)
     return true;
 }
 
@@ -2080,6 +2115,7 @@ void OnSwapChainCreated(ID3D12CommandQueue* queue, IDXGISwapChain* swap)
     Log("swap chain created (queue %p, device %p)", queue, dev);
     prof::Init(dev, queue);
     prof::HookQueue(queue);
+    fov::OnSwapChainCreated(dev, queue);
 }
 
 void OnPresentImpl(IDXGISwapChain* swap, LARGE_INTEGER onPresentStart);
@@ -2124,6 +2160,14 @@ void OnPresent(IDXGISwapChain* swap)
     S.tPresentStart = Now();
     S.cur.submit = Seconds(onPresentStart, S.tPresentStart);
     S.tSubmit += S.cur.submit;
+
+    // foveation for the next frame, outside the state lock
+    FovFrame ff = S.fovFrame;
+    S.fovFrame.eyes = false;  // (set again by the next CopyFrame that routes an eye image)
+    ff.gazeNote = S.gazeNote;
+    lock.unlock();
+    ff.gazeValid = g_config.foveation == 2 && !ff.gazeNote && ctl::Gaze(ff.gaze);
+    fov::OnPresent(swap, ff);
 }
 
 // Game thread: copies the finished backbuffer into the swapchain of the eye it was rendered for
@@ -2154,6 +2198,31 @@ void CopyFrame(IDXGISwapChain* swap)
     // eye swapchains: half the backbuffer for two-plane frames, all of it for alternating eyes; flat
     // frames keep whatever eye chains exist (no rebuild on every menu)
     UINT eyeW = both ? pl[0].w : stereo ? S.bbW : (PlanesMode() ? S.bbW / 2 : S.bbW);
+    // foveation (fov::OnPresent): each eye's rendered frustum and its rotation relative to the head
+    S.fovFrame = FovFrame{};
+    if (stereo && S.bbW && S.bbH) {
+        FovFrame& ff = S.fovFrame;
+        ff.eyes = true;
+        ff.planes = both;
+        ff.eyeW = both ? pl[0].w : S.bbW;
+        ff.eyeH = S.bbH;
+        if (both) {
+            for (int e = 0; e < 2; e++) {
+                memcpy(ff.tan[e], pl[e].tan, sizeof(ff.tan[e]));
+                memcpy(ff.rel[e], pl[e].quat, sizeof(ff.rel[e]));
+            }
+        } else {
+            // alternating eyes: the latest pair of views (both eyes from one query), the head between them
+            XrQuaternionf head = QAverage(S.pairViews[0].pose.orientation, S.pairViews[1].pose.orientation);
+            XrQuaternionf inv{-head.x, -head.y, -head.z, head.w};
+            for (int e = 0; e < 2; e++) {
+                XrFovf rendered;
+                FitTangents(S.pairViews[e].fov, (float)S.bbW / (float)S.bbH, ff.tan[e], rendered);
+                XrQuaternionf r = QMul(inv, S.pairViews[e].pose.orientation);
+                ff.rel[e][0] = r.x, ff.rel[e][1] = r.y, ff.rel[e][2] = r.z, ff.rel[e][3] = r.w;
+            }
+        }
+    }
     if (!stereo && S.eyes[0].handle && S.eyes[0].h == S.bbH) eyeW = S.eyes[0].w;  // flat: eyes untouched
     if ((S.shouldRender || g_config.forceRender || S.async) && EnsureSwapchains(S.bbW, S.bbH, eyeW)) {
         // the game draws the OS cursor, which is not part of the backbuffer; draw one into the copy
@@ -3095,6 +3164,7 @@ void PostPresentLocked()
 
 void OnResizeBuffers()
 {
+    fov::OnResizeBuffers();  // (its swap chain buffers are looked up again at the next Present)
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
     if (!S.fatal) WaitGpuIdle();  // after a failed device switch the old queue may be hung
 }

@@ -19,8 +19,10 @@
 namespace ctl {
 
 // Session lifetime. Init after the session and its reference spaces exist; Shutdown before the
-// session is destroyed (after the GPU drained: it destroys the pointer swapchain).
-void InitSession(XrInstance instance, XrSession session, bool async);
+// session is destroyed (after the GPU drained: it destroys the pointer swapchain). eyeGaze: the
+// instance has XR_EXT_eye_gaze_interaction and the system supports it (foveation=2): the action set
+// gets an eye gaze action too (the set exists then even with the controllers off).
+void InitSession(XrInstance instance, XrSession session, bool async, bool eyeGaze);
 void ShutdownSession();
 // The session stops running frames (XR_SESSION_STATE_STOPPING): lets go of any mouse button a
 // controller holds down and ends a HUD part grab (saved). Under the state lock.
@@ -38,6 +40,9 @@ int LayersReserved(uint32_t maxLayers);
 // Compositor thread, each headset frame, after xrBeginFrame, without the state lock: syncs the
 // actions and locates the hands and the eyes at the frame's display time.
 void Sync(XrSession session, XrSpace local, XrSpace view, XrTime displayTime);
+// Any thread: the latest tracked gaze direction (unit, head / view space axes) if Sync saw one in the
+// last 100 ms; false otherwise (no eye gaze this session, not tracked, blinking).
+bool Gaze(float dir[3]);
 // The head pose Sync located (local space); false if it is not valid this frame.
 bool HeadPose(XrPosef& out);
 

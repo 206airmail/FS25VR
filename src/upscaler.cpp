@@ -61,6 +61,7 @@ enum { kEval, kConst, kTag, kOptions, kFree, kStats };
 const char* kStatNames[kStats] = {"evaluate", "constants", "tags", "options", "free"};
 Stat g_stat[kStats];
 std::atomic<uint32_t> g_dispatch[3];
+std::atomic<ULONGLONG> g_lastDispatch{0};  // GetTickCount64 of the last upscaler dispatch (foveation)
 std::atomic<uint32_t> g_errorsLogged{0};
 std::atomic<uint32_t> g_gaps{0};
 std::atomic<bool> g_vp1Used{false};
@@ -268,6 +269,7 @@ uintptr_t Hook_Dispatch(BYTE* mgr, void* cmd, BYTE* chain, void* color, uintptr_
     uint32_t plane = *(const uint32_t*)(chain + kChainPlane);
     int quality = *(const int*)(settings + 0xA4);
     g_dispatch[Bucket(plane)].fetch_add(1, std::memory_order_relaxed);
+    g_lastDispatch.store(GetTickCount64(), std::memory_order_relaxed);
     // plane 1 not dispatched on the previous plane-0 frame (menu, alternating eyes): its history is old
     static uint32_t seq = 0, plane1Seq = 0;
     if (plane == 0) seq++;
@@ -293,6 +295,12 @@ uintptr_t Hook_Dispatch(BYTE* mgr, void* cmd, BYTE* chain, void* color, uintptr_
 }
 
 } // namespace
+
+bool UpscalerDispatchedRecently()
+{
+    const ULONGLONG t = g_lastDispatch.load(std::memory_order_relaxed);
+    return t && GetTickCount64() - t < 1000;
+}
 
 int DlssStereoActive()
 {
