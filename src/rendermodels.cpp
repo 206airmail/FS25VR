@@ -219,7 +219,7 @@ std::atomic<bool> g_refresh{false};
 std::vector<std::shared_ptr<Asset>> g_cache;
 std::vector<std::pair<HANDLE, std::shared_ptr<Asset>>> g_threads;
 // a loader was still inside an OpenXR call when its session shut down (see ReapThreads)
-bool g_stuck = false;
+std::atomic<bool> g_stuck{false};
 
 // limits on what an (untrusted) asset may make us allocate; past them: untextured, or the built-in mesh
 constexpr uint32_t kMaxTextureSide = 4096;

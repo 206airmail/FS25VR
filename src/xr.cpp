@@ -1541,7 +1541,7 @@ void BeginFrame()
 void PollEvents()
 {
     XrEventDataBuffer ev{XR_TYPE_EVENT_DATA_BUFFER};
-    while (S.instance && xrPollEvent(S.instance, &ev) == XR_SUCCESS) {
+    while (S.instance && !rm::LoaderStuck() && xrPollEvent(S.instance, &ev) == XR_SUCCESS) {
         switch (ev.type) {
         case XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED: {
             auto* e = (XrEventDataSessionStateChanged*)&ev;
