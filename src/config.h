@@ -11,7 +11,7 @@ struct Config {
     bool  hudLayer        = true;
     // HUD panel placement: 0 = fixed in front of the recentred position (like the menu), 1 = on the
     // head, 2 = fixed until the head turns more than hudFollowAngle away, then it turns after it
-    int   hudFollow       = 2;
+    int   hudFollow       = 0;
     float hudFollowAngle  = 40.0f;  // degrees (hudFollow=2)
     float hudDistance     = 1.2f;   // metres in front of the recentred head position
     float hudWidth        = 1.4f;   // metres (the height follows the overlay's aspect: the game window's)
