@@ -715,7 +715,9 @@ end
 -- The engine runs its upscalers (DLSS, FSR, XeSS, also as DLAA/native AA) and frame generation for
 -- display plane 0 only. With any of them on, both eyes cannot be rendered in one frame
 -- (displayPlanes=4); the bridge then alternates eyes. Returns the name of the first one that is on.
-function VRMod.getPlaneBlocker()
+function VRMod.getPlaneBlocker(allowDlss)
+    -- allowDlss: the bridge gives each eye its own DLSS history (fs25vr.ini dlssStereo), so DLSS
+    -- Super Resolution and DLAA may stay on; DLSS frame generation still blocks.
     -- A setting this game has (its enum exists) but whose state cannot be read counts as on: two-plane
     -- rendering is only used when every one of them is known to be off.
     local function state(enum, getter, offValue)
@@ -732,7 +734,7 @@ function VRMod.getPlaneBlocker()
         return value ~= offValue and "on" or "off"
     end
     local checks = {
-        {"DLSS", DLSSQuality, getDLSSQuality, DLSSQuality ~= nil and DLSSQuality.OFF or nil},
+        {"DLSS", (not allowDlss) and DLSSQuality or nil, getDLSSQuality, DLSSQuality ~= nil and DLSSQuality.OFF or nil},
         {"XeSS", XeSSQuality, getXeSSQuality, XeSSQuality ~= nil and XeSSQuality.OFF or nil},
         {"FSR 3/4", FidelityFxSR30Quality, getFidelityFxSR30Quality, FidelityFxSR30Quality ~= nil and FidelityFxSR30Quality.OFF or nil},
         {"FSR 1", FidelityFxSRQuality, getFidelityFxSRQuality, FidelityFxSRQuality ~= nil and FidelityFxSRQuality.OFF or nil},
@@ -762,7 +764,7 @@ function VRMod.getPlaneBlocker()
         if not ok or value == nil then
             return "anti-aliasing (setting unreadable)"
         end
-        if value ~= aa.OFF and value ~= aa.TAA then
+        if value ~= aa.OFF and value ~= aa.TAA and not (allowDlss and value == aa.DLAA) then
             return "anti-aliasing other than TAA (DLAA/FSR/XeSS)"
         end
     end
@@ -775,7 +777,8 @@ function VRMod:updatePlaneBlocker()
     end
     -- every frame (a few cheap engine getters): closing the settings menu must not render even one
     -- two-plane frame with an upscaler that was just turned on
-    local blocker = VRMod.getPlaneBlocker()
+    local allowDlss = self.api.dlssStereo ~= nil and self.api.dlssStereo() > 0
+    local blocker = VRMod.getPlaneBlocker(allowDlss)
     if blocker ~= self.planeBlocker or self.planeBlockerChecked == nil then
         self.planeBlocker = blocker
         self.planeBlockerChecked = true

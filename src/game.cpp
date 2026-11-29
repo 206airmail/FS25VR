@@ -1,6 +1,7 @@
 #include "game.h"
 #include "config.h"
 #include "display.h"
+#include "upscaler.h"
 #include "hooks.h"
 #include "log.h"
 #include "xr.h"
@@ -147,6 +148,14 @@ int L_displayPlanes(lua_State* L)
     return 1;
 }
 
+// vr.dlssStereo(): DLSS/DLAA may stay on in two-plane mode (0 = no: block it, 1 = test with a shared
+// DLSS history, 2 = each eye its own DLSS viewport). See upscaler.h.
+int L_dlssStereo(lua_State* L)
+{
+    PushNumber(L, DlssStereoActive());
+    return 1;
+}
+
 // vr.commitView(frame): the camera is placed for the view getView returned for 'frame'. In
 // two-plane mode only a committed frame is rendered with both eyes (otherwise it is shown flat).
 int L_commitView(lua_State* L)
@@ -197,6 +206,7 @@ int Hook_setStereoRendering(lua_State* L)
         {"setTurn", L_setTurn},
         {"status", L_status},
         {"displayPlanes", L_displayPlanes},
+        {"dlssStereo", L_dlssStereo},
         {"commitView", L_commitView},
         {"setStereoBlocked", L_setStereoBlocked},
         {"hudLayer", L_hudLayer},

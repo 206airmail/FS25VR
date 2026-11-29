@@ -26,6 +26,7 @@ add_library(dinput8 SHARED
     src/window.cpp
     src/sync.cpp
     src/display.cpp
+    src/upscaler.cpp
     src/profile.cpp
     src/dinput8.def
 )
