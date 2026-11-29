@@ -219,6 +219,13 @@ struct State {
     XrDuration     predictedPeriod = 11111111;
     bool           fatal = false;
     uint64_t       nextInitAttempt = 0;
+    // VR mode (#10): flat screen play without a session. vrWant: the mod's pending request (-1 none,
+    // 0 flat, 1 VR; any thread), applied at the next Present (ApplyVrMode). vrOff: flat, no session
+    // is created (startInVr=0 starts so). exitAt: when our xrRequestExitSession went out (0: none).
+    std::atomic<int> vrWant{-1};
+    bool           vrOff = false;
+    bool           vrOffInit = false;
+    LARGE_INTEGER  exitAt{};
 
     DXGI_FORMAT    chainFormat = DXGI_FORMAT_UNKNOWN;
     Chain          eyes[2];
@@ -1013,6 +1020,7 @@ void DestroySession()
     S.tickPeriod = 0;
     S.periodOdd = 0;
     S.sessionState = XR_SESSION_STATE_UNKNOWN;
+    S.exitAt.QuadPart = 0;
 }
 
 bool InitGpu()
@@ -1745,9 +1753,12 @@ void PollEvents()
         switch (ev.type) {
         case XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED: {
             auto* e = (XrEventDataSessionStateChanged*)&ev;
+            if (e->session != S.session) break;  // (of a session already destroyed, e.g. by the VR mode key)
             S.sessionState = e->state;
             Log("OpenXR session state %d", e->state);
-            if (e->state == XR_SESSION_STATE_READY) {
+            if (e->state == XR_SESSION_STATE_READY && S.vrOff) {
+                // switched to the flat screen meanwhile: never begun (ApplyVrMode ends it)
+            } else if (e->state == XR_SESSION_STATE_READY) {
                 XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
                 bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
                 if (XR_SUCCEEDED(xrBeginSession(S.session, &bi))) {
@@ -1768,9 +1779,13 @@ void PollEvents()
                 S.running = false;
                 snprintf(S.status, sizeof(S.status), "headset idle");
             } else if (e->state == XR_SESSION_STATE_EXITING || e->state == XR_SESSION_STATE_LOSS_PENDING) {
+                const bool ours = S.exitAt.QuadPart != 0;  // the VR mode key ended it (not the runtime)
+                S.exitAt.QuadPart = 0;
                 DestroySession();
-                snprintf(S.status, sizeof(S.status), "session ended");
-                S.nextInitAttempt = S.presentCount + 600;
+                snprintf(S.status, sizeof(S.status), S.vrOff ? "off (flat screen)" : "session ended");
+                // switched back to VR while it was ending: a new session at once
+                S.nextInitAttempt = ours ? 0 : S.presentCount + 600;
+                if (ours) Log("VR mode: OpenXR session ended%s", S.vrOff ? ", flat screen" : "");
             }
             break;
         }
@@ -2296,7 +2311,7 @@ void BuildStereoFrame(FrameRecord& rec, uint32_t bbW, uint32_t bbH, StereoFrame&
 
 bool TryInit()
 {
-    if (S.fatal || !S.device || !S.queue) return false;
+    if (S.fatal || S.vrOff || !S.device || !S.queue) return false;
     if (S.presentCount < S.nextInitAttempt) return false;
     S.nextInitAttempt = S.presentCount + 300;
     if (!InitGpu()) {
@@ -2310,6 +2325,93 @@ bool TryInit()
         return false;
     }
     return true;
+}
+
+// VR mode (#10), game thread: ends the session at once (the runtime did not end it, or it never
+// ran), keeping the instance. 'lock' holds S.mtx exactly once (StopCompositor releases it while the
+// thread drains). False: it could not be ended safely, VR is off for the rest of the run (fatal).
+bool EndSessionNow(std::unique_lock<std::recursive_mutex>& lock, const char* why)
+{
+    S.exitAt.QuadPart = 0;
+    if (S.async && S.compAlive && !StopCompositor(lock)) {
+        Log("VR is off for this session: the compositor thread did not stop (flat screen)");
+        S.fatal = true;
+        return false;
+    }
+    if (!S.session) return true;  // (ended by the compositor's events while it drained)
+    ctl::CancelInput();
+    if (S.frameBegun) {  // (sync: the frame begun at the last Present)
+        XrFrameEndInfo fe{XR_TYPE_FRAME_END_INFO};
+        fe.displayTime = S.predictedTime;
+        fe.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+        xrEndFrame(S.session, &fe);
+        S.frameBegun = false;
+    }
+    if (!WaitGpuIdle()) {
+        Log("VR is off for this session: the GPU did not finish the VR copies (flat screen)");
+        S.fatal = true;
+        return false;
+    }
+    DestroySession();
+    snprintf(S.status, sizeof(S.status), S.vrOff ? "off (flat screen)" : "session ended");
+    if (!S.vrOff) S.nextInitAttempt = 0;
+    Log("VR mode: OpenXR session destroyed (%s)", why);
+    return true;
+}
+
+// VR mode (#10), game thread at Present, under the state lock: applies the mod's pending request.
+// Flat: the running session is asked to exit (xrRequestExitSession; the session events end and
+// destroy it, as when the runtime ends it), and no session is created until VR is switched on
+// again. The instance stays. A session not running, or one the runtime does not end within 3 s,
+// is ended at once. VR: a new session at this Present (TryInit).
+void ApplyVrMode(std::unique_lock<std::recursive_mutex>& lock)
+{
+    if (!S.vrOffInit) {
+        S.vrOffInit = true;
+        if (!g_config.startInVr) {
+            S.vrOff = true;
+            snprintf(S.status, sizeof(S.status), "off (flat screen)");
+            Log("VR mode: starting on the flat screen (startInVr=0); the VR mode key starts VR");
+        }
+    }
+    const int want = S.vrWant.exchange(-1);
+    if (want == 0 && !S.vrOff) {
+        S.vrOff = true;
+        ctl::CancelInput();
+        Log("VR mode: switch to the flat screen requested");
+        if (S.fatal) {
+            // VR is already off for good; its objects may still be in use by a stuck thread or GPU
+            Log("VR mode: flat screen (VR was already off for this run)");
+        } else if (!S.session) {
+            snprintf(S.status, sizeof(S.status), "off (flat screen)");
+            Log("VR mode: flat screen (no OpenXR session was open)");
+        } else if (S.running) {
+            const XrResult r = xrRequestExitSession(S.session);
+            if (XR_SUCCEEDED(r)) {
+                S.exitAt = Now();
+                Log("VR mode: OpenXR session exit requested");
+            } else {
+                Log("VR mode: xrRequestExitSession failed (%d), ending the session now", r);
+                EndSessionNow(lock, "exit request failed");
+            }
+        } else {
+            EndSessionNow(lock, "it was not running");
+        }
+    } else if (want == 1 && S.vrOff) {
+        S.vrOff = false;
+        Log("VR mode: switch to VR requested");
+        if (S.fatal) {
+            Log("VR mode: VR cannot start again in this run (see the earlier lines); flat screen");
+        } else if (!S.session) {
+            S.nextInitAttempt = 0;
+            snprintf(S.status, sizeof(S.status), "starting");
+        }
+        // (a session still ending: a new one once it has ended, see the EXITING event)
+    }
+    if (!S.fatal && S.session && S.exitAt.QuadPart && Seconds(S.exitAt, Now()) > 3.0) {
+        Log("VR mode: the runtime did not end the session within 3 s");
+        EndSessionNow(lock, "exit timed out");
+    }
 }
 
 } // namespace
@@ -2395,11 +2497,12 @@ void OnPresent(IDXGISwapChain* swap)
         lockStart = Now();
         lock.lock();
     }
+    S.tLockWait += Seconds(lockStart, Now());
+    ApplyVrMode(lock);  // the VR mode key (#10): may end the session here
     LARGE_INTEGER onPresentStart = Now();
-    S.tLockWait += Seconds(lockStart, onPresentStart);
     S.cur = prof::CpuFrame{};
     S.curFrame = S.presentCount;
-    UpdateMouseClip();
+    UpdateMouseClip(!S.vrOff);  // flat screen: the mouse is the game's own, as without the bridge
     if (S.tFrameStart.QuadPart) {
         S.cur.game = Seconds(S.tFrameStart, onPresentStart);
         S.tGame += S.cur.game;
@@ -3309,6 +3412,9 @@ void OnPresentImpl(IDXGISwapChain* swap, LARGE_INTEGER onPresentStart)
     // e.g. a device change that could not stop the compositor: the old GPU objects must not be
     // used with the new device's backbuffers
     if (S.fatal) return;
+    // no compositor thread (flat screen, or before the first session): the instance's events are
+    // read here, so a lost instance (the runtime quit) is noticed and made again
+    if (S.async && !S.compAlive && S.instance) PollEvents();
     if (!S.session) {
         if (TryInit()) StartCompositor();
     }
@@ -3502,7 +3608,22 @@ void OnResizeBuffers()
 bool IsRunning()
 {
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
-    return S.running && !S.fatal;
+    return S.running && !S.fatal && !S.vrOff;
+}
+
+bool SetVrWanted(bool on)
+{
+    S.vrWant = on ? 1 : 0;  // (applied at the next Present)
+    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    return !S.fatal;
+}
+
+bool VrWanted()
+{
+    const int want = S.vrWant;
+    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    if (S.fatal) return false;
+    return want >= 0 ? want == 1 : !S.vrOff;
 }
 
 bool GetView(EyeView& out)
@@ -3510,7 +3631,7 @@ bool GetView(EyeView& out)
     LARGE_INTEGER lockStart = Now();
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
     S.tLockWait += Seconds(lockStart, Now());
-    if (!S.running || S.bbW == 0) return false;
+    if (!S.running || S.vrOff || S.bbW == 0) return false;
     uint64_t target = S.presentCount + (uint64_t)S.lag;
     if (S.cachedFrame == target) {
         out = S.cached;
@@ -3585,7 +3706,7 @@ bool GetView(EyeView& out)
 bool BeginStereoFrame(uint32_t bbW, uint32_t bbH, StereoFrame& out)
 {
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
-    if (!S.running || !PlanesMode() || bbW < 2 || bbH == 0) return false;
+    if (!S.running || S.vrOff || !PlanesMode() || bbW < 2 || bbH == 0) return false;
     // the view the mod placed the camera for this frame (GetView's target)
     uint64_t target = S.presentCount + (uint64_t)S.lag;
     FrameRecord& rec = S.ring[target % kRing];
@@ -4002,7 +4123,7 @@ void SetStereoBlocked(bool blocked)
 bool StereoPlanesWanted()
 {
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
-    return S.running && PlanesMode();
+    return S.running && !S.vrOff && PlanesMode();
 }
 
 void SetSymmetricFrustum(bool on)
@@ -4076,7 +4197,7 @@ void RequestRecenter()
 bool NextFrameIsSecondEye()
 {
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
-    if (!S.running || !S.lastWasStereo || PlanesMode()) return false;  // two planes: no frozen frames
+    if (!S.running || S.vrOff || !S.lastWasStereo || PlanesMode()) return false;  // two planes: no frozen frames
     uint64_t next = S.presentCount + (uint64_t)S.lag;
     return IsSecondOfPair(next);
 }
@@ -4084,7 +4205,7 @@ bool NextFrameIsSecondEye()
 bool IsCalibrating()
 {
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
-    return S.running && S.calibrating && S.readback != nullptr;
+    return S.running && !S.vrOff && S.calibrating && S.readback != nullptr;
 }
 
 // S.status is rewritten (under the lock) by the compositor thread's event handling: hand out a

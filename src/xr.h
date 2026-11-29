@@ -91,6 +91,12 @@ void OnResizeBuffers();
 
 // Lua thread.
 bool IsRunning();
+// VR mode (#10), any thread (the mod's VR mode key): false = flat screen play, the OpenXR session is
+// ended (the instance kept) and none is created; true = VR again (a new session). Applied at the
+// next Present; false: VR cannot run again in this run (it failed, see the log). VrWanted: the mode
+// asked for last (false when VR cannot run again).
+bool SetVrWanted(bool on);
+bool VrWanted();
 bool GetView(EyeView& out);
 void RequestRecenter();
 // The camera anchor's heading in the game world (radians): the one this frame's image is rendered
