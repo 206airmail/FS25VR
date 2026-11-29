@@ -28,6 +28,9 @@ void CancelInput();
 // Game thread, each Present: lets go of a mouse button a controller holds if the frame loop has not
 // run Interact for about 0.5 s (a failing or stuck xrWaitFrame / xrBeginFrame).
 void Watchdog();
+// Any thread: true while a hand controller owns the pointer and its ray is on a panel (held ~150 ms
+// after it leaves). The bridge then skips drawing the mouse cursor into the panel images.
+bool PointerActive();
 // Device change (compositor stopped, GPU drained): the GPU objects made on the old device.
 void ReleaseGpu();
 // XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED: logs the profile now bound to each hand.

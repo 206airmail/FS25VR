@@ -131,6 +131,7 @@ struct Input {
 std::atomic<unsigned>  g_buttons{0};   // bit 0 left, bit 1 right: a mouse button a controller holds
 std::atomic<ULONGLONG> g_tick{0};      // when Interact last ran
 std::atomic<bool>      g_forceRelease{false};
+std::atomic<ULONGLONG> g_pointerUntil{0};  // PointerActive() holds until this tick (the ray was on a panel)
 #ifndef NDEBUG
 DWORD g_owner = 0;                     // the thread that runs Sync (the compositor)
 #endif
@@ -1163,6 +1164,7 @@ void Interact(float dt)
         } else if (I.seen && (labs(cur.x - expect.x) > 1 || labs(cur.y - expect.y) > 1)) {
             if (I.owned && g_config.debugLog) Log("controllers: the mouse moved the cursor, pointer paused");
             I.owned = false;
+            g_pointerUntil = 0;  // the mouse cursor shows again at once
             I.weSet = false;
             I.haveRef = false;
             I.mouseTime = now;
@@ -1196,6 +1198,8 @@ void Interact(float dt)
             I.lastFx = a.fx, I.lastFy = a.fy;
             there = true;
         }
+        // hold a few frames, so the mouse cursor does not flicker at panel edges (only if the disc can show)
+        if (there && I.viewsValid) g_pointerUntil = now + 150;
     }
     // trigger: left button; squeeze on the menu screen: right button (on a HUD panel it moves it).
     // Only with the cursor at the ray's spot; a button is let go when its hand lets go, loses
@@ -1216,6 +1220,11 @@ void Interact(float dt)
     for (const Hand& hd : I.hand)
         if (hd.menuDown && PointerUsable(false)) PointerKey(0x01);
     g_buttons = (I.leftHand >= 0 ? 1u : 0u) | (I.rightHand >= 0 ? 2u : 0u);
+}
+
+bool PointerActive()
+{
+    return g_config.controllers && g_config.showControllers && GetTickCount64() < g_pointerUntil.load();
 }
 
 void Watchdog()
