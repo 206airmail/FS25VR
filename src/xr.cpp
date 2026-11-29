@@ -154,6 +154,7 @@ struct State {
     ID3D12CommandQueue*  queue = nullptr;
 
     XrInstance     instance = XR_NULL_HANDLE;
+    XrVersion      apiVersion = 0;  // OpenXR core version the instance was created with
     XrSystemId     system = XR_NULL_SYSTEM_ID;
     XrSession      session = XR_NULL_HANDLE;
     XrSpace        local = XR_NULL_HANDLE;
@@ -1078,15 +1079,31 @@ bool InitInstance()
     strcpy(ci.applicationInfo.applicationName, "Farming Simulator 25 VR");
     ci.applicationInfo.applicationVersion = 1;
     strcpy(ci.applicationInfo.engineName, "GIANTS Engine 10 + fs25vr");
-    ci.applicationInfo.apiVersion = XR_API_VERSION_1_0;
     ci.enabledExtensionCount = 1;
     ci.enabledExtensionNames = exts;
-    XR_CHECK(xrCreateInstance(&ci, &S.instance));
+    // Ask for OpenXR 1.1; runtimes that only implement 1.0 reject it, so fall back to 1.0. Some
+    // runtimes report that with another error than XR_ERROR_API_VERSION_UNSUPPORTED, so any
+    // failure except a missing runtime gets the 1.0 retry.
+    ci.applicationInfo.apiVersion = XR_API_VERSION_1_1;
+    // The handle is only taken on success: a failed call leaves its output undefined.
+    XrInstance inst = XR_NULL_HANDLE;
+    XrResult r = xrCreateInstance(&ci, &inst);
+    if (XR_FAILED(r) && r != XR_ERROR_RUNTIME_UNAVAILABLE) {
+        Log("OpenXR: creating a 1.1 instance failed (%d), retrying with 1.0", (int)r);
+        ci.applicationInfo.apiVersion = XR_API_VERSION_1_0;
+        inst = XR_NULL_HANDLE;
+        r = xrCreateInstance(&ci, &inst);
+    }
+    XR_CHECK(r);
+    S.instance = inst;
+    S.apiVersion = ci.applicationInfo.apiVersion;
 
     XrInstanceProperties ip{XR_TYPE_INSTANCE_PROPERTIES};
     xrGetInstanceProperties(S.instance, &ip);
-    Log("OpenXR runtime: %s %u.%u.%u", ip.runtimeName, XR_VERSION_MAJOR(ip.runtimeVersion),
-        XR_VERSION_MINOR(ip.runtimeVersion), XR_VERSION_PATCH(ip.runtimeVersion));
+    Log("OpenXR runtime: %s %u.%u.%u, API %u.%u", ip.runtimeName,
+        (unsigned)XR_VERSION_MAJOR(ip.runtimeVersion), (unsigned)XR_VERSION_MINOR(ip.runtimeVersion),
+        (unsigned)XR_VERSION_PATCH(ip.runtimeVersion), (unsigned)XR_VERSION_MAJOR(S.apiVersion),
+        (unsigned)XR_VERSION_MINOR(S.apiVersion));
     return true;
 }
 
@@ -1387,6 +1404,7 @@ void PollEvents()
             DestroySession();
             xrDestroyInstance(S.instance);
             S.instance = XR_NULL_HANDLE;
+            S.apiVersion = 0;
             S.nextInitAttempt = S.presentCount + 600;
             break;
         case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING:
