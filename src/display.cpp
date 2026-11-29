@@ -239,7 +239,11 @@ bool S_PlaneActive(Wrapper* w, uint32_t plane)
 // rsi holds the manager (it reads [rsi+0x4A5D] just before); the slot's stub passes rsi along.
 // Engine texture object (D3D12TextureObject): type int at +0x10; ID3D12Resource at [[+0x98]+0x40]
 // (type 4: [[[+0xA0]+0x28]+0x38]); current D3D12 state (per subresource) at [[+0x78]].
-void*    g_hudRet = nullptr;       // return address of that +0x48 call (null: HUD layer unavailable)
+// A second composite (rva 0x6155B0, the per-view path 0x60F110 takes with post-processing on) asks
+// +0x48 too and then reads [rbx+0x4848] (rbx = manager); on 0 it binds the view's own fallback
+// texture ([rsi+0x2380]) instead of the overlay.
+void*    g_hudRet = nullptr;       // return address of the 0x3EA780 +0x48 call (manager in rsi)
+void*    g_hudRet2 = nullptr;      // return address of the 0x6155B0 +0x48 call (manager in rbx)
 uint32_t g_overlayOff = 0;         // manager offset of the overlay texture pointer
 uint32_t g_hudFrame = ~0u;         // g_frame the result below is for (both planes ask)
 bool     g_hudStrip = false;
@@ -297,31 +301,41 @@ bool StripHud(const BYTE* mgr)
         return false;
     }
     ID3D12Resource* checked = nullptr;
-    if (FAILED(res->QueryInterface(IID_PPV_ARGS(&checked))) || !checked) return false;
+    if (FAILED(res->QueryInterface(IID_PPV_ARGS(&checked))) || !checked) {
+        if (!g_hudWarned) g_hudWarned = true, Log("HUD layer: the overlay object is not an ID3D12Resource; HUD stays in the eye images");
+        return false;
+    }
     checked->Release();  // the engine keeps it alive; CaptureHud takes its own reference
     g_hudStrip = vr::CaptureHud(res, state);
     return g_hudStrip;
 }
 
-// +0x48 composite wanted(plane) (rva 0x16BF30: [this+0x18] == 0). 'rsi': the caller's rsi (stub).
-int S_Composite(Wrapper* w, uint32_t plane, uintptr_t rsi)
+// +0x48 composite wanted(plane) (rva 0x16BF30: [this+0x18] == 0). 'rsi', 'rbx': the caller's (stub).
+int S_Composite(Wrapper* w, uint32_t plane, uintptr_t rsi, uintptr_t rbx)
 {
     Count(9);
     int r = ((int (*)(void*, uint32_t))RealVt()[9])(w->real, plane);
     void* ret = RETURN_ADDRESS();
-    if (g_hudRet && ret == g_hudRet && g_mode == 4 && g_stereo && plane < 2 && r && rsi &&
-        StripHud((const BYTE*)rsi))
+    uintptr_t mgr = 0;
+    if (g_hudRet && ret == g_hudRet) mgr = rsi;
+    else if (g_hudRet2 && ret == g_hudRet2) mgr = rbx;
+    static int seen = 0;
+    if (mgr && g_stereo && !(seen & (ret == g_hudRet ? 1 : 2))) {
+        seen |= ret == g_hudRet ? 1 : 2;
+        Log("HUD layer: overlay composite exe+%llx asks for plane %u (real %d, manager %p)", Rva(ret), plane, r, (void*)mgr);
+    }
+    if (mgr && g_mode == 4 && g_stereo && plane < 2 && r && StripHud((const BYTE*)mgr))
         r = 0;
     if (Verbose()) Log("display +0x48 composite(%u) -> %d", plane, r);
     return r;
 }
 
-// mov r8, rsi; jmp [rip+0] -> S_Composite (the slot's own arguments stay in rcx/rdx)
+// mov r8, rsi; mov r9, rbx; jmp [rip+0] -> S_Composite (the slot's own arguments stay in rcx/rdx)
 void* MakeCompositeStub()
 {
     BYTE* p = (BYTE*)VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!p) return nullptr;
-    static const BYTE kCode[] = {0x49, 0x89, 0xF0, 0xFF, 0x25, 0, 0, 0, 0};
+    static const BYTE kCode[] = {0x49, 0x89, 0xF0, 0x49, 0x89, 0xD9, 0xFF, 0x25, 0, 0, 0, 0};
     memcpy(p, kCode, sizeof(kCode));
     void* target = (void*)S_Composite;
     memcpy(p + sizeof(kCode), &target, 8);
@@ -544,7 +558,7 @@ void BuildVtable()
     g_vtbl[7] = (void*)S_NumPlanes;
     g_vtbl[8] = (void*)S_PlaneActive;
     static void* compositeStub = MakeCompositeStub();
-    if (!compositeStub) g_hudRet = nullptr;  // the slot's third argument is then garbage: never read
+    if (!compositeStub) g_hudRet = g_hudRet2 = nullptr;  // the slot's extra arguments are then garbage: never read
     g_vtbl[9] = compositeStub ? compositeStub : (void*)S_Composite;
     g_vtbl[10] = (void*)S_Mode;
     g_vtbl[11] = (void*)S_Frustum;
@@ -760,7 +774,17 @@ void FindHudSites()
     }
     g_overlayOff = *(const uint32_t*)(begin + 3);
     g_hudRet = call + 22;
-    Log("HUD layer: overlay texture at manager+0x%X, composite query returns to exe+%llx", g_overlayOff, Rva(g_hudRet));
+    // 0x6155B0: mov r9,[rsi+1B20h]; mov rbx,rax (the manager getter's result); test r9,r9; je;
+    // mov rcx,[r9]; mov edx,[rsi+1B30h]; mov r8,[rcx+48h]; mov rcx,r9; call r8; test eax,eax; je;
+    // mov rax,[rbx+off]
+    BYTE* call2 = FindPattern("4C 8B 8E ?? ?? 00 00 48 8B D8 4D 85 C9 74 ?? 49 8B 09 8B 96 ?? ?? 00 00 4C 8B 41 48 "
+                              "49 8B C9 41 FF D0 85 C0 74 ?? 48 8B 83 ?? ?? 00 00");
+    if (call2 && *(const uint32_t*)(call2 + 41) == g_overlayOff)
+        g_hudRet2 = call2 + 34;
+    else
+        Log("HUD layer: post-processing composite not found; with post-processing on the HUD stays in the eye images");
+    Log("HUD layer: overlay texture at manager+0x%X, composite queries return to exe+%llx and exe+%llx", g_overlayOff,
+        Rva(g_hudRet), g_hudRet2 ? Rva(g_hudRet2) : 0ull);
 }
 
 bool InstallDisplayPlanes(bool final)

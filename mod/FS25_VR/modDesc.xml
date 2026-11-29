@@ -17,7 +17,7 @@ F6: projection centred / off-centre
 F7: ambient occlusion: game setting / force SAO
 F8: recentre the view
 F9: VR camera on/off
-F10: HUD on/off in VR (hidden by default)
+F10: HUD on/off in VR (own panel with both-eye rendering, else hidden)
 Right Alt + numpad 4/6, 8/2, 9/3: move your head position left/right, forward/back, up/down
 Right Alt + numpad 5: reset the head position
 (rebindable under Controls, category of this mod)]]></en>

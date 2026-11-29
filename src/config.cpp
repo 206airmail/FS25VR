@@ -29,6 +29,8 @@ void LoadConfig()
     g_config.menuDistance = ReadFloat(f, L"menuDistance", 2.0f);
     g_config.menuWidth    = ReadFloat(f, L"menuWidth", 2.6f);
     g_config.hudLayer     = ReadInt(f, L"hudLayer", 1) != 0;
+    g_config.hudFollow    = std::clamp(ReadInt(f, L"hudFollow", 2), 0, 2);
+    g_config.hudFollowAngle = std::clamp(ReadFloat(f, L"hudFollowAngle", 40.0f), 5.0f, 170.0f);
     g_config.hudDistance  = std::clamp(ReadFloat(f, L"hudDistance", 1.2f), 0.2f, 20.0f);
     g_config.hudWidth     = std::clamp(ReadFloat(f, L"hudWidth", 1.4f), 0.1f, 40.0f);
     g_config.hudHeight    = std::clamp(ReadFloat(f, L"hudHeight", -0.1f), -10.0f, 10.0f);
@@ -53,8 +55,8 @@ void LoadConfig()
     g_config.deferPatches = ReadInt(f, L"deferPatches", 0) != 0;
     g_config.debugLog     = ReadInt(f, L"debugLog", 0) != 0;
     if (g_config.worldScale <= 0.01f) g_config.worldScale = 1.0f;
-    Log("config: hudLayer=%d hud=%.2fm away, %.2fm wide, %.2fm up", g_config.hudLayer, g_config.hudDistance,
-        g_config.hudWidth, g_config.hudHeight);
+    Log("config: hudLayer=%d hudFollow=%d (%.0f deg) hud=%.2fm away, %.2fm wide, %.2fm up", g_config.hudLayer,
+        g_config.hudFollow, g_config.hudFollowAngle, g_config.hudDistance, g_config.hudWidth, g_config.hudHeight);
 
     Log("config: enabled=%d forceNoVsync=%d presentLag=%d worldScale=%.2f menu=%.1fm/%.1fm fitWindow=%d syncEyes=%d/%d eyeOrder=%d symmetric=%d async=%d turn=%d displayPlanes=%d frameLock=%d eyeCant=%.1f debug=%d",
         g_config.enabled, g_config.forceNoVsync, g_config.presentLag, g_config.worldScale,

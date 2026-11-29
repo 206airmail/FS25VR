@@ -9,8 +9,12 @@ struct Config {
     float menuWidth       = 2.6f;   // metres
     // displayPlanes=4: the game HUD on its own panel in front of you instead of inside each eye image
     bool  hudLayer        = true;
+    // HUD panel placement: 0 = fixed in front of the recentred position (like the menu), 1 = on the
+    // head, 2 = fixed until the head turns more than hudFollowAngle away, then it turns after it
+    int   hudFollow       = 2;
+    float hudFollowAngle  = 40.0f;  // degrees (hudFollow=2)
     float hudDistance     = 1.2f;   // metres in front of the recentred head position
-    float hudWidth        = 1.4f;   // metres (the height follows the eye images' aspect)
+    float hudWidth        = 1.4f;   // metres (the height follows the overlay's aspect: the game window's)
     float hudHeight       = -0.1f;  // metres up (negative: below eye level)
     bool  fitWindow       = true;   // shrink a window taller than the screen, keep rendering at full size
     bool  syncEyes        = true;   // freeze the simulation on second-eye frames

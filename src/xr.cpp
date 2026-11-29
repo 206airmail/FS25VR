@@ -183,6 +183,11 @@ struct State {
     uint64_t       hudSeqNext = 0;
     uint64_t       hudShownSeq = 0;
     bool           hudUnsupported = false;  // the overlay texture failed validation: HUD stays in the eyes
+    // hudFollow=2 (compositor): the panel's heading around the recentred position, and whether it
+    // is turning after the head (until it is nearly in front again)
+    float          hudYaw = 0;
+    bool           hudYawSet = false;
+    bool           hudTurning = false;
     UINT           hudFailW = 0, hudFailH = 0;  // size whose HUD swapchain build failed
     ID3D12DescriptorHeap* rtvHeap = nullptr;
     UINT           rtvInc = 0;
@@ -804,6 +809,18 @@ bool GameFenceDone(UINT64 v)
     return c != UINT64_MAX && c >= v;
 }
 
+// HUD layer diagnostics: logs why the HUD stays in the eye images whenever the reason changes
+// (at most 40 lines a session)
+void HudNote(const char* why)
+{
+    static const char* last = nullptr;
+    static int lines = 0;
+    if (why == last || lines >= 40) return;
+    last = why;
+    lines++;
+    Log("HUD layer: %s", why);
+}
+
 // Drops replaced overlay references whose last copy has executed; 'all' also the current one (a
 // reference the GPU may still read from after a failed drain is leaked, never released early).
 void ReleaseHudRefs(bool all)
@@ -1258,14 +1275,24 @@ bool EnsureSwapchains(UINT w, UINT h, UINT eyeW)
 bool EnsureHudChain(UINT w, UINT h)
 {
     if (S.hud.handle && S.hud.w == w && S.hud.h == h) return true;
-    if ((w == S.hudFailW && h == S.hudFailH) || S.compUsingChains || !S.rtvHeap || !S.async) return false;
+    if ((w == S.hudFailW && h == S.hudFailH) || !S.rtvHeap || !S.async) {
+        HudNote("HUD swapchain not built (failed before, no RTV heap or sync mode)");
+        return false;
+    }
+    // A first HUD chain can be built while the compositor is mid-frame (the frame lock puts Present
+    // there): it uses the HUD chain only if it had a handle when it took its snapshot (step 1), and
+    // submits it only once hudValid. Only replacing one must wait until the compositor is not using it.
     if (S.hud.handle) {
+        if (S.compUsingChains) return false;
         if (!WaitGpuIdle()) return false;
         DestroyChains(false, false, true, true);
     }
     if (!CreateChain(S.hud, w, h, 31, 39, 2)) {
         Log("could not create the OpenXR HUD swapchain %ux%u; HUD stays in the eye images", w, h);
-        DestroyChains(false, false, true, true);  // nothing of it was used yet
+        // Never used and never seen by the compositor (built and dropped under this one lock hold):
+        // dropped without bumping chainGen, which would blank the compositor's current frame.
+        DestroyChain(S.hud, true);
+        S.hudValid = false;
         S.hudFailW = w, S.hudFailH = h;
         return false;
     }
@@ -2258,6 +2285,11 @@ void CompositorFrame()
     bool recentred = wantRecenter && XR_SUCCEEDED(xrLocateSpace(view, local, fs.predictedDisplayTime, &loc)) &&
                      (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
                      (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT);
+    // the head's heading for a HUD panel that turns after it (hudFollow=2)
+    XrSpaceLocation head{XR_TYPE_SPACE_LOCATION};
+    const bool headOk = g_config.hudLayer && g_config.hudFollow == 2 &&
+                        XR_SUCCEEDED(xrLocateSpace(view, local, fs.predictedDisplayTime, &head)) &&
+                        (head.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT);
 
     // 1. which chains have a new image from the game? Mark the chains in use so the game thread
     //    does not rebuild them until this frame has been submitted.
@@ -2356,6 +2388,7 @@ void CompositorFrame()
         if (recentred) {
             S.recenter = YawOnly(loc.pose);
             S.recenterPending = false;
+            S.hudYawSet = false;  // the HUD panel goes back in front
             Log("recentred at (%.2f %.2f %.2f)", S.recenter.position.x, S.recenter.position.y, S.recenter.position.z);
         }
         if (S.shouldRender || g_config.forceRender) {
@@ -2371,16 +2404,43 @@ void CompositorFrame()
                 proj.viewCount = 2;
                 proj.views = pv;
                 layers[layerCount++] = (XrCompositionLayerBaseHeader*)&proj;
-                if (S.eyeHud && S.hudValid && S.hud.handle && S.eyes[0].w > 0) {
-                    // The UI is laid out for one eye image's aspect (the display's +0x68 per plane)
+                if (S.eyeHud && S.hudValid && S.hud.handle && S.hud.w > 0) {
+                    // The UI is laid out for the whole window's aspect (the overlay texture's size),
+                    // not one eye image's. hudFollow: on the head (view space), else fixed in front
+                    // of the recentred position like the menu screen; 2: that, turned after the head.
                     XrPosef offset{{0, 0, 0, 1}, {0, g_config.hudHeight, -g_config.hudDistance}};
-                    hudQuad.space = local;
+                    const bool follow = g_config.hudFollow == 1 && view != XR_NULL_HANDLE;
+                    XrPosef base = S.recenter;
+                    // (a frame without a valid head pose keeps the panel where it is)
+                    if (g_config.hudFollow == 2 && S.hudYawSet && !headOk)
+                        base.orientation = {0, sinf(S.hudYaw * 0.5f), 0, cosf(S.hudYaw * 0.5f)};
+                    if (g_config.hudFollow == 2 && headOk) {
+                        const XrVector3f f = QRot(head.pose.orientation, {0, 0, -1});
+                        const float headYaw = atan2f(-f.x, -f.z);
+                        if (!S.hudYawSet) {
+                            const XrVector3f rf = QRot(S.recenter.orientation, {0, 0, -1});
+                            S.hudYaw = atan2f(-rf.x, -rf.z);
+                            S.hudYawSet = true;
+                            S.hudTurning = false;
+                        }
+                        const float d = (float)WrapAngle(headYaw - S.hudYaw);
+                        constexpr float kDeg = 3.14159265f / 180.0f;
+                        if (fabsf(d) > g_config.hudFollowAngle * kDeg) S.hudTurning = true;
+                        if (S.hudTurning) {
+                            // eases in front of the head over ~0.3 s (time constant 0.12 s)
+                            const float dt = std::clamp((float)fs.predictedDisplayPeriod * 1e-9f, 0.001f, 0.05f);
+                            S.hudYaw = (float)WrapAngle(S.hudYaw + d * std::min(1.0f, dt / 0.12f));
+                            if (fabsf(d) < 2.0f * kDeg) S.hudTurning = false;
+                        }
+                        base.orientation = {0, sinf(S.hudYaw * 0.5f), 0, cosf(S.hudYaw * 0.5f)};
+                    }
+                    hudQuad.space = follow ? view : local;
                     hudQuad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
                     hudQuad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
                     hudQuad.subImage.swapchain = S.hud.handle;
                     hudQuad.subImage.imageRect = {{0, 0}, {(int32_t)S.hud.w, (int32_t)S.hud.h}};
-                    hudQuad.pose = PoseCompose(S.recenter, offset);
-                    hudQuad.size = {g_config.hudWidth, g_config.hudWidth * (float)S.eyes[0].h / (float)S.eyes[0].w};
+                    hudQuad.pose = follow ? offset : PoseCompose(base, offset);
+                    hudQuad.size = {g_config.hudWidth, g_config.hudWidth * (float)S.hud.h / (float)S.hud.w};
                     layers[layerCount++] = (XrCompositionLayerBaseHeader*)&hudQuad;
                 }
             } else if (!S.showStereo && S.quadValid && S.quad.handle) {
@@ -2784,11 +2844,20 @@ bool CaptureHud(ID3D12Resource* overlay, uint32_t state)
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
     // async only (the compositor shows it); presentLag 0: the overlay is reused by the next frame,
     // so it must be copied at this frame's own Present; the latency marker is drawn into the overlay
-    if (!g_config.hudLayer || !overlay || !S.running || !S.async || S.lag != 0 || (S.calibrating && S.readback))
+    if (!g_config.hudLayer || !overlay || !S.running || !S.async || S.lag != 0) {
+        HudNote("not captured (off, not running, sync mode or presentLag > 0)");
         return false;
+    }
+    if (S.calibrating && S.readback) {
+        HudNote("not captured during latency calibration");
+        return false;
+    }
     const uint64_t target = S.presentCount;
     FrameRecord& rec = S.ring[target % kRing];
-    if (rec.frame != target || !rec.latched || rec.rejected) return false;
+    if (rec.frame != target || !rec.latched || rec.rejected) {
+        HudNote("not captured: the frame record is not a latched two-plane frame");
+        return false;
+    }
     if (rec.hud == overlay) return true;
     static bool warned = false;
     if (!(state & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) {
@@ -2811,8 +2880,10 @@ bool CaptureHud(ID3D12Resource* overlay, uint32_t state)
     // so a stripped frame always has somewhere to go
     if (!S.hud.handle || S.hud.w != (UINT)d.Width || S.hud.h != d.Height) {
         S.hudWantW = (UINT)d.Width, S.hudWantH = d.Height;
+        HudNote("not captured yet: waiting for the HUD swapchain");
         return false;
     }
+    HudNote("captured");
     ReleaseHudRefs(false);
     if (overlay != S.hudRef) {
         if (!S.hudRef && S.hudRetired.empty())
