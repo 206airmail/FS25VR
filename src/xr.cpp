@@ -1081,23 +1081,29 @@ bool InitInstance()
     strcpy(ci.applicationInfo.engineName, "GIANTS Engine 10 + fs25vr");
     ci.enabledExtensionCount = 1;
     ci.enabledExtensionNames = exts;
-    // Ask for OpenXR 1.1; runtimes that only implement 1.0 reject it, so fall back to 1.0.
+    // Ask for OpenXR 1.1; runtimes that only implement 1.0 reject it, so fall back to 1.0. Some
+    // runtimes report that with another error than XR_ERROR_API_VERSION_UNSUPPORTED, so any
+    // failure except a missing runtime gets the 1.0 retry.
     ci.applicationInfo.apiVersion = XR_API_VERSION_1_1;
-    XrResult r = xrCreateInstance(&ci, &S.instance);
-    if (r == XR_ERROR_API_VERSION_UNSUPPORTED) {
-        Log("OpenXR: runtime does not support OpenXR 1.1, retrying with 1.0");
+    // The handle is only taken on success: a failed call leaves its output undefined.
+    XrInstance inst = XR_NULL_HANDLE;
+    XrResult r = xrCreateInstance(&ci, &inst);
+    if (XR_FAILED(r) && r != XR_ERROR_RUNTIME_UNAVAILABLE) {
+        Log("OpenXR: creating a 1.1 instance failed (%d), retrying with 1.0", (int)r);
         ci.applicationInfo.apiVersion = XR_API_VERSION_1_0;
-        r = xrCreateInstance(&ci, &S.instance);
+        inst = XR_NULL_HANDLE;
+        r = xrCreateInstance(&ci, &inst);
     }
     XR_CHECK(r);
+    S.instance = inst;
     S.apiVersion = ci.applicationInfo.apiVersion;
 
     XrInstanceProperties ip{XR_TYPE_INSTANCE_PROPERTIES};
     xrGetInstanceProperties(S.instance, &ip);
     Log("OpenXR runtime: %s %u.%u.%u, API %u.%u", ip.runtimeName,
-        XR_VERSION_MAJOR(ip.runtimeVersion), XR_VERSION_MINOR(ip.runtimeVersion),
-        XR_VERSION_PATCH(ip.runtimeVersion), XR_VERSION_MAJOR(S.apiVersion),
-        XR_VERSION_MINOR(S.apiVersion));
+        (unsigned)XR_VERSION_MAJOR(ip.runtimeVersion), (unsigned)XR_VERSION_MINOR(ip.runtimeVersion),
+        (unsigned)XR_VERSION_PATCH(ip.runtimeVersion), (unsigned)XR_VERSION_MAJOR(S.apiVersion),
+        (unsigned)XR_VERSION_MINOR(S.apiVersion));
     return true;
 }
 
