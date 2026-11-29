@@ -29,6 +29,7 @@ add_library(dinput8 SHARED
     src/display.cpp
     src/upscaler.cpp
     src/profile.cpp
+    src/foveation.cpp
     src/dinput8.def
 )
 

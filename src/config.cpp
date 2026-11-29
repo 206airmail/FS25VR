@@ -1,5 +1,6 @@
 #include "config.h"
 #include "log.h"
+#include "foveation.h"
 #include "xr.h"
 #include <windows.h>
 #include <algorithm>
@@ -63,13 +64,19 @@ const Key kKeys[] = {
     {L"displayPlanes", kInt, &C.displayPlanes, 0, 4, true},
     {L"dlssStereo", kInt, &C.dlssStereo, 0, 2, true},
     {L"frameLock", kLock, &C.frameLock, 0, 6, true, kLive | vr::kLiveLock},
+    {L"foveation", kInt, &C.foveation, 0, 2, true, kLive},
+    {L"foveationInner", kFloat, &C.foveationInner, 0.1f, 2.0f, true, kLive},
+    {L"foveationOuter", kFloat, &C.foveationOuter, 0.1f, 3.0f, true, kLive},
+    {L"foveationRate", kInt, &C.foveationRate, 1, 2, true, kLive},
     // debug / expert (fs25vr.ini)
+    {L"foveationDepthOnly", kBool, &C.foveationDepthOnly, 0, 1, false},
     {L"enabled", kBool, &C.enabled, 0, 1, false},
     {L"forceNoVsync", kBool, &C.forceNoVsync, 0, 1, false},
     {L"presentLag", kInt, &C.presentLag, 0, 64, false},  // xr.cpp clamps to its ring
     {L"asyncSubmit", kBool, &C.asyncSubmit, 0, 1, false},
     {L"controllers", kBool, &C.controllers, 0, 1, false},
     {L"showControllers", kBool, &C.showControllers, 0, 1, false},
+    {L"pointerLayer", kInt, &C.pointerLayer, 0, 1, false},
     {L"profile", kBool, &C.profile, 0, 1, false},
     {L"forceRender", kBool, &C.forceRender, 0, 1, false},
     {L"debugEyeCant", kFloat, &C.debugEyeCant, -30.0f, 30.0f, false},
@@ -480,6 +487,9 @@ bool ApplySetting(int id, double value)
         return changed;
     }, k.live);
     if (changed) Log("config: live %ls=%ls", k.name, Format(k).c_str());
+    // foveation: stored (the bridge acts on it once it can), but turning it on from 0 or switching
+    // to eye-tracked takes a restart: "not applied" lists it under the restart note on the screen
+    if (k.ptr == &C.foveation && fov::NeedsRestart(v.i)) return false;
     return true;
 }
 

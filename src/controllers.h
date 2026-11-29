@@ -5,7 +5,7 @@
 // Hand controllers (#14): OpenXR actions (aim / grip pose, select, squeeze, thumbstick, menu per
 // hand), a laser from the aim pose that hits the panels the compositor shows (the menu screen, the
 // HUD panels) and drives the game's mouse cursor there, and the controllers and rays drawn on a
-// projection layer of their own above every panel.
+// layer of their own above every panel (a quad per eye, or a projection layer: pointerLayer).
 //
 // THREADING RULE: the compositor thread (the one that runs the OpenXR frame loop) makes every call to
 // Sync, BeginPanels/AddPanel/SetHudFrame, Interact, Acquire, Render and Release, and owns all the
@@ -19,8 +19,10 @@
 namespace ctl {
 
 // Session lifetime. Init after the session and its reference spaces exist; Shutdown before the
-// session is destroyed (after the GPU drained: it destroys the pointer swapchain).
-void InitSession(XrInstance instance, XrSession session, bool async);
+// session is destroyed (after the GPU drained: it destroys the pointer swapchain). eyeGaze: the
+// instance has XR_EXT_eye_gaze_interaction and the system supports it (foveation=2): the action set
+// gets an eye gaze action too (the set exists then even with the controllers off).
+void InitSession(XrInstance instance, XrSession session, bool async, bool eyeGaze);
 void ShutdownSession();
 // The session stops running frames (XR_SESSION_STATE_STOPPING): lets go of any mouse button a
 // controller holds down and ends a HUD part grab (saved). Under the state lock.
@@ -28,6 +30,9 @@ void CancelInput();
 // Game thread, each Present: lets go of a mouse button a controller holds if the frame loop has not
 // run Interact for about 0.5 s (a failing or stuck xrWaitFrame / xrBeginFrame).
 void Watchdog();
+// Any thread: true while a hand controller owns the pointer and its ray is on a panel (held ~150 ms
+// after it leaves). The bridge then skips drawing the mouse cursor into the panel images.
+bool PointerActive();
 // Device change (compositor stopped, GPU drained): the GPU objects made on the old device.
 void ReleaseGpu();
 // XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED: logs the profile now bound to each hand.
@@ -38,6 +43,9 @@ int LayersReserved(uint32_t maxLayers);
 // Compositor thread, each headset frame, after xrBeginFrame, without the state lock: syncs the
 // actions and locates the hands and the eyes at the frame's display time.
 void Sync(XrSession session, XrSpace local, XrSpace view, XrTime displayTime);
+// Any thread: the latest tracked gaze direction (unit, head / view space axes) if Sync saw one in the
+// last 100 ms; false otherwise (no eye gaze this session, not tracked, blinking).
+bool Gaze(float dir[3]);
 // The head pose Sync located (local space); false if it is not valid this frame.
 bool HeadPose(XrPosef& out);
 
@@ -65,10 +73,11 @@ void Interact(float dt);
 
 // Compositor thread. Acquire (without the lock, before the layers are built): a pointer swapchain
 // image for this frame, if anything is to be drawn. Render (under the state lock, after Interact):
-// records and submits the drawing on 'queue', returns the layer to submit last (nullptr: none).
-// Release (before xrEndFrame): hands the image back.
+// records and submits the drawing on 'queue', writes the layers to submit last into out (at most
+// room of them: a quad per eye with pointerLayer=1 and room for two, else one projection layer)
+// and returns how many (0: none). Release (before xrEndFrame): hands the image back.
 void Acquire(ID3D12Device* device, XrSession session, DXGI_FORMAT format, uint32_t recW, uint32_t recH);
-XrCompositionLayerBaseHeader* Render(ID3D12CommandQueue* queue, XrSpace local);
+uint32_t Render(ID3D12CommandQueue* queue, XrSpace local, XrCompositionLayerBaseHeader** out, uint32_t room);
 void Release();
 
 } // namespace ctl
