@@ -2637,7 +2637,7 @@ void CompositorFrame()
     for (XrCompositionLayerQuad& q : hudQuads) q = {XR_TYPE_COMPOSITION_LAYER_QUAD};
     XrCompositionLayerCylinderKHR hudCyls[kMaxHudQuads];
     for (XrCompositionLayerCylinderKHR& c : hudCyls) c = {XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
-    XrCompositionLayerBaseHeader* layers[1 + kMaxHudQuads + 1];  // eyes or menu, HUD panels, controllers
+    XrCompositionLayerBaseHeader* layers[1 + kMaxHudQuads + 2];  // eyes or menu, HUD panels, controllers
     uint32_t layerCount = 0;
     uint64_t gen;
     int copied = 0;
@@ -2820,8 +2820,10 @@ void CompositorFrame()
     ctl::Interact(std::clamp((float)fs.predictedDisplayPeriod * 1e-9f, 0.001f, 0.05f));
     {
         std::lock_guard<std::recursive_mutex> lock(S.mtx);
-        if ((S.shouldRender || g_config.forceRender) && layerCount < S.maxLayers)
-            if (XrCompositionLayerBaseHeader* l = ctl::Render(S.cQueue, local)) layers[layerCount++] = l;
+        const uint32_t cap = std::min<uint32_t>(S.maxLayers, (uint32_t)(sizeof(layers) / sizeof(layers[0])));
+        ctl::LayersReserved(S.maxLayers);  // refreshes the reservation Render's quad branch checks (the menu has no HUD pass)
+        if ((S.shouldRender || g_config.forceRender) && layerCount < cap)
+            layerCount += ctl::Render(S.cQueue, local, layers + layerCount, cap - layerCount);
     }
 
     // 4. hand the images back (the runtime waits on the queue for the copies) and end the frame

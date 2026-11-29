@@ -5,7 +5,7 @@
 // Hand controllers (#14): OpenXR actions (aim / grip pose, select, squeeze, thumbstick, menu per
 // hand), a laser from the aim pose that hits the panels the compositor shows (the menu screen, the
 // HUD panels) and drives the game's mouse cursor there, and the controllers and rays drawn on a
-// projection layer of their own above every panel.
+// layer of their own above every panel (a quad per eye, or a projection layer: pointerLayer).
 //
 // THREADING RULE: the compositor thread (the one that runs the OpenXR frame loop) makes every call to
 // Sync, BeginPanels/AddPanel/SetHudFrame, Interact, Acquire, Render and Release, and owns all the
@@ -65,10 +65,11 @@ void Interact(float dt);
 
 // Compositor thread. Acquire (without the lock, before the layers are built): a pointer swapchain
 // image for this frame, if anything is to be drawn. Render (under the state lock, after Interact):
-// records and submits the drawing on 'queue', returns the layer to submit last (nullptr: none).
-// Release (before xrEndFrame): hands the image back.
+// records and submits the drawing on 'queue', writes the layers to submit last into out (at most
+// room of them: a quad per eye with pointerLayer=1 and room for two, else one projection layer)
+// and returns how many (0: none). Release (before xrEndFrame): hands the image back.
 void Acquire(ID3D12Device* device, XrSession session, DXGI_FORMAT format, uint32_t recW, uint32_t recH);
-XrCompositionLayerBaseHeader* Render(ID3D12CommandQueue* queue, XrSpace local);
+uint32_t Render(ID3D12CommandQueue* queue, XrSpace local, XrCompositionLayerBaseHeader** out, uint32_t room);
 void Release();
 
 } // namespace ctl

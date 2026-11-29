@@ -38,6 +38,7 @@ struct Config {
     bool  asyncSubmit     = true;   // headset frame loop on its own thread; the game never waits for it
     bool  controllers     = true;   // hand controllers point at the menu and HUD panels and click (needs asyncSubmit)
     bool  showControllers = true;   // draw the controllers and their rays in the headset
+    int   pointerLayer    = 1;      // the controllers' layer: 0 = a projection layer, 1 = one quad per eye (like the panels)
     int   turnReprojection = 1;     // headset smooths turns: 0 off, 1 on foot, 2 also vehicles/other cameras
     bool  profile         = false;  // GPU timestamps + per-frame CSV
     bool  forceRender     = false;  // debug: do the full VR copy even when the headset is idle
