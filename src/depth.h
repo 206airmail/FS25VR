@@ -30,10 +30,17 @@ struct Capture {
     // OpenXR XrCompositionLayerDepthInfoKHR semantics, in game units (xr.cpp divides by worldScale):
     // nearZ is the distance at depth value 0, farZ at 1 (nearZ > farZ: reversed-Z); may be infinite
     float nearZ = 0, farZ = 0;
+    uint64_t seq = 0;    // the plane's copies recorded so far (this one included)
+    uint64_t since = 0;  // copies recorded since the previous Take (1 expected: one per frame)
 };
 
 // xr.cpp: whether copies are wanted (a session with the depth extension, asyncSubmit, submitDepth=1).
 void SetWanted(bool on);
+// Session teardown, after the GPU went idle: frees the capture textures replaced by size changes.
+void ReleaseRetired();
+// The profiler's ExecuteCommandLists hook (profile=1): which queue runs the list with the newest
+// copy ('swapQueue': the swap chain's), logged once (the copy must be ordered with the Present copy).
+void OnExecute(bool swapQueue, uint32_t n, ID3D12CommandList* const* lists);
 // Present thread: the newest capture of 'plane' (0, 1) not taken before. False if none since.
 bool Take(int plane, Capture& out);
 
@@ -43,5 +50,7 @@ bool Take(int plane, Capture& out);
 void OnTags(int plane, const void* tags, uint32_t n, void* cmd);
 void OnConstants(int plane, const void* constants);
 void OnEvaluate(int plane, const void* const* inputs, uint32_t n, void* cmd);
+// The dispatch hook returns: a tag not used by an evaluate is dropped (its resource may go away).
+void OnDispatchEnd(int plane);
 
 } // namespace depth

@@ -1,5 +1,6 @@
 #include "profile.h"
 #include "config.h"
+#include "depth.h"
 #include "log.h"
 
 #include <windows.h>
@@ -73,6 +74,7 @@ void Submit(ID3D12GraphicsCommandList* cl)
 
 void STDMETHODCALLTYPE Hook_ECL(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists)
 {
+    if (!t_ours && g_queue) depth::OnExecute(q == g_queue, n, lists);
     if (!t_ours && q == g_queue && g_ready) {
         uint64_t f = g_startFrame.exchange(~0ull);
         if (f != ~0ull) {

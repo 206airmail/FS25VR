@@ -1004,6 +1004,7 @@ void DestroySession()
     S.depthFailW = S.depthFailH = 0;
     S.depthFailFormat = DXGI_FORMAT_UNKNOWN;
     depth::SetWanted(false);
+    depth::ReleaseRetired();  // (DestroySwapchains waited for the GPU)
     S.running = false;
     S.frameBegun = false;
     S.tick = -1;  // the frame lock's headset clock restarts with the next session
@@ -1643,6 +1644,18 @@ bool EnsureDepthChain(int e, const depth::Capture& cap)
 // engine's copy into the capture texture), and its depth info for the layer. False: no depth.
 bool CopyDepth(int e, int set, const depth::Capture& cap, float& nearZ, float& farZ, XrRect2Di& rect)
 {
+    {
+        // a copy texture of another device (the game changed devices) is never copied from
+        ID3D12Device* dev = nullptr;
+        const bool same = SUCCEEDED(cap.tex->GetDevice(IID_PPV_ARGS(&dev))) && dev == S.device;
+        if (dev) dev->Release();
+        if (!same) {
+            static bool logged = false;
+            if (!logged) Log("depth: the DLSS depth copy is on another D3D12 device than the bridge's; not submitted");
+            logged = true;
+            return false;
+        }
+    }
     if (!EnsureDepthChain(e, cap)) return false;
     Chain& c = S.depthChain[e];
     if (!c.staging[set]) return false;
@@ -2433,6 +2446,19 @@ void CopyFrame(IDXGISwapChain* swap)
     depth::Capture dcap[2];
     const bool dhave[2] = {depth::Take(0, dcap[0]), depth::Take(1, dcap[1])};
     const bool depthOn = S.async && S.hasDepth && g_config.submitDepth;
+    // pairing check (one copy texture per plane: each Present should find exactly one new copy per
+    // plane in use); once, and for the first frames with debugLog
+    if (depthOn && (dhave[0] || dhave[1])) {
+        static int pairLogs = 0;
+        if (pairLogs < (g_config.debugLog ? 10 : 1)) {
+            pairLogs++;
+            Log("depth: present %llu takes plane 0 copy %llu (%llu new), plane 1 copy %llu (%llu new)%s",
+                (unsigned long long)S.presentCount, (unsigned long long)(dhave[0] ? dcap[0].seq : 0),
+                (unsigned long long)(dhave[0] ? dcap[0].since : 0), (unsigned long long)(dhave[1] ? dcap[1].seq : 0),
+                (unsigned long long)(dhave[1] ? dcap[1].since : 0),
+                g_config.profile ? "" : " (profile=1 also logs which queue runs the copies)");
+        }
+    }
     const StereoPlane* pl = rec.planes.plane;
     const bool both = current && rec.both && rec.latched && pl[0].w == S.bbW / 2 && pl[0].w > 0 &&
                       pl[1].w == pl[0].w && pl[1].x == pl[0].w && pl[0].h == S.bbH && pl[1].h == S.bbH;

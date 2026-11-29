@@ -81,6 +81,7 @@ Plane g_plane[2];
 std::vector<ID3D12Resource*> g_retired;  // replaced textures (queued GPU work may still use them): kept
 constexpr size_t kMaxRetired = 16;  // (two per size change: eight DLSS size or quality changes a run)
 std::atomic<bool> g_wanted{false};
+std::atomic<void*> g_lastList{nullptr};  // the engine list the newest copy went into (compared only)
 std::atomic<bool> g_failed{false};
 
 void Fail(const char* why, HRESULT hr = S_OK)
@@ -233,6 +234,8 @@ void Record(int plane, const Tag& tag, void* cmdPtr)
     c.nearZ = p.map.nearZ;
     c.farZ = p.map.farZ;
     p.seq++;
+    c.seq = p.seq;
+    g_lastList.store(cmdPtr, std::memory_order_relaxed);
 }
 
 // The depth value of a perspective view-to-clip matrix at view distance 'dist' is A + B / dist
@@ -275,14 +278,40 @@ void SetWanted(bool on)
         Log("depth: copies of the DLSS depth input %s", on ? "on (submitDepth=1, the runtime takes depth)" : "off");
 }
 
+void ReleaseRetired()
+{
+    std::lock_guard<std::mutex> lock(g_mtx);
+    for (ID3D12Resource* t : g_retired) t->Release();
+    g_retired.clear();
+}
+
+void OnExecute(bool swapQueue, uint32_t n, ID3D12CommandList* const* lists)
+{
+    void* want = g_lastList.load(std::memory_order_relaxed);
+    if (!want || !lists || !g_wanted.load(std::memory_order_relaxed)) return;
+    for (uint32_t i = 0; i < n; i++)
+        if ((void*)lists[i] == want) {
+            if (Once(9))
+                Log(swapQueue ? "depth: the DLSS command list runs on the swap chain's queue (the depth copies are ordered)"
+                              : "depth: the DLSS command list runs on ANOTHER queue than the swap chain's: depth may not match its image");
+            return;
+        }
+}
+
+void OnDispatchEnd(int plane)
+{
+    if (plane >= 0 && plane <= 1) g_plane[plane].hasPending = false;
+}
+
 bool Take(int plane, Capture& out)
 {
     if (plane < 0 || plane > 1 || g_failed.load()) return false;
     std::lock_guard<std::mutex> lock(g_mtx);
     Plane& p = g_plane[plane];
     if (p.seq == p.taken || !p.cap.tex) return false;
-    p.taken = p.seq;
     out = p.cap;
+    out.since = p.seq - p.taken;
+    p.taken = p.seq;
     return true;
 }
 

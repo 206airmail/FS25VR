@@ -297,6 +297,7 @@ uintptr_t Hook_Dispatch(BYTE* mgr, void* cmd, BYTE* chain, void* color, uintptr_
     t_plane = plane < 2 ? (int)plane : -1;
     uintptr_t r = o_Dispatch(mgr, cmd, chain, color, a5, a6, a7, a8, a9, a10, a11);
     t_viewport = -1;
+    depth::OnDispatchEnd(t_plane);
     t_plane = -1;
     *viewport = saved;
     return r;
