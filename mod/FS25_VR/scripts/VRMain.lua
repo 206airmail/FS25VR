@@ -21,20 +21,24 @@ VRMod = {}
 VRMod.modDirectory = g_currentModDirectory
 VRMod.modName = g_currentModName
 
-VRMod.KEY_RECENTER = Input.KEY_f8 or 289
-VRMod.KEY_TOGGLE = Input.KEY_f9 or 290
-VRMod.KEY_SSAO = Input.KEY_f7 or 288
-VRMod.KEY_FRUSTUM = Input.KEY_f6 or 287
-VRMod.KEY_HUD = Input.KEY_f10 or 291
+-- One-shot actions (modDesc.xml, rebindable under Controls; by default Left Alt + a letter, which the
+-- base game leaves free: the F keys open its debug views). Action name -> handler method.
+VRMod.KEY_ACTIONS = {
+    FS25VR_RECENTER = "onRecenterAction",
+    FS25VR_TOGGLE = "onToggleAction",
+    FS25VR_HUD = "onHudAction",
+    FS25VR_SSAO = "onSsaoAction",
+    FS25VR_PROJECTION = "onProjectionAction",
+}
 -- With both eyes in one frame the bridge shows the HUD on its own panel in front of you (hudLayer
 -- in fs25vr.ini; api.hudLayer()). Otherwise the HUD is drawn flat into each eye's image, at the
--- edges of your vision: then it is hidden while the 3D view is in VR. F10 overrides either default.
-VRMod.hideHud = nil  -- nil: the default above; true/false: the player's choice (F10)
+-- edges of your vision: then it is hidden while the 3D view is in VR. The HUD key (Left Alt + H) overrides either default.
+VRMod.hideHud = nil  -- nil: the default above; true/false: the player's choice (HUD key)
 VRMod.symmetric = true
 
 -- Ambient occlusion: quality 1 ("Low") is SAO, a purely spatial pass; quality 2 and up is XeGTAO.
 -- With the bridge's centred per-eye projection both are consistent between the eyes (the AO
--- shaders assume a centred frustum), so the player's setting is kept. F7 can force SAO.
+-- shaders assume a centred frustum), so the player's setting is kept. The SSAO key (Left Alt + O) can force SAO.
 VRMod.SSAO_SAO = 1
 VRMod.forceSAO = false
 
@@ -73,7 +77,7 @@ function VRMod:loadMap(name)
     if ok and type(api) == "table" and api.getView ~= nil then
         self.api = api
         log("native bridge v%d connected (%s)", api.version or 0, api.status and api.status() or "?")
-        -- F6 toggles the bridge's projection mode, which starts from symmetricFrustum in its ini
+        -- The projection key (Left Alt + J) toggles the bridge's projection mode, which starts from symmetricFrustum in its ini
         if api.getSymmetric ~= nil then
             VRMod.symmetric = api.getSymmetric()
         end
@@ -645,6 +649,12 @@ function VRMod:registerOffsetActions(component, context)
             self.onOffsetResetAction, false, true, false, true)
         inputBinding:setActionEventTextVisibility(eventId, false)
     end
+    for name, method in pairs(VRMod.KEY_ACTIONS) do
+        if InputAction[name] ~= nil then
+            local _, eventId = inputBinding:registerActionEvent(InputAction[name], self, self[method], false, true, false, true)
+            inputBinding:setActionEventTextVisibility(eventId, false)
+        end
+    end
     if oldContext ~= context then
         inputBinding:beginActionEventsModification(oldContext)
     end
@@ -863,26 +873,40 @@ function VRMod:draw()
 end
 
 function VRMod:keyEvent(unicode, sym, modifier, isDown)
-    if self.api == nil then
-        return
-    end
-    if not isDown then
-        return
-    end
-    if sym == VRMod.KEY_RECENTER then
+end
+
+-- Key actions (VRMod.KEY_ACTIONS), registered with the head offset actions
+function VRMod:onRecenterAction()
+    if self.api ~= nil then
         self.api.recenter()
         self:showMessage("VR view recentred")
-    elseif sym == VRMod.KEY_FRUSTUM and self.api.setSymmetric ~= nil then
+    end
+end
+
+function VRMod:onProjectionAction()
+    if self.api ~= nil and self.api.setSymmetric ~= nil then
         VRMod.symmetric = not VRMod.symmetric
         self.api.setSymmetric(VRMod.symmetric)
         self:showMessage(VRMod.symmetric and "Projection: centred" or "Projection: off-centre (exact)")
-    elseif sym == VRMod.KEY_HUD then
+    end
+end
+
+function VRMod:onHudAction()
+    if self.api ~= nil then
         VRMod.hideHud = not self:hudHiddenInVr()
         self:showMessage(VRMod.hideHud and "HUD hidden in VR" or "HUD shown in VR")
-    elseif sym == VRMod.KEY_SSAO then
+    end
+end
+
+function VRMod:onSsaoAction()
+    if self.api ~= nil then
         VRMod.forceSAO = not VRMod.forceSAO
         self:showMessage(VRMod.forceSAO and "Ambient occlusion: SAO" or "Ambient occlusion: game setting")
-    elseif sym == VRMod.KEY_TOGGLE then
+    end
+end
+
+function VRMod:onToggleAction()
+    if self.api ~= nil then
         self.enabled = not self.enabled
         self:showMessage(self.enabled and "VR camera on" or "VR camera off (flat screen)")
     end
