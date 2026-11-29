@@ -33,6 +33,10 @@ PFN_GetMonitorInfoA o_GetMonitorInfoA = nullptr;
 PFN_SetWindowsHookExW o_SetWindowsHookExW = nullptr;
 BOOL(WINAPI* o_SetCursorPos)(int, int) = nullptr;
 BOOL(WINAPI* o_ClipCursor)(const RECT*) = nullptr;
+// The o_ pointers are never cleared once set: a slot whose restore failed (or a thread already
+// inside a hook) keeps calling through them. Whether the full set is installed is this flag; the
+// hooks only change results once FitWindow has run, which needs it.
+bool g_hooksInstalled = false;
 HOOKPROC g_engineCallWndProc = nullptr;
 HOOKPROC g_engineCallWndRetProc = nullptr;
 SIZE               g_frame = {0, 0};  // border + caption around the client area
@@ -269,7 +273,9 @@ BOOL WINAPI Hook_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, 
     return o_SetWindowPos(h, after, x, y, cx, cy, flags);
 }
 
-bool PatchIat(const char* dll, const char* func, void* hook, void** original)
+// The game executable's import address table slot for dll!func, or null if it does not import it
+// by name.
+void** FindIatSlot(const char* dll, const char* func)
 {
     auto base = (BYTE*)GetModuleHandleW(nullptr);
     auto nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
@@ -281,18 +287,20 @@ bool PatchIat(const char* dll, const char* func, void* hook, void** original)
         for (; names->u1.AddressOfData; names++, addrs++) {
             if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
             auto ibn = (IMAGE_IMPORT_BY_NAME*)(base + names->u1.AddressOfData);
-            if (strcmp((char*)ibn->Name, func) != 0) continue;
-            void** slot = (void**)&addrs->u1.Function;
-            if (*slot == hook) return true;  // already hooked (safe to call again)
-            DWORD old;
-            VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old);
-            if (!*original) *original = *slot;  // keep the first original if re-applied
-            *slot = hook;
-            VirtualProtect(slot, sizeof(void*), old, &old);
-            return true;
+            if (strcmp((char*)ibn->Name, func) == 0) return (void**)&addrs->u1.Function;
         }
     }
-    return false;
+    return nullptr;
+}
+
+// False if the slot could not be written, or was written but its page protection not restored
+// (the caller checks the slot's value to tell the two apart).
+bool WriteSlot(void** slot, void* value)
+{
+    DWORD old;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old)) return false;
+    *slot = value;
+    return VirtualProtect(slot, sizeof(void*), old, &old) != FALSE;
 }
 
 } // namespace
@@ -300,24 +308,79 @@ bool PatchIat(const char* dll, const char* func, void* hook, void** original)
 bool InstallWindowHooks()
 {
     if (!g_config.fitWindow) return false;
-    bool ok = PatchIat("user32.dll", "GetClientRect", (void*)Hook_GetClientRect, (void**)&o_GetClientRect) &&
-              PatchIat("user32.dll", "ScreenToClient", (void*)Hook_ScreenToClient, (void**)&o_ScreenToClient) &&
-              PatchIat("user32.dll", "ClientToScreen", (void*)Hook_ClientToScreen, (void**)&o_ClientToScreen) &&
-              PatchIat("user32.dll", "SetWindowPos", (void*)Hook_SetWindowPos, (void**)&o_SetWindowPos) &&
-              PatchIat("user32.dll", "GetWindowRect", (void*)Hook_GetWindowRect, (void**)&o_GetWindowRect) &&
-              PatchIat("user32.dll", "GetMonitorInfoW", (void*)Hook_GetMonitorInfoW, (void**)&o_GetMonitorInfoW) &&
-              PatchIat("user32.dll", "GetMonitorInfoA", (void*)Hook_GetMonitorInfoA, (void**)&o_GetMonitorInfoA) &&
-              PatchIat("user32.dll", "SetWindowsHookExW", (void*)Hook_SetWindowsHookExW, (void**)&o_SetWindowsHookExW) &&
-              PatchIat("user32.dll", "SetCursorPos", (void*)Hook_SetCursorPos, (void**)&o_SetCursorPos) &&
-              PatchIat("user32.dll", "ClipCursor", (void*)Hook_ClipCursor, (void**)&o_ClipCursor);
-    Log("window fit hooks %s", ok ? "installed" : "FAILED");
-    return ok;
+    struct ImportHook {
+        const char* func;
+        void*       hook;
+        void**      original;
+        void**      slot;
+        void*       prev;         // slot value before this call (restored if the install fails)
+    };
+    ImportHook hooks[] = {
+        {"GetClientRect", (void*)Hook_GetClientRect, (void**)&o_GetClientRect},
+        {"ScreenToClient", (void*)Hook_ScreenToClient, (void**)&o_ScreenToClient},
+        {"ClientToScreen", (void*)Hook_ClientToScreen, (void**)&o_ClientToScreen},
+        {"SetWindowPos", (void*)Hook_SetWindowPos, (void**)&o_SetWindowPos},
+        {"GetWindowRect", (void*)Hook_GetWindowRect, (void**)&o_GetWindowRect},
+        {"GetMonitorInfoW", (void*)Hook_GetMonitorInfoW, (void**)&o_GetMonitorInfoW},
+        {"GetMonitorInfoA", (void*)Hook_GetMonitorInfoA, (void**)&o_GetMonitorInfoA},
+        {"SetWindowsHookExW", (void*)Hook_SetWindowsHookExW, (void**)&o_SetWindowsHookExW},
+        {"SetCursorPos", (void*)Hook_SetCursorPos, (void**)&o_SetCursorPos},
+        {"ClipCursor", (void*)Hook_ClipCursor, (void**)&o_ClipCursor},
+    };
+    // All or nothing: the hooks and FitWindow call each other's originals (SetWindowPos uses
+    // o_GetMonitorInfoW), so FitWindow runs only with g_hooksInstalled. Every slot is found before
+    // any is written.
+    bool found = true;
+    for (auto& h : hooks) {
+        h.slot = FindIatSlot("user32.dll", h.func);
+        if (!h.slot) {
+            Log("window fit hooks: the game does not import user32!%s", h.func);
+            found = false;
+        }
+    }
+    if (!found) {
+        Log("window fit hooks FAILED (none installed)");
+        return false;
+    }
+    size_t done = 0;
+    for (; done < sizeof(hooks) / sizeof(hooks[0]); done++) {
+        ImportHook& h = hooks[done];
+        h.prev = *h.slot;
+        if (h.prev == h.hook) continue;  // already hooked (safe to call again)
+        // keep the first original when re-applied over a wrapper that replaced our hook; set
+        // before the slot is written, so the hook never sees it null
+        if (!*h.original) *h.original = h.prev;
+        if (!WriteSlot(h.slot, h.hook)) {
+            Log("window fit hooks: could not patch user32!%s (error %lu)", h.func, GetLastError());
+            break;
+        }
+    }
+    const size_t count = sizeof(hooks) / sizeof(hooks[0]);
+    if (done < count) {
+        // undo the slots this call wrote (including the failed one, if the write happened and only
+        // the protection restore failed), back to what they held before it
+        bool restored = true;
+        for (size_t i = 0; i <= done && i < count; i++) {
+            ImportHook& h = hooks[i];
+            if (h.prev == h.hook || *h.slot == h.prev) continue;
+            if (!WriteSlot(h.slot, h.prev) && *h.slot != h.prev) {
+                // still hooked: harmless, the hook calls the (kept) original while not installed
+                Log("window fit hooks: could not restore user32!%s (error %lu)", h.func, GetLastError());
+                restored = false;
+            }
+        }
+        Log("window fit hooks FAILED (%s)", restored ? "none installed" : "some slots stay hooked, inactive");
+        return false;
+    }
+    g_hooksInstalled = true;
+    Log("window fit hooks installed");
+    return true;
 }
 
 void FitWindow(HWND hwnd, UINT renderW, UINT renderH)
 {
     if (hwnd) g_gameHwnd = hwnd;
-    if (!g_config.fitWindow || !o_GetClientRect || !hwnd || renderW == 0 || renderH == 0) return;
+    if (!g_config.fitWindow || !g_hooksInstalled || !hwnd || renderW == 0 || renderH == 0) return;
     LONG style = GetWindowLongW(hwnd, GWL_STYLE);
     if (!(style & WS_CAPTION) && !(style & WS_THICKFRAME) && !(style & WS_BORDER)) {
         // borderless fullscreen: the window is the monitor, nothing to fit

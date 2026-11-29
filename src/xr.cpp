@@ -20,6 +20,8 @@
 #include <algorithm>
 #include <cmath>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -34,7 +36,22 @@ struct FrameRecord {
     int      eye = 0;
     XrPosef  pose{};   // raw LOCAL-space pose the image is rendered from
     XrFovf   fov{};    // frustum actually rendered (may be wider than the eye's)
+    float    yaw = 0;  // game heading of the camera anchor the image was rendered with (radians)
+    bool     hasYaw = false;
+    uint32_t turnGen = 0;  // turn history it belongs to (see State::turnGen)
 };
+
+// Turning by mouse, stick or vehicle (the camera anchor's heading in the game world) is invisible
+// to the OpenXR compositor, which only re-aligns images for head motion. Each eye image changes
+// at half the game's frame rate, so such turns would advance in visible steps. Instead, every
+// headset frame submits each image with its render pose rotated by the heading change since it was
+// rendered: the compositor then turns the image smoothly at the headset's rate, like head motion.
+struct TurnSample { LARGE_INTEGER t; double yaw; };  // unwrapped heading (radians)
+constexpr int kTurnSamples = 16;
+
+// One calibration-marker sample per slot: placed-footprint offsets must be 512-byte aligned
+// (D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT).
+constexpr UINT kReadbackSlot = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
 
 struct Chain {
     XrSwapchain                              handle = XR_NULL_HANDLE;
@@ -49,6 +66,12 @@ struct Chain {
     D3D12_CPU_DESCRIPTOR_HANDLE              stagingRtv[2]{};
     int                                      writeSet = 0;        // staging texture the game draws into
     bool                                     staged = false;      // menu screen: new image not yet copied
+    // Swapchain image checked out across calls: acquired but not yet waited on (the wait timed
+    // out or failed: wait on the same image again, never release it or acquire another), or
+    // waited on but not written (kept until written: releasing it would make the runtime show it)
+    bool                                     waitPending = false;
+    bool                                     held = false;
+    uint32_t                                 pendingIndex = 0;
 };
 
 struct State {
@@ -56,6 +79,7 @@ struct State {
     std::mutex           chainMtx;  // swapchain acquire/release (game thread) vs xrEndFrame (compositor)
     uint64_t             chainGen = 0;  // bumped (under chainMtx) whenever swapchains are destroyed
     bool                 compUsingChains = false;  // compositor is between acquire and xrEndFrame
+    UINT                 chainFailW = 0, chainFailH = 0;  // size whose swapchain build failed
 
     // compositor thread GPU objects (staging -> swapchain copies)
     ID3D12CommandAllocator*    cAlloc[3] = {};
@@ -117,10 +141,24 @@ struct State {
     XrPosef        readyPose[2]{};
     XrFovf         readyFov[2]{};
 
+    // heading each submitted image was rendered with (see TurnSample)
+    float          pairYaw[2]{}, readyYaw[2]{}, eyeYaw[2]{};
+    bool           pairHasYaw[2]{}, readyHasYaw[2]{}, eyeHasYaw[2]{};
+    uint32_t       pairGen[2]{}, readyGen[2]{}, eyeGen[2]{};
+    // live heading reported by the mod every game frame, newest last
+    TurnSample     turn[kTurnSamples]{};
+    int            turnCount = 0;
+    double         turnKey = 0;          // camera the samples belong to (a change resets them)
+    double         turnLastRaw = 0;      // newest heading as reported (before unwrapping)
+    uint32_t       turnGen = 1;          // bumped when the history restarts (new camera or a cut):
+                                         // images from an older history are never turned
+    double         statTurnMax = 0;      // largest correction applied in the stats window (radians)
+
     // async submission: a compositor thread owns the OpenXR frame loop
     bool           async = true;
     std::atomic<bool> compRun{false};
     bool           compAlive = false;
+    std::condition_variable_any compStopped;  // notified (under mtx) when compAlive turns false
     uint64_t       compFrames = 0;
 
     uint64_t       presentCount = 0;
@@ -248,6 +286,63 @@ XrPosef YawOnly(const XrPosef& p)
     return r;
 }
 
+double WrapAngle(double a)
+{
+    const double kPi = 3.14159265358979323846;
+    a = fmod(a + kPi, 2.0 * kPi);
+    if (a < 0) a += 2.0 * kPi;
+    return a - kPi;
+}
+
+// Heading at time 'at', from a straight-line fit through the last ~80 ms of samples. On frames
+// where the simulation is frozen a vehicle's heading repeats, so the samples advance in steps; the
+// fit follows the average turn rate instead. Extrapolates at most 50 ms past the newest sample.
+// Caller holds S.mtx.
+bool PredictYaw(LARGE_INTEGER at, double& out)
+{
+    if (S.turnCount == 0) return false;
+    const TurnSample& last = S.turn[S.turnCount - 1];
+    double age = Seconds(last.t, at);
+    if (age > 0.15) return false;  // the mod stopped reporting (menu, other camera)
+    double st = 0, sy = 0, stt = 0, sty = 0;
+    int n = 0;
+    double span = 0;
+    for (int i = S.turnCount - 1; i >= 0; i--) {
+        double t = -Seconds(S.turn[i].t, last.t);  // <= 0, relative to the newest sample
+        if (t < -0.08) break;
+        st += t, sy += S.turn[i].yaw, stt += t * t, sty += t * S.turn[i].yaw;
+        n++;
+        span = -t;
+    }
+    if (n < 2 || span < 0.01) {
+        out = last.yaw;
+        return true;
+    }
+    double tm = st / n, ym = sy / n;
+    double var = stt / n - tm * tm;
+    double rate = var > 1e-9 ? (sty / n - tm * ym) / var : 0.0;
+    out = ym + rate * (std::min(age, 0.05) - tm);
+    return true;
+}
+
+// Render pose of eye image 'e' rotated by the heading change since it was rendered, about the
+// vertical axis through the recentre point (the origin of the mod's camera anchor). The numpad
+// head offset moves that pivot slightly; the error is negligible for the small angles involved.
+// Caller holds S.mtx.
+XrPosef TurnCorrectedPose(int e, LARGE_INTEGER at)
+{
+    // Both eyes or neither: turning only one would split the eyes horizontally.
+    double live;
+    if (!g_config.turnReprojection || !S.eyeHasYaw[0] || !S.eyeHasYaw[1] || S.eyeGen[0] != S.turnGen ||
+        S.eyeGen[1] != S.turnGen || !PredictYaw(at, live))
+        return S.eyePose[e];
+    // Clamped, never dropped: a very fast turn then lags a little instead of snapping back.
+    float theta = (float)std::clamp(WrapAngle((double)S.eyeYaw[e] - live), -0.6, 0.6);
+    if (fabsf(theta) > S.statTurnMax) S.statTurnMax = fabsf(theta);
+    XrPosef rot{{0, sinf(theta * 0.5f), 0, cosf(theta * 0.5f)}, {0, 0, 0}};
+    return PoseCompose(PoseCompose(S.recenter, rot), PoseCompose(PoseInverse(S.recenter), S.eyePose[e]));
+}
+
 // ---------------------------------------------------------------------------------------------
 
 #define XR_CHECK(call)                                                                    \
@@ -262,37 +357,104 @@ XrPosef YawOnly(const XrPosef& p)
         }                                                                                 \
     } while (0)
 
-void DestroyChain(Chain& c)
+// Keep a writable image (from AcquireWritable) checked out unwritten; the next AcquireWritable
+// returns it again.
+void HoldImage(Chain& c, uint32_t idx)
+{
+    c.held = true;
+    c.pendingIndex = idx;
+}
+
+// Acquire (unless a previous wait timed out) and wait for a writable swapchain image. False on a
+// timeout, which leaves the image acquired for the next call, or on an error.
+bool AcquireWritable(Chain& c, uint32_t& idx)
+{
+    if (c.held) {
+        c.held = false;
+        idx = c.pendingIndex;
+        return true;
+    }
+    if (!c.waitPending) {
+        XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+        if (XR_FAILED(xrAcquireSwapchainImage(c.handle, &ai, &c.pendingIndex))) return false;
+        c.waitPending = true;
+    }
+    XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wi.timeout = 100000000;  // 100 ms
+    XrResult r = xrWaitSwapchainImage(c.handle, &wi);
+    if (XR_FAILED(r) || r == XR_TIMEOUT_EXPIRED) {
+        // XR_TIMEOUT_EXPIRED is a success code: the image is not writable yet. On an error the
+        // session is going away; the next call waits on the same image until the chain is destroyed.
+        // (XR_SESSION_LOSS_PENDING is a success code too, and the image is writable.)
+        return false;
+    }
+    c.waitPending = false;
+    idx = c.pendingIndex;
+    return true;
+}
+
+// 'gpuIdle' false: the GPU may still copy from the staging textures (the idle wait failed), so they
+// are dropped without Release; a leak is better than freeing memory queued work still uses.
+// Resetting the chain also clears its held / waitPending image (the swapchain is destroyed with it).
+void DestroyChain(Chain& c, bool gpuIdle)
 {
     if (c.handle) xrDestroySwapchain(c.handle);
     for (auto* t : c.staging)
-        if (t) t->Release();
+        if (t && gpuIdle) t->Release();
     c = Chain{};
 }
 
-void WaitGpuIdle()
+// Waits until the fence reaches v. Keeps waiting past a slow GPU; gives up (false) only when the
+// device is lost or after ~10 s, so a command allocator is never reset while the GPU still uses it.
+bool WaitFence(ID3D12Fence* fence, UINT64 v, HANDLE ev)
 {
-    if (!S.fence || !S.queue) return;
+    // A lost device reports UINT64_MAX as the completed value: that is not completion.
+    auto done = [&] {
+        UINT64 c = fence->GetCompletedValue();
+        return c != UINT64_MAX && c >= v;
+    };
+    if (done()) return true;
+    fence->SetEventOnCompletion(v, ev);
+    // the event is only a wakeup: a late signal from an earlier timed-out wait can set it too
+    for (int i = 0; i < 10; i++) {
+        WaitForSingleObject(ev, 1000);
+        if (done()) return true;
+        // the fence's own device, not S.device: this can run without the state lock
+        ID3D12Device* dev = nullptr;
+        bool removed = SUCCEEDED(fence->GetDevice(IID_PPV_ARGS(&dev))) && FAILED(dev->GetDeviceRemovedReason());
+        if (dev) dev->Release();
+        if (removed) break;
+    }
+    Log("GPU fence wait gave up (fence %llu, waiting for %llu)", fence->GetCompletedValue(), v);
+    return false;
+}
+
+// Waits until the queue has executed everything submitted so far (the compositor's copies go to
+// the same queue, so they are covered too). False if the GPU did not get there (device lost or
+// hung): the caller must not read results or free resources the queued work may still use.
+bool WaitGpuIdle()
+{
+    if (!S.fence || !S.queue) return true;  // nothing was ever submitted
     UINT64 v = ++S.fenceValue;
     S.queue->Signal(S.fence, v);
-    if (S.fence->GetCompletedValue() < v) {
-        S.fence->SetEventOnCompletion(v, S.fenceEvent);
-        WaitForSingleObject(S.fenceEvent, 2000);
-    }
+    if (WaitFence(S.fence, v, S.fenceEvent)) return true;
+    Log("GPU did not go idle (device removed reason 0x%08lx)", (unsigned long)S.device->GetDeviceRemovedReason());
+    return false;
 }
 
 void DestroySwapchains()
 {
-    WaitGpuIdle();
+    bool idle = WaitGpuIdle();
     std::lock_guard<std::mutex> chains(S.chainMtx);  // never while the compositor submits them
     S.chainGen++;
-    DestroyChain(S.eyes[0]);
-    DestroyChain(S.eyes[1]);
-    DestroyChain(S.quad);
+    DestroyChain(S.eyes[0], idle);
+    DestroyChain(S.eyes[1], idle);
+    DestroyChain(S.quad, idle);
     if (S.rtvHeap) S.rtvHeap->Release(), S.rtvHeap = nullptr;
     S.eyeValid[0] = S.eyeValid[1] = false;
     S.pairReady = false;
     S.pairMask = 0;
+    S.quadValid = false;
 }
 
 void DestroySession()
@@ -301,6 +463,7 @@ void DestroySession()
     if (S.local) xrDestroySpace(S.local), S.local = XR_NULL_HANDLE;
     if (S.view) xrDestroySpace(S.view), S.view = XR_NULL_HANDLE;
     if (S.session) xrDestroySession(S.session), S.session = XR_NULL_HANDLE;
+    S.chainFailW = S.chainFailH = 0;
     S.running = false;
     S.frameBegun = false;
     S.sessionState = XR_SESSION_STATE_UNKNOWN;
@@ -322,7 +485,7 @@ bool InitGpu()
     D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_READBACK};
     D3D12_RESOURCE_DESC rd = {};
     rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    rd.Width = 256 * 8;
+    rd.Width = kReadbackSlot * 8;
     rd.Height = 1;
     rd.DepthOrArraySize = 1;
     rd.MipLevels = 1;
@@ -334,6 +497,50 @@ bool InitGpu()
     S.lag = std::max(0, g_config.presentLag);
     S.async = g_config.asyncSubmit;
     return true;
+}
+
+// The game moved to a new D3D12 device: releases every object made on the old one, so the next
+// TryInit / RecordStagingCopies builds them on the new device. Only with the compositor thread
+// stopped, the session destroyed and the old queue drained (WaitGpuIdle succeeded): after a failed
+// drain the caller keeps (leaks) all of them instead.
+void ReleaseGpuObjects()
+{
+    auto drop = [](auto*& p) {
+        if (p) p->Release();
+        p = nullptr;
+    };
+    for (auto*& a : S.alloc) drop(a);
+    drop(S.cl);
+    drop(S.fence);
+    drop(S.readback);
+    drop(S.mirror);
+    for (auto*& a : S.cAlloc) drop(a);
+    drop(S.cList);
+    drop(S.cFence);
+    S.blit.Shutdown();
+    for (HANDLE* ev : {&S.fenceEvent, &S.cEvent}) {
+        if (*ev) CloseHandle(*ev);
+        *ev = nullptr;
+    }
+    for (auto& v : S.allocFence) v = 0;
+    for (auto& v : S.cAllocFence) v = 0;
+    S.fenceValue = S.cFenceValue = 0;
+    S.allocIndex = S.cIndex = 0;
+    S.sampleCount = 0;  // their fence values belong to the old fence
+    S.nextSlot = 0;
+    S.mirrorValid = false;
+}
+
+// Stops the compositor thread and waits until it has left CompositorFrame (it finishes the
+// headset frame it is in, which can take a few hundred ms). 'lock' holds S.mtx exactly once; it is
+// released while the thread drains, since the thread needs it to finish. False if the thread did
+// not stop in time: it may still be using the session, swapchains and GPU objects.
+bool StopCompositor(std::unique_lock<std::recursive_mutex>& lock)
+{
+    S.compRun = false;
+    if (S.compStopped.wait_for(lock, std::chrono::seconds(15), [] { return !S.compAlive; })) return true;
+    Log("compositor thread did not stop");
+    return false;
 }
 
 bool IsCalibFormat(DXGI_FORMAT f)
@@ -359,11 +566,11 @@ void ProcessSamples()
             S.samples[keep++] = sm;
             continue;
         }
-        D3D12_RANGE range = {(SIZE_T)sm.slot * 256, (SIZE_T)sm.slot * 256 + 4};
+        D3D12_RANGE range = {(SIZE_T)sm.slot * kReadbackSlot, (SIZE_T)sm.slot * kReadbackSlot + 4};
         BYTE* p = nullptr;
         if (FAILED(S.readback->Map(0, &range, (void**)&p))) continue;
         BYTE px[4];
-        memcpy(px, p + sm.slot * 256, 4);
+        memcpy(px, p + sm.slot * kReadbackSlot, 4);
         D3D12_RANGE none = {0, 0};
         S.readback->Unmap(0, &none);
         BYTE r = px[0], g = px[1], b = px[2];
@@ -536,7 +743,11 @@ bool CreateChain(Chain& c, uint32_t w, uint32_t h, UINT rtvOffset, UINT stagingR
     XR_CHECK(xrEnumerateSwapchainImages(c.handle, 0, &n, nullptr));
     std::vector<XrSwapchainImageD3D12KHR> imgs(n, {XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR});
     XR_CHECK(xrEnumerateSwapchainImages(c.handle, n, &n, (XrSwapchainImageBaseHeader*)imgs.data()));
-    if (n > 8) n = 8;
+    if (n > 8) {
+        // only 8 render target views per chain; an image index past them would be out of range
+        Log("OpenXR swapchain has %u images, at most 8 are supported", n);
+        return false;
+    }
     c.w = w;
     c.h = h;
     c.rtvBase = S.rtvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -555,7 +766,10 @@ bool CreateChain(Chain& c, uint32_t w, uint32_t h, UINT rtvOffset, UINT stagingR
 
 bool EnsureSwapchains(UINT w, UINT h)
 {
-    if (S.eyes[0].handle && S.eyes[0].w == w && S.eyes[0].h == h) return true;
+    if (S.eyes[0].handle && S.eyes[1].handle && S.quad.handle && S.eyes[0].w == w && S.eyes[0].h == h)
+        return true;
+    // a failed build is not retried every frame for the same size (only after a new session)
+    if (w == S.chainFailW && h == S.chainFailH) return false;
     if (S.compUsingChains) return false;  // compositor is submitting them; rebuild on a later frame
     DestroySwapchains();
     D3D12_DESCRIPTOR_HEAP_DESC hd = {};
@@ -565,8 +779,13 @@ bool EnsureSwapchains(UINT w, UINT h)
     S.rtvInc = S.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     int sets = S.async ? 2 : 0;
     if (!CreateChain(S.eyes[0], w, h, 0, 24, sets) || !CreateChain(S.eyes[1], w, h, 8, 26, sets) ||
-        !CreateChain(S.quad, w, h, 16, 28, S.async ? 1 : 0))
+        !CreateChain(S.quad, w, h, 16, 28, S.async ? 1 : 0)) {
+        Log("could not create the OpenXR swapchains %ux%u", w, h);
+        DestroySwapchains();  // no half-built set (the size check above looks at every chain)
+        S.chainFailW = w, S.chainFailH = h;
         return false;
+    }
+    S.chainFailW = S.chainFailH = 0;
     Log("OpenXR swapchains created %ux%u", w, h);
     return true;
 }
@@ -673,8 +892,7 @@ bool EnsureMirror(ID3D12Resource* bb)
     if (S.mirror) {
         D3D12_RESOURCE_DESC md = S.mirror->GetDesc();
         if (md.Width == bd.Width && md.Height == bd.Height && md.Format == bd.Format) return true;
-        WaitGpuIdle();
-        S.mirror->Release();
+        if (WaitGpuIdle()) S.mirror->Release();  // else leaked: queued copies may still use it
         S.mirror = nullptr;
         S.mirrorValid = false;
     }
@@ -732,24 +950,16 @@ bool CopyToChain(Chain& chain, ID3D12Resource* bb, DXGI_FORMAT bbFormat, bool sa
     uint32_t idx = 0;
     if (!S.async) {
         LARGE_INTEGER a0 = Now();
-        XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-        if (XR_FAILED(xrAcquireSwapchainImage(chain.handle, &ai, &idx))) return false;
-        XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-        wi.timeout = 100000000;  // 100 ms
-        XrResult waited = xrWaitSwapchainImage(chain.handle, &wi);
+        bool writable = AcquireWritable(chain, idx);
         S.tChainWait += Seconds(a0, Now());
-        if (XR_FAILED(waited)) {
-            XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-            xrReleaseSwapchainImage(chain.handle, &ri);
-            return false;
-        }
+        if (!writable) return false;
     }
 
     int a = S.allocIndex;
     S.allocIndex = (S.allocIndex + 1) % kAllocs;
-    if (S.fence->GetCompletedValue() < S.allocFence[a]) {
-        S.fence->SetEventOnCompletion(S.allocFence[a], S.fenceEvent);
-        WaitForSingleObject(S.fenceEvent, 1000);
+    if (!WaitFence(S.fence, S.allocFence[a], S.fenceEvent)) {
+        if (!S.async) HoldImage(chain, idx);  // unwritten: never release it
+        return false;
     }
     S.alloc[a]->Reset();
     S.cl->Reset(S.alloc[a], nullptr);
@@ -770,7 +980,7 @@ bool CopyToChain(Chain& chain, ID3D12Resource* bb, DXGI_FORMAT bbFormat, bool sa
         D3D12_TEXTURE_COPY_LOCATION dst = {};
         dst.pResource = S.readback;
         dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        dst.PlacedFootprint.Offset = (UINT64)markerSlot * 256;
+        dst.PlacedFootprint.Offset = (UINT64)markerSlot * kReadbackSlot;
         dst.PlacedFootprint.Footprint = {bbFormat, 1, 1, 1, 256};
         D3D12_TEXTURE_COPY_LOCATION src = {};
         src.pResource = bb;
@@ -791,7 +1001,11 @@ bool CopyToChain(Chain& chain, ID3D12Resource* bb, DXGI_FORMAT bbFormat, bool sa
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
     S.cl->ResourceBarrier(1, &b);
     RecordMirror(bb, mirror);
-    S.cl->Close();
+    if (FAILED(S.cl->Close())) {
+        // recording failed (device lost): nothing was written
+        if (!S.async) HoldImage(chain, idx);
+        return false;
+    }
     ID3D12CommandList* lists[] = {S.cl};
     S.queue->ExecuteCommandLists(1, lists);
     S.allocFence[a] = ++S.fenceValue;
@@ -864,9 +1078,9 @@ void DumpBackbuffer(ID3D12Resource* bb, int eye)
         return;
     int a = S.allocIndex;
     S.allocIndex = (S.allocIndex + 1) % kAllocs;
-    if (S.fence->GetCompletedValue() < S.allocFence[a]) {
-        S.fence->SetEventOnCompletion(S.allocFence[a], S.fenceEvent);
-        WaitForSingleObject(S.fenceEvent, 1000);
+    if (!WaitFence(S.fence, S.allocFence[a], S.fenceEvent)) {
+        buf->Release();
+        return;
     }
     S.alloc[a]->Reset();
     S.cl->Reset(S.alloc[a], nullptr);
@@ -887,12 +1101,19 @@ void DumpBackbuffer(ID3D12Resource* bb, int eye)
     S.cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
     S.cl->ResourceBarrier(1, &b);
-    S.cl->Close();
+    if (FAILED(S.cl->Close())) {  // recording failed (device lost): nothing was submitted
+        buf->Release();
+        return;
+    }
     ID3D12CommandList* lists[] = {S.cl};
     S.queue->ExecuteCommandLists(1, lists);
     S.allocFence[a] = ++S.fenceValue;
     S.queue->Signal(S.fence, S.allocFence[a]);
-    WaitGpuIdle();
+    if (!WaitGpuIdle()) {
+        // the copy may not have run (or may still be writing): never read the buffer or free it
+        Log("dump: frame %llu eye %d skipped, GPU did not finish", (unsigned long long)S.presentCount, eye);
+        return;
+    }
 
     BYTE* p = nullptr;
     if (SUCCEEDED(buf->Map(0, nullptr, (void**)&p))) {
@@ -951,16 +1172,46 @@ namespace vr {
 
 void OnSwapChainCreated(ID3D12CommandQueue* queue, IDXGISwapChain* swap)
 {
-    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    // called from the swap chain creation hook, never with S.mtx already held (StopCompositor
+    // must be able to release it)
+    std::unique_lock<std::recursive_mutex> lock(S.mtx);
     if (!queue) return;
-    ID3D12Device* dev = nullptr;
+    ID3D12Device* dev = nullptr;  // a new reference: S.device keeps one, any other is released
     if (FAILED(queue->GetDevice(IID_PPV_ARGS(&dev)))) return;
-    if (S.device && S.device != dev) {
-        Log("swap chain created on a new device; restarting VR");
+    const bool newDevice = S.device && S.device != dev;
+    // the session is bound to the queue it was created with, and the runtime waits on that queue
+    // for our copies: a new queue needs a new session too
+    const bool newQueue = S.queue && S.queue != queue;
+    if (newDevice || newQueue) {
+        Log(newDevice ? "swap chain created on a new device; restarting VR"
+                      : "swap chain created on a new queue; restarting the VR session");
+        // the profiler's queries, lists and fence stay bound to the old queue (and could wait on
+        // it if it hangs): it is off for the rest of the session
+        prof::Disable();
+        // The compositor uses the session, spaces, swapchains and its GPU objects outside the
+        // state lock: it must be out of CompositorFrame before any of them goes away. The old
+        // queue must then finish everything we queued on it: the allocator rings and fences are
+        // reused on the new queue (same device) or released (new device), and the blitter's
+        // descriptor heap is released by the next Init. If either fails, nothing is restarted and
+        // every old object is kept (leaked), the stuck thread or GPU may still use it.
+        if (!StopCompositor(lock) || !WaitGpuIdle()) {
+            Log("VR is off for this session: the old VR session could not be shut down safely");
+            S.fatal = true;
+            dev->Release();  // not kept: S.device stays the old device
+            return;
+        }
         DestroySession();
+        if (newDevice) ReleaseGpuObjects();  // everything made on the old device
+        S.nextInitAttempt = 0;
     }
-    S.device = dev;  // keep the reference for the lifetime of the process
+    if (S.device == dev) {
+        dev->Release();  // S.device already holds one
+    } else {
+        if (S.device) S.device->Release();  // only after the teardown above succeeded
+        S.device = dev;  // keeps the reference from GetDevice
+    }
     if (S.queue != queue) {
+        if (S.queue) S.queue->Release();
         queue->AddRef();
         S.queue = queue;
     }
@@ -974,7 +1225,25 @@ void OnPresentImpl(IDXGISwapChain* swap, LARGE_INTEGER onPresentStart);
 void OnPresent(IDXGISwapChain* swap)
 {
     LARGE_INTEGER lockStart = Now();
-    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    std::unique_lock<std::recursive_mutex> lock(S.mtx);
+    // CopyToChain waits for the GPU to finish with the command allocator it reuses. That is
+    // normally instant, but a GPU-bound game can make it wait for most of a frame, and the
+    // compositor thread (and the Lua thread's view queries) need the state lock every frame: wait
+    // here without the lock (on a reference to the fence, which a device change may release meanwhile).
+    if (S.fence && !S.fatal) {  // fatal: never waits on a hung old queue again
+        ID3D12Fence* fence = S.fence;
+        fence->AddRef();
+        UINT64 v = S.allocFence[S.allocIndex];
+        lock.unlock();
+        if (fence->GetCompletedValue() < v) {
+            // own event (S.fenceEvent is used under the lock); WaitFence treats it only as a wakeup
+            static HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (ev) WaitFence(fence, v, ev);  // a failure is reported again by CopyToChain
+        }
+        fence->Release();
+        lockStart = Now();
+        lock.lock();
+    }
     LARGE_INTEGER onPresentStart = Now();
     S.tLockWait += Seconds(lockStart, onPresentStart);
     S.cur = prof::CpuFrame{};
@@ -1038,6 +1307,9 @@ void CopyFrame(IDXGISwapChain* swap)
                     S.pairMask |= 1 << rec.eye;
                     S.pairPose[rec.eye] = rec.pose;
                     S.pairFov[rec.eye] = rec.fov;
+                    S.pairYaw[rec.eye] = rec.yaw;
+                    S.pairHasYaw[rec.eye] = rec.hasYaw;
+                    S.pairGen[rec.eye] = rec.turnGen;
                     if (closer) {
                         if (S.pairMask == 3) {
                             int set = S.eyes[rec.eye].writeSet;
@@ -1045,6 +1317,9 @@ void CopyFrame(IDXGISwapChain* swap)
                             for (int e = 0; e < 2; e++) {
                                 S.readyPose[e] = S.pairPose[e];
                                 S.readyFov[e] = S.pairFov[e];
+                                S.readyYaw[e] = S.pairYaw[e];
+                                S.readyHasYaw[e] = S.pairHasYaw[e];
+                                S.readyGen[e] = S.pairGen[e];
                                 S.eyes[e].writeSet = set ^ 1;  // the next pair goes into the other textures
                             }
                             S.pairReady = true;
@@ -1055,6 +1330,9 @@ void CopyFrame(IDXGISwapChain* swap)
                     S.eyeValid[rec.eye] = true;
                     S.eyePose[rec.eye] = rec.pose;
                     S.eyeFov[rec.eye] = rec.fov;
+                    S.eyeYaw[rec.eye] = rec.yaw;
+                    S.eyeHasYaw[rec.eye] = rec.hasYaw;
+                    S.eyeGen[rec.eye] = rec.turnGen;
                 }
             }
         } else if (CopyToChain(S.quad, bb, desc.Format, false, Mirror::None, &cursor)) {
@@ -1083,8 +1361,9 @@ void SubmitFrame()
     XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
     if (S.shouldRender || g_config.forceRender) {
         if (S.showStereo && S.eyeValid[0] && S.eyeValid[1]) {
+            LARGE_INTEGER now = Now();
             for (int e = 0; e < 2; e++) {
-                pv[e].pose = S.eyePose[e];
+                pv[e].pose = TurnCorrectedPose(e, now);
                 pv[e].fov = S.eyeFov[e];
                 pv[e].subImage.swapchain = S.eyes[e].handle;
                 pv[e].subImage.imageRect = {{0, 0}, {(int32_t)S.eyes[e].w, (int32_t)S.eyes[e].h}};
@@ -1115,27 +1394,35 @@ void SubmitFrame()
     S.compFrames++;
 }
 
-// Compositor thread: copies each marked staging texture into its acquired swapchain image.
-// Called with the state lock held, so the game thread cannot draw into a staging texture until
-// the copy has been submitted (the GPU executes the queue in submission order).
-int RecordStagingCopies(Chain* chains[3], const bool copy[3], const uint32_t idx[3], const int set[3])
+// Compositor thread, WITHOUT the state lock: makes its command objects on first use and waits until
+// the GPU is done with the allocator RecordStagingCopies uses next (normally instant; a GPU-bound
+// game can make it wait, which must not block the game thread on the lock). The compositor objects
+// are only touched by this thread, or with it stopped (device change), so no lock is needed.
+bool PrepareStagingCopies(ID3D12Device* device)
 {
     if (!S.cList) {
         for (auto& a : S.cAlloc)
-            if (FAILED(S.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a)))) return 0;
-        if (FAILED(S.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, S.cAlloc[0], nullptr,
-                                               IID_PPV_ARGS(&S.cList))))
-            return 0;
+            if (!a && FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a))))
+                return false;
+        if (!S.cFence && FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&S.cFence)))) return false;
+        if (!S.cEvent) S.cEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!S.cEvent) return false;
+        if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, S.cAlloc[0], nullptr,
+                                             IID_PPV_ARGS(&S.cList))))
+            return false;
         S.cList->Close();
-        if (FAILED(S.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&S.cFence)))) return 0;
-        S.cEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     }
+    return WaitFence(S.cFence, S.cAllocFence[S.cIndex], S.cEvent);
+}
+
+// Compositor thread: copies each marked staging texture into its acquired swapchain image. Only
+// after PrepareStagingCopies succeeded. Called with the state lock held, so the game thread cannot
+// draw into a staging texture until the copy has been submitted (the GPU executes the queue in
+// submission order).
+int RecordStagingCopies(Chain* chains[3], const bool copy[3], const uint32_t idx[3], const int set[3])
+{
     int a = S.cIndex;
     S.cIndex = (S.cIndex + 1) % 3;
-    if (S.cFence->GetCompletedValue() < S.cAllocFence[a]) {
-        S.cFence->SetEventOnCompletion(S.cAllocFence[a], S.cEvent);
-        WaitForSingleObject(S.cEvent, 1000);
-    }
     S.cAlloc[a]->Reset();
     S.cList->Reset(S.cAlloc[a], nullptr);
     int n = 0;
@@ -1161,7 +1448,7 @@ int RecordStagingCopies(Chain* chains[3], const bool copy[3], const uint32_t idx
         S.cList->ResourceBarrier(2, b);
         n++;
     }
-    S.cList->Close();
+    if (FAILED(S.cList->Close())) return 0;  // recording failed (device lost): nothing copied
     ID3D12CommandList* lists[] = {S.cList};
     S.queue->ExecuteCommandLists(1, lists);
     S.cAllocFence[a] = ++S.cFenceValue;
@@ -1214,9 +1501,11 @@ void CompositorFrame()
     //    does not rebuild them until this frame has been submitted.
     Chain* chains[3] = {&S.eyes[0], &S.eyes[1], &S.quad};
     bool copy[3] = {false, false, false};
+    ID3D12Device* device;
     {
         std::lock_guard<std::recursive_mutex> lock(S.mtx);
         S.compUsingChains = true;
+        device = S.device;  // changes only with this thread stopped
         for (int i = 0; i < 2; i++) copy[i] = S.pairReady && chains[i]->handle && chains[i]->staging[1];
         copy[2] = chains[2]->staged && chains[2]->handle && chains[2]->staging[0];
     }
@@ -1226,16 +1515,15 @@ void CompositorFrame()
     uint32_t idx[3] = {};
     for (int i = 0; i < 3; i++) {
         if (!copy[i]) continue;
-        XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-        if (XR_FAILED(xrAcquireSwapchainImage(chains[i]->handle, &ai, &idx[i]))) { copy[i] = false; continue; }
-        XrSwapchainImageWaitInfo wi2{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-        wi2.timeout = 100000000;  // 100 ms
-        if (XR_FAILED(xrWaitSwapchainImage(chains[i]->handle, &wi2))) {
-            XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-            xrReleaseSwapchainImage(chains[i]->handle, &ri);
-            copy[i] = false;
-        }
+        if (!AcquireWritable(*chains[i], idx[i])) copy[i] = false;
     }
+    // a stereo pair is copied only when both eyes are writable (no mixing of two pairs); an eye
+    // whose image is ready alone keeps it for the next frame
+    if (copy[0] != copy[1])
+        for (int e = 0; e < 2; e++)
+            if (copy[e]) HoldImage(*chains[e], idx[e]), copy[e] = false;
+    // the GPU wait for the copy's command allocator, before taking the lock in step 3
+    const bool canRecord = (copy[0] || copy[1] || copy[2]) && PrepareStagingCopies(device);
     LARGE_INTEGER a1 = Now();
 
     // 3. under the lock (so the game cannot overwrite a staging texture before the copy executes):
@@ -1248,20 +1536,27 @@ void CompositorFrame()
     uint32_t layerCount = 0;
     uint64_t gen;
     int copied = 0;
+    bool written[3] = {false, false, false};
     {
         std::lock_guard<std::recursive_mutex> lock(S.mtx);
         // the newest pair: the game may have published another since step 1 (into the other
         // staging textures), which is read together with its poses here under the lock
         const int set[3] = {S.readySet, S.readySet, 0};
-        if (copy[0] || copy[1] || copy[2]) copied = RecordStagingCopies(chains, copy, idx, set);
+        if (canRecord) copied = RecordStagingCopies(chains, copy, idx, set);
+        // nothing recorded (GPU wait gave up): the images stay checked out unwritten (step 4) and
+        // the previous images and poses stay in use
+        for (int i = 0; i < 3; i++) written[i] = copy[i] && copied > 0;
         for (int e = 0; e < 2; e++)
-            if (copy[e]) {
+            if (written[e]) {
                 S.eyePose[e] = S.readyPose[e];
                 S.eyeFov[e] = S.readyFov[e];
+                S.eyeYaw[e] = S.readyYaw[e];
+                S.eyeHasYaw[e] = S.readyHasYaw[e];
+                S.eyeGen[e] = S.readyGen[e];
                 S.eyeValid[e] = true;
             }
-        if (copy[0] || copy[1]) S.pairReady = false;
-        if (copy[2]) {
+        if (written[0] || written[1]) S.pairReady = false;
+        if (written[2]) {
             S.quadValid = true;
             chains[2]->staged = false;
         }
@@ -1278,8 +1573,9 @@ void CompositorFrame()
         }
         if (S.shouldRender || g_config.forceRender) {
             if (S.showStereo && S.eyeValid[0] && S.eyeValid[1]) {
+                // the heading at this headset frame (xrWaitFrame returned at its start)
                 for (int e = 0; e < 2; e++) {
-                    pv[e].pose = S.eyePose[e];
+                    pv[e].pose = TurnCorrectedPose(e, w1);
                     pv[e].fov = S.eyeFov[e];
                     pv[e].subImage.swapchain = S.eyes[e].handle;
                     pv[e].subImage.imageRect = {{0, 0}, {(int32_t)S.eyes[e].w, (int32_t)S.eyes[e].h}};
@@ -1303,9 +1599,11 @@ void CompositorFrame()
 
     // 4. hand the images back (the runtime waits on the queue for the copies) and end the frame
     for (int i = 0; i < 3; i++)
-        if (copy[i]) {
+        if (written[i]) {
             XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
             xrReleaseSwapchainImage(chains[i]->handle, &ri);
+        } else if (copy[i]) {
+            HoldImage(*chains[i], idx[i]);  // nothing recorded: keep showing the previous image
         }
     XrFrameEndInfo fe{XR_TYPE_FRAME_END_INFO};
     fe.displayTime = fs.predictedDisplayTime;
@@ -1367,6 +1665,7 @@ void CompositorLoop()
     }
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
     S.compAlive = false;
+    S.compStopped.notify_all();
     Log("compositor thread stopped");
 }
 
@@ -1380,6 +1679,9 @@ void StartCompositor()
 
 void OnPresentImpl(IDXGISwapChain* swap, LARGE_INTEGER onPresentStart)
 {
+    // e.g. a device change that could not stop the compositor: the old GPU objects must not be
+    // used with the new device's backbuffers
+    if (S.fatal) return;
     if (!S.session) {
         if (TryInit()) StartCompositor();
     }
@@ -1423,7 +1725,11 @@ void LogStats()
         if (S.statStereo)
             Log("  stereo pairs straddling a headset frame (both eyes from one head pose): %.0f%%",
                 100.0 * S.statPairsAligned / std::max(1.0, S.statStereo / 2.0));
+        if (S.statStereo && g_config.turnReprojection)
+            Log("  turn correction: largest %.1f deg (%s)", S.statTurnMax * 57.2958,
+                S.turnCount ? "mod reports the camera heading" : "no heading from the mod");
         S.statPairsAligned = 0;
+        S.statTurnMax = 0;
         S.compFrames = 0;
         S.cWait = S.cBegin = S.cAcquire = S.cEnd = 0;
         S.cEyeImages = 0;
@@ -1467,13 +1773,13 @@ void OnPostPresent()
 void OnResizeBuffers()
 {
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
-    WaitGpuIdle();
+    if (!S.fatal) WaitGpuIdle();  // after a failed device switch the old queue may be hung
 }
 
 bool IsRunning()
 {
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
-    return S.running;
+    return S.running && !S.fatal;
 }
 
 bool GetView(EyeView& out)
@@ -1518,6 +1824,7 @@ bool GetView(EyeView& out)
     rec.frame = target;
     rec.eye = eye;
     rec.pose = views[eye].pose;
+    rec.hasYaw = false;  // set by SetTurn once the mod has placed the camera
     ComputeProjection(views[eye].fov, (float)S.bbW / (float)S.bbH, out, rec.fov);
 
     XrPosef p = PoseCompose(PoseInverse(S.recenter), views[eye].pose);
@@ -1545,6 +1852,47 @@ void SetSymmetricFrustum(bool on)
     Log("symmetric frustum %s", on ? "on" : "off");
 }
 
+void SetTurn(double renderYaw, double liveYaw, double key, int context)
+{
+    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    if (!S.running) return;
+    // the live heading, unwrapped against the previous sample
+    bool second = S.cachedFrame != ~0ull && IsSecondOfPair(S.cachedFrame);
+    if (S.turnCount > 0) {
+        const TurnSample& prev = S.turn[S.turnCount - 1];
+        double yaw = prev.yaw + WrapAngle(liveYaw - prev.yaw);
+        if (key != S.turnKey || fabs(yaw - prev.yaw) > 0.5) {  // new camera or a cut
+            S.turnCount = 0;
+            S.turnGen++;
+        } else if (second && liveYaw == S.turnLastRaw) {
+            // The simulation is frozen on this frame, so a vehicle's heading repeats. Leave it out:
+            // repeated values make the history a staircase and the fitted turn rate wobble.
+        } else {
+            if (S.turnCount == kTurnSamples) {
+                memmove(S.turn, S.turn + 1, sizeof(TurnSample) * (kTurnSamples - 1));
+                S.turnCount--;
+            }
+            S.turn[S.turnCount++] = {Now(), yaw};
+        }
+    }
+    if (S.turnCount == 0) S.turn[S.turnCount++] = {Now(), WrapAngle(liveYaw)};
+    S.turnKey = key;
+    S.turnLastRaw = liveYaw;
+
+    // The heading this frame's image is rendered with. The correction is exact for the world but
+    // also turns whatever moves with the camera anchor (a cab's interior, the vehicle under an
+    // orbiting camera), so by default it is applied on foot only (turnReprojection=1).
+    bool allowed = g_config.turnReprojection >= 2 || (g_config.turnReprojection == 1 && context == 1);
+    if (S.cachedFrame != ~0ull) {
+        FrameRecord& rec = S.ring[S.cachedFrame % kRing];
+        if (rec.frame == S.cachedFrame) {
+            rec.yaw = (float)WrapAngle(renderYaw);
+            rec.hasYaw = allowed;
+            rec.turnGen = S.turnGen;
+        }
+    }
+}
+
 void RequestRecenter()
 {
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
@@ -1565,9 +1913,16 @@ bool IsCalibrating()
     return S.running && S.calibrating && S.readback != nullptr;
 }
 
+// S.status is rewritten (under the lock) by the compositor thread's event handling: hand out a
+// copy taken under the lock, so the caller never sees a half-written string. Called only when
+// the mod asks, not per frame.
 const char* Status()
 {
-    return S.status;
+    thread_local char copy[sizeof(S.status)];
+    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    memcpy(copy, S.status, sizeof(copy));
+    copy[sizeof(copy) - 1] = 0;
+    return copy;
 }
 
 } // namespace vr

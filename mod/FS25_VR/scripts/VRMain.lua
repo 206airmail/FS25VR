@@ -37,17 +37,19 @@ VRMod.symmetric = true
 VRMod.SSAO_SAO = 1
 VRMod.forceSAO = false
 
--- Head position offset, moved with the numpad while held: one per vehicle (in the cab) and one on
--- foot, saved in modSettings/FS25_VR.xml. Axis 1 = right, 2 = up, 3 = back (camera space).
-VRMod.OFFSET_KEYS = {
-    [Input.KEY_KP_4 or 260] = {1, -1},  -- left
-    [Input.KEY_KP_6 or 262] = {1, 1},   -- right
-    [Input.KEY_KP_9 or 265] = {2, 1},   -- up
-    [Input.KEY_KP_3 or 259] = {2, -1},  -- down
-    [Input.KEY_KP_8 or 264] = {3, -1},  -- forward
-    [Input.KEY_KP_2 or 258] = {3, 1},   -- back
+-- Head position offset, moved while held: one per vehicle (in the cab) and one on foot, saved in
+-- modSettings/FS25_VR.xml. Axis 1 = right, 2 = up, 3 = back (camera space). These are input
+-- actions (modDesc.xml), rebindable in the game's controls menu; by default Right Alt + numpad,
+-- because the plain numpad keys drive lights and indicators in the base game.
+VRMod.OFFSET_ACTIONS = {
+    FS25VR_HEAD_LEFT = {1, -1},
+    FS25VR_HEAD_RIGHT = {1, 1},
+    FS25VR_HEAD_UP = {2, 1},
+    FS25VR_HEAD_DOWN = {2, -1},
+    FS25VR_HEAD_FORWARD = {3, -1},
+    FS25VR_HEAD_BACK = {3, 1},
 }
-VRMod.KEY_OFFSET_RESET = Input.KEY_KP_5 or 261
+VRMod.ACTION_OFFSET_RESET = "FS25VR_HEAD_RESET"
 VRMod.OFFSET_SPEED = 0.15  -- metres per second
 VRMod.OFFSET_LIMIT = 1.0   -- metres per axis
 
@@ -70,6 +72,10 @@ function VRMod:loadMap(name)
     if ok and type(api) == "table" and api.getView ~= nil then
         self.api = api
         log("native bridge v%d connected (%s)", api.version or 0, api.status and api.status() or "?")
+        -- F6 toggles the bridge's projection mode, which starts from symmetricFrustum in its ini
+        if api.getSymmetric ~= nil then
+            VRMod.symmetric = api.getSymmetric()
+        end
     else
         self.api = nil
         log("native bridge not found - install dinput8.dll and openxr_loader.dll into the game's x64 folder")
@@ -78,9 +84,16 @@ function VRMod:loadMap(name)
 
     self:installHooks()
     self:loadOffsets()
+    -- the player may have registered its actions before this mod's hook was in place
+    if g_localPlayer ~= nil and g_localPlayer.inputComponent ~= nil and PlayerInputComponent.INPUT_CONTEXT_NAME ~= nil then
+        -- outside the game's own registration: open and close the player context explicitly
+        g_inputBinding:beginActionEventsModification(PlayerInputComponent.INPUT_CONTEXT_NAME)
+        self:registerOffsetActions(g_localPlayer.inputComponent, PlayerInputComponent.INPUT_CONTEXT_NAME)
+        g_inputBinding:endActionEventsModification()
+    end
 
-    self.eyeNode = createTransformGroup("vrEye")
-    link(getRootNode(), self.eyeNode)
+    -- Helper nodes stay linked to the root node: anything linked under a vehicle's node is deleted
+    -- with the vehicle. The eye pose is composed in Lua (applyEye) instead of linking under the anchor.
     self.worldAnchor = createTransformGroup("vrWorldAnchor")
     link(getRootNode(), self.worldAnchor)
 
@@ -114,7 +127,8 @@ function VRMod:updateHud(inVr)
     end
     if inVr and VRMod.hideHud then
         local visible = hud.getIsVisible == nil or hud:getIsVisible()
-        if not self.hudHidden and visible then
+        -- also when the game showed the HUD again behind our back (the flag alone would latch)
+        if visible then
             hud:setIsVisible(false)
             self.hudHidden = true
         end
@@ -150,13 +164,9 @@ function VRMod:deleteMap()
         self:restoreCamera(cam, true)
     end
     self.cams = {}
-    if self.eyeNode ~= nil and entityExists(self.eyeNode) then
-        delete(self.eyeNode)
-    end
     if self.worldAnchor ~= nil and entityExists(self.worldAnchor) then
         delete(self.worldAnchor)
     end
-    self.eyeNode = nil
     self.worldAnchor = nil
     if self.markerOverlay ~= nil and self.markerOverlay ~= 0 then
         delete(self.markerOverlay)
@@ -192,13 +202,21 @@ function VRMod:installHooks()
     PlayerCamera[playerUpdate] = Utils.appendedFunction(PlayerCamera[playerUpdate], function(pc, dt)
         VRMod:onPlayerCameraUpdated(pc)
     end)
+    -- The game registers its always-available actions (menu, map, pause...) here, both on foot and
+    -- in a vehicle's input context; the head offset actions are added alongside them.
+    PlayerInputComponent.registerGlobalPlayerActionEvents = Utils.appendedFunction(
+        PlayerInputComponent.registerGlobalPlayerActionEvents, function(component, context)
+            VRMod:registerOffsetActions(component, context)
+        end)
     -- Hand tool crosshairs are drawn at the screen centre. Each eye's frustum is off-centre, so
     -- move them to where that eye's straight-ahead direction lands; both eyes then agree.
-    if HandTool ~= nil and HandTool.createCrosshairOverlay ~= nil then
-        HandTool.createCrosshairOverlay = Utils.overwrittenFunction(HandTool.createCrosshairOverlay,
-            function(tool, superFunc, ...)
+    -- (createCrosshairOverlayFromFile builds its own overlay, e.g. the spray can's, so it needs the hook too)
+    for _, fn in ipairs({"createCrosshairOverlay", "createCrosshairOverlayFromFile"}) do
+        if HandTool ~= nil and HandTool[fn] ~= nil then
+            HandTool[fn] = Utils.overwrittenFunction(HandTool[fn], function(tool, superFunc, ...)
                 return VRMod:wrapCrosshair(superFunc(tool, ...))
             end)
+        end
     end
     log("camera hooks installed (PlayerCamera.%s)", playerUpdate)
 end
@@ -225,7 +243,7 @@ end
 
 -- True when the 3D view should be rendered stereoscopically this frame.
 function VRMod:isStereoAllowed()
-    if not self.enabled or self.api == nil or self.eyeNode == nil then
+    if not self.enabled or self.api == nil or self.worldAnchor == nil then
         return false
     end
     if g_gui ~= nil and g_gui:getIsGuiVisible() then
@@ -289,13 +307,15 @@ function VRMod:applyEye(cam, anchorFn)
     if not ok then
         return false
     end
-    local anchor, offsetKey = anchorFn(eye, frame, second)
+    -- liveYaw: the heading the anchor would have now if it were not held for the second eye
+    -- turnContext: 1 = on foot (first person), 2 = vehicle cab, 3 = other camera (see setTurn)
+    local anchor, offsetKey, liveYaw, turnContext = anchorFn(eye, frame, second)
     if anchor == nil then
         return false
     end
     -- the offset only changes on the first frame of a pair, so both images of a pair agree
     self.activeOffsetKey = offsetKey
-    if not second or offsetKey ~= self.pairOffsetKey then
+    if not second or offsetKey ~= self.pairOffsetKey or self.pairOx == nil then
         self.pairOffsetKey = offsetKey
         local o = offsetKey ~= nil and self.offsets[offsetKey] or nil
         if o ~= nil then
@@ -317,13 +337,13 @@ function VRMod:applyEye(cam, anchorFn)
         s.fov = fov  -- the game's own field of view
     end
 
-    if getParent(self.eyeNode) ~= anchor then
-        link(anchor, self.eyeNode)
-    end
-    setTranslation(self.eyeNode, px, py, pz)
-    setQuaternion(self.eyeNode, qx, qy, qz, qw)
-    local wx, wy, wz = getWorldTranslation(self.eyeNode)
-    local wqx, wqy, wqz, wqw = getWorldQuaternion(self.eyeNode)
+    -- eye pose in the world = anchor's world transform * (head position, head rotation)
+    local wx, wy, wz = localToWorld(anchor, px, py, pz)
+    local ax, ay, az, aw = getWorldQuaternion(anchor)
+    local wqx = aw * qx + ax * qw + ay * qz - az * qy
+    local wqy = aw * qy - ax * qz + ay * qw + az * qx
+    local wqz = aw * qz + ax * qy - ay * qx + az * qw
+    local wqw = aw * qw - ax * qx - ay * qy - az * qz
     setWorldTranslation(cam, wx, wy, wz)
     setWorldQuaternion(cam, wqx, wqy, wqz, wqw)
     setFovY(cam, fovY)
@@ -336,6 +356,14 @@ function VRMod:applyEye(cam, anchorFn)
     s.projApplied = true
     self.lastFrame = frame
     self.markerFrame = frame
+    -- The headset turns each image by the heading change since it was rendered, so turns by
+    -- mouse, stick or vehicle look smooth at the headset's refresh rate (bridge 0.1.11+).
+    if self.api.setTurn ~= nil then
+        local renderYaw = VRMod.headingOfNode(anchor)
+        if renderYaw ~= nil then
+            self.api.setTurn(renderYaw, liveYaw or renderYaw, cam, turnContext or 3)
+        end
+    end
     -- this eye's forward direction lands at (0.5 - offX, 0.5 - offY) on screen
     VRMod.crosshairDX, VRMod.crosshairDY = -offX, -offY
     if not self.didInitialRecenter then
@@ -372,12 +400,25 @@ function VRMod:setWorldAnchor(x, y, z, dirX, dirZ)
     return self.worldAnchor
 end
 
--- Anchor at the game camera's position with its heading only.
-function VRMod:getLevelAnchorForCamera(cam)
-    local x, y, z = getWorldTranslation(cam)
+-- Heading (radians about the world's up axis) of a direction in the world, in the convention of
+-- setWorldAnchor and the bridge: atan2(-x, -z) of the forward (-Z) direction.
+function VRMod.headingOf(dx, dz)
+    if math.abs(dx) + math.abs(dz) < 0.0001 then
+        return nil
+    end
+    return math.atan2(-dx, -dz)
+end
+
+function VRMod.headingOfNode(node)
+    local dx, _, dz = localDirectionToWorld(node, 0, 0, -1)
+    return VRMod.headingOf(dx, dz)
+end
+
+-- The game camera's heading direction (dx, dz): its forward direction, or its up vector when it
+-- looks straight up or down.
+function VRMod:getCameraHeadingDir(cam)
     local dx, _, dz = localDirectionToWorld(cam, 0, 0, -1)
     if math.abs(dx) + math.abs(dz) < 0.05 then
-        -- looking straight up or down: use the camera's up vector for the heading
         local ux, _, uz = localDirectionToWorld(cam, 0, 1, 0)
         local _, fy, _ = localDirectionToWorld(cam, 0, 0, -1)
         if fy < 0 then
@@ -386,6 +427,13 @@ function VRMod:getLevelAnchorForCamera(cam)
             dx, dz = -ux, -uz
         end
     end
+    return dx, dz
+end
+
+-- Anchor at the game camera's position with its heading only.
+function VRMod:getLevelAnchorForCamera(cam)
+    local x, y, z = getWorldTranslation(cam)
+    local dx, dz = self:getCameraHeadingDir(cam)
     return self:setWorldAnchor(x, y, z, dx, dz)
 end
 
@@ -406,9 +454,19 @@ function VRMod:getSeatAnchor(vcam)
         end
         local node = createTransformGroup("vrSeatNode")
         link(parent, node)
-        local tx, ty, tz = localToLocal(posNode, parent, 0, 0, 0)
-        local dx, _, dz = localDirectionToLocal(posNode, parent, 0, 0, 1)
-        setTranslation(node, tx, ty, tz)
+        -- Built lazily, so the camera's live pose may already include look rotation or zoom
+        -- translation; use the pose the game recorded at load for a stable seat.
+        if vcam.origTransX ~= nil then
+            setTranslation(node, vcam.origTransX, vcam.origTransY, vcam.origTransZ)
+        else
+            setTranslation(node, localToLocal(posNode, parent, 0, 0, 0))
+        end
+        if vcam.rotateNode == posNode and vcam.origRotX ~= nil then
+            setRotation(node, vcam.origRotX, vcam.origRotY, vcam.origRotZ)
+        else
+            setRotation(node, getRotation(posNode))
+        end
+        local dx, _, dz = localDirectionToLocal(node, parent, 0, 0, 1)
         if math.abs(dx) + math.abs(dz) > 0.0001 then
             setDirection(node, dx, 0, dz, 0, 1, 0)
         else
@@ -430,10 +488,10 @@ function VRMod:onVehicleCameraUpdated(vcam)
     self:applyEye(cam, function(eye, frame, second)
         if vcam.isInside then
             local file = vcam.vehicle ~= nil and vcam.vehicle.configFileName or "unknown"
-            return self:getSeatAnchor(vcam), "cab:" .. file
+            return self:getSeatAnchor(vcam), "cab:" .. file, nil, 2
         end
         if self:holdWorldAnchor(cam, eye, frame, second) then
-            return self.worldAnchor
+            return self.worldAnchor, nil, VRMod.headingOf(self:getCameraHeadingDir(cam))
         end
         return self:getLevelAnchorForCamera(cam)
     end)
@@ -452,16 +510,24 @@ function VRMod:onPlayerCameraUpdated(pc)
     end
     self:applyEye(cam, function(eye, frame, second)
         local offsetKey = cam == pc.firstPersonCamera and "foot" or nil
+        local body = cam == pc.firstPersonCamera and pc.pitchNode ~= nil and pc.yawNode ~= nil
         if self:holdWorldAnchor(cam, eye, frame, second) then
-            return self.worldAnchor, offsetKey
+            local liveYaw
+            if body then
+                local dx, _, dz = localDirectionToWorld(pc.yawNode, 0, 0, 1)
+                liveYaw = VRMod.headingOf(dx, dz)
+            else
+                liveYaw = VRMod.headingOf(self:getCameraHeadingDir(cam))
+            end
+            return self.worldAnchor, offsetKey, liveYaw, body and 1 or 3
         end
-        if cam == pc.firstPersonCamera and pc.pitchNode ~= nil and pc.yawNode ~= nil then
+        if body then
             -- body anchor: head position without view bobbing, heading from the body yaw
             local x, y, z = getWorldTranslation(pc.pitchNode)
             local dx, _, dz = localDirectionToWorld(pc.yawNode, 0, 0, 1)
-            return self:setWorldAnchor(x, y, z, dx, dz), offsetKey
+            return self:setWorldAnchor(x, y, z, dx, dz), offsetKey, nil, 1
         end
-        return self:getLevelAnchorForCamera(cam), offsetKey
+        return self:getLevelAnchorForCamera(cam), offsetKey, nil, 3
     end)
 end
 
@@ -539,13 +605,70 @@ function VRMod:showOffset(name, quiet)
         where, o[1], o[2], -o[3]), quiet)
 end
 
+function VRMod:registerOffsetActions(component, context)
+    if component.player == nil or not component.player.isOwner then
+        return
+    end
+    local inputBinding = g_inputBinding
+    context = context or inputBinding:getContextName()
+    local oldContext = inputBinding:getContextName()
+    if oldContext ~= context then
+        inputBinding:beginActionEventsModification(context)
+    end
+    for name, _ in pairs(VRMod.OFFSET_ACTIONS) do
+        if InputAction[name] ~= nil then
+            -- called every frame while held (down + always); there is no release event to miss
+            local _, eventId = inputBinding:registerActionEvent(InputAction[name], self, self.onOffsetAction,
+                false, true, true, true)
+            inputBinding:setActionEventTextVisibility(eventId, false)
+        end
+    end
+    if InputAction[VRMod.ACTION_OFFSET_RESET] ~= nil then
+        local _, eventId = inputBinding:registerActionEvent(InputAction[VRMod.ACTION_OFFSET_RESET], self,
+            self.onOffsetResetAction, false, true, false, true)
+        inputBinding:setActionEventTextVisibility(eventId, false)
+    end
+    if oldContext ~= context then
+        inputBinding:beginActionEventsModification(oldContext)
+    end
+end
+
+-- Called every frame while the key is held (the game dispatches input before the mission update);
+-- the offset moves in update. A key counts as released in the first frame without this call (key
+-- up, a menu, pause, a context change), so none can stay stuck down.
+function VRMod:onOffsetAction(actionName, inputValue)
+    if self.api ~= nil and VRMod.OFFSET_ACTIONS[actionName] ~= nil and (inputValue or 0) > 0 then
+        self.offsetHeld[actionName] = g_updateLoopIndex
+    end
+end
+
+function VRMod:onOffsetResetAction()
+    local name = self.activeOffsetKey
+    if self.api ~= nil and name ~= nil and self:isStereoAllowed() then
+        self.offsets[name] = nil
+        self:saveOffsets()
+        self:showOffset(name)
+    end
+end
+
 function VRMod:updateOffset(dt)
+    for action, frame in pairs(self.offsetHeld) do
+        if frame ~= g_updateLoopIndex then
+            self.offsetHeld[action] = nil
+        end
+    end
     if next(self.offsetHeld) == nil then
+        if self.offsetDirty then
+            self:saveOffsets()
+            if self.activeOffsetKey ~= nil then
+                self:showOffset(self.activeOffsetKey)
+            end
+        end
         return
     end
     local name = self.activeOffsetKey
     if name == nil or not self:isStereoAllowed() then
-        -- a menu opened (or an exterior camera): drop the keys so none stays stuck down
+        -- a menu opened (or an exterior camera): drop the keys
         self.offsetHeld = {}
         if self.offsetDirty then
             self:saveOffsets()
@@ -562,8 +685,8 @@ function VRMod:updateOffset(dt)
     end
     local step = VRMod.OFFSET_SPEED * dt / 1000
     local limit = VRMod.OFFSET_LIMIT
-    for sym, _ in pairs(self.offsetHeld) do
-        local axis = VRMod.OFFSET_KEYS[sym]
+    for action, _ in pairs(self.offsetHeld) do
+        local axis = VRMod.OFFSET_ACTIONS[action]
         o[axis[1]] = math.max(-limit, math.min(limit, o[axis[1]] + axis[2] * step))
     end
     self.offsetDirty = true
@@ -601,7 +724,8 @@ function VRMod:update(dt)
     self:updateOffset(dt)
 
     -- leaving stereo (menus, toggle): give the camera its normal projection back
-    if not self:isStereoAllowed() then
+    -- (also when the headset stops: the bridge no longer renders, so the game's projection must return)
+    if not self:isStereoAllowed() or not running then
         VRMod.crosshairDX, VRMod.crosshairDY = 0, 0
         for cam, s in pairs(self.cams) do
             if s.applied or s.projApplied then
@@ -643,27 +767,10 @@ function VRMod:keyEvent(unicode, sym, modifier, isDown)
     if self.api == nil then
         return
     end
-    if VRMod.OFFSET_KEYS[sym] ~= nil then
-        self.offsetHeld[sym] = isDown or nil
-        if next(self.offsetHeld) == nil and self.offsetDirty then
-            self:saveOffsets()
-            if self.activeOffsetKey ~= nil then
-                self:showOffset(self.activeOffsetKey)
-            end
-        end
-        return
-    end
     if not isDown then
         return
     end
-    if sym == VRMod.KEY_OFFSET_RESET then
-        local name = self.activeOffsetKey
-        if name ~= nil and self:isStereoAllowed() then
-            self.offsets[name] = nil
-            self:saveOffsets()
-            self:showOffset(name)
-        end
-    elseif sym == VRMod.KEY_RECENTER then
+    if sym == VRMod.KEY_RECENTER then
         self.api.recenter()
         self:showMessage("VR view recentred")
     elseif sym == VRMod.KEY_FRUSTUM and self.api.setSymmetric ~= nil then

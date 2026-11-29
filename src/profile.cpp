@@ -25,7 +25,8 @@ struct Slot {
 };
 
 std::mutex            g_mtx;
-bool                  g_ready = false;
+std::atomic<bool>     g_ready{false};  // read without g_mtx by Hook_ECL
+std::atomic<bool>     g_disabled{false};  // by Disable: never initialised again
 ID3D12Device*         g_device = nullptr;
 ID3D12CommandQueue*   g_queue = nullptr;
 ID3D12QueryHeap*      g_heap = nullptr;
@@ -141,12 +142,12 @@ void Process()
 
 } // namespace
 
-bool Enabled() { return g_config.profile; }
+bool Enabled() { return g_config.profile && !g_disabled; }
 
 void Init(ID3D12Device* device, ID3D12CommandQueue* queue)
 {
     std::lock_guard<std::mutex> lock(g_mtx);
-    if (!g_config.profile || g_ready) return;
+    if (!g_config.profile || g_disabled || g_ready) return;
     g_device = device;
     g_queue = queue;
     D3D12_QUERY_HEAP_DESC qd = {D3D12_QUERY_HEAP_TYPE_TIMESTAMP, kSlots * kKinds, 0};
@@ -181,6 +182,19 @@ void Init(ID3D12Device* device, ID3D12CommandQueue* queue)
                        "cpu_wait_headset_ms,gpu_frame_ms,gpu_vr_ms,gpu_start_marked\n");
     g_ready = true;
     Log("profiler: ready (timestamp frequency %llu Hz), writing fs25vr_profile.csv", g_freq);
+}
+
+// The objects stay bound to the queue Init was given (and may still be in use on it): they are
+// kept (leaked), only no more work is queued on them.
+void Disable()
+{
+    std::lock_guard<std::mutex> lock(g_mtx);
+    if (g_disabled) return;
+    g_disabled = true;
+    if (!g_ready) return;
+    g_ready = false;
+    if (g_csv) fclose(g_csv), g_csv = nullptr;
+    Log("profiler: off for the rest of the session (the game changed its D3D12 queue)");
 }
 
 void HookQueue(ID3D12CommandQueue* queue)

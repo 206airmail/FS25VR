@@ -28,11 +28,13 @@ resolution=""
 auto_resolution=0
 
 die() { echo "Error: $*" >&2; exit 1; }
+# an option's value must be present and must not be the next option
+need_value() { [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || die "$1 needs $3"; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --game-dir) game_dir="${2:-}"; shift 2 ;;
-        --resolution) resolution="${2:-}"; shift 2 ;;
+        --game-dir) need_value "$1" "${2-}" "a folder"; game_dir="$2"; shift 2 ;;
+        --resolution) need_value "$1" "${2-}" "WIDTHxHEIGHT"; resolution="$2"; shift 2 ;;
         --auto-resolution) auto_resolution=1; shift ;;
         --uninstall) uninstall=1; shift ;;
         -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
@@ -133,9 +135,31 @@ if [[ $uninstall -eq 1 ]]; then
         rm -f "$x64/$f"
     done
     rm -f "$zip"
+    # Put back only the settings the installer changed; the rest of game.xml may have been
+    # changed by the player since, and a whole-file restore would wipe that.
     if [[ -f "$backup" ]]; then
-        cp -f "$backup" "$game_xml" && rm -f "$backup"
-        echo "game.xml restored"
+        if [[ -f "$game_xml" ]]; then
+            # (each tag occurs once in game.xml; the installer edits them the same way)
+            restored=1
+            for tag in width height fullscreenMode vsync renderer; do
+                val="$(sed -nE "s|.*<$tag[^>]*>([^<]*)</$tag>.*|\1|p" "$backup" | head -n1)"
+                if [[ -n "$val" ]] && grep -q "<$tag[ >]" "$game_xml"; then
+                    sed -i -E "s|(<$tag[^>]*>)[^<]*</$tag>|\1$val</$tag>|" "$game_xml"
+                else
+                    restored=0
+                fi
+            done
+            if [[ $restored -eq 1 ]]; then
+                echo "game.xml: render size, window mode, vsync and renderer restored"
+                rm -f "$backup"
+            else
+                echo "game.xml: not every setting could be restored; backup kept at $backup"
+            fi
+        else
+            # no current game.xml (the player deleted it): the backup is the only copy left
+            mv "$backup" "$game_xml"
+            echo "game.xml: restored from the backup"
+        fi
     fi
     echo "fs25vr removed from $game_dir"
     echo "Remove the launch options in Steam as well (Properties > Launch options)."

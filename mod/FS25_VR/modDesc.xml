@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8" standalone="no" ?>
 <modDesc descVersion="95">
     <author>nick10180</author>
-    <version>0.1.10.0</version>
+    <version>0.1.11.0</version>
     <title>
         <en>VR (OpenXR, stereoscopic 6DOF)</en>
         <de>VR (OpenXR, stereoskopisch 6DOF)</de>
@@ -17,10 +17,75 @@ F6: projection centred / off-centre
 F7: ambient occlusion: game setting / force SAO
 F8: recentre the view
 F9: VR camera on/off
-F10: HUD on/off in VR (hidden by default)]]></en>
+F10: HUD on/off in VR (hidden by default)
+Right Alt + numpad 4/6, 8/2, 9/3: move your head position left/right, forward/back, up/down
+Right Alt + numpad 5: reset the head position
+(rebindable under Controls, category of this mod)]]></en>
     </description>
     <iconFilename>icon_vr.dds</iconFilename>
     <multiplayer supported="true" />
+    <actions>
+        <action name="FS25VR_HEAD_LEFT" axisType="HALF" />
+        <action name="FS25VR_HEAD_RIGHT" axisType="HALF" />
+        <action name="FS25VR_HEAD_FORWARD" axisType="HALF" />
+        <action name="FS25VR_HEAD_BACK" axisType="HALF" />
+        <action name="FS25VR_HEAD_UP" axisType="HALF" />
+        <action name="FS25VR_HEAD_DOWN" axisType="HALF" />
+        <action name="FS25VR_HEAD_RESET" axisType="HALF" />
+    </actions>
+    <inputBinding>
+        <actionBinding action="FS25VR_HEAD_LEFT">
+            <binding device="KB_MOUSE_DEFAULT" input="KEY_ralt KEY_KP_4" />
+        </actionBinding>
+        <actionBinding action="FS25VR_HEAD_RIGHT">
+            <binding device="KB_MOUSE_DEFAULT" input="KEY_ralt KEY_KP_6" />
+        </actionBinding>
+        <actionBinding action="FS25VR_HEAD_FORWARD">
+            <binding device="KB_MOUSE_DEFAULT" input="KEY_ralt KEY_KP_8" />
+        </actionBinding>
+        <actionBinding action="FS25VR_HEAD_BACK">
+            <binding device="KB_MOUSE_DEFAULT" input="KEY_ralt KEY_KP_2" />
+        </actionBinding>
+        <actionBinding action="FS25VR_HEAD_UP">
+            <binding device="KB_MOUSE_DEFAULT" input="KEY_ralt KEY_KP_9" />
+        </actionBinding>
+        <actionBinding action="FS25VR_HEAD_DOWN">
+            <binding device="KB_MOUSE_DEFAULT" input="KEY_ralt KEY_KP_3" />
+        </actionBinding>
+        <actionBinding action="FS25VR_HEAD_RESET">
+            <binding device="KB_MOUSE_DEFAULT" input="KEY_ralt KEY_KP_5" />
+        </actionBinding>
+    </inputBinding>
+    <l10n>
+        <text name="input_FS25VR_HEAD_LEFT">
+            <en>VR: head position left</en>
+            <de>VR: Kopfposition links</de>
+        </text>
+        <text name="input_FS25VR_HEAD_RIGHT">
+            <en>VR: head position right</en>
+            <de>VR: Kopfposition rechts</de>
+        </text>
+        <text name="input_FS25VR_HEAD_FORWARD">
+            <en>VR: head position forward</en>
+            <de>VR: Kopfposition vor</de>
+        </text>
+        <text name="input_FS25VR_HEAD_BACK">
+            <en>VR: head position back</en>
+            <de>VR: Kopfposition zurück</de>
+        </text>
+        <text name="input_FS25VR_HEAD_UP">
+            <en>VR: head position up</en>
+            <de>VR: Kopfposition hoch</de>
+        </text>
+        <text name="input_FS25VR_HEAD_DOWN">
+            <en>VR: head position down</en>
+            <de>VR: Kopfposition runter</de>
+        </text>
+        <text name="input_FS25VR_HEAD_RESET">
+            <en>VR: reset head position</en>
+            <de>VR: Kopfposition zurücksetzen</de>
+        </text>
+    </l10n>
     <extraSourceFiles>
         <sourceFile filename="scripts/VRMain.lua" />
     </extraSourceFiles>
