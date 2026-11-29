@@ -7,7 +7,8 @@ cbuffer C : register(b0)
 {
     float2 scale; float decode; float srcX;              // srcX: first source column (side-by-side halves)
     float2 cursorPos; float cursorUnit; float cursorOn;   // cursor tip in source pixels, size of one arrow unit
-    float hud; float3 pad;                                // 1: the engine's UI overlay (see ps)
+    float hud; float dstY; float maskCount; float pad;    // hud 1: the engine's UI overlay (see ps); dstY: first target row
+    float4 masks[12];                                     // hud: source rectangles left transparent (x0, y0, x1, y1)
 };
 Texture2D<float4> src : register(t0);
 
@@ -44,7 +45,13 @@ bool InArrow(float2 q)
 
 float4 ps(V i) : SV_Target
 {
-    float2 sp = i.pos.xy * scale;
+    float2 sp = (i.pos.xy - float2(0, dstY)) * scale;
+    if (hud > 0.5) {
+        // a part shown on its own panel: not on this copy (the pointer over it neither). Unrolled:
+        // root constants must not be indexed dynamically.
+        [unroll] for (int m = 0; m < 12; m++)
+            if (m < (int)maskCount && all(sp >= masks[m].xy) && all(sp < masks[m].zw)) return float4(0, 0, 0, 0);
+    }
     float4 c = src.Load(int3(sp + float2(srcX, 0), 0));
     if (hud > 0.5) {
         // The engine's overlay (read through its sRGB view, so linear) is composited as
@@ -93,6 +100,11 @@ bool IsSrgbFormat(DXGI_FORMAT f)
 using PFN_D3DCompile = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR,
                                         LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
 
+// the cbuffer: 12 values, then the HUD mask rectangles (60 of the root signature's 64 DWORDs)
+constexpr UINT kConsts = 12 + 4 * kHudMaskSlots;
+// descriptor ring: a HUD copy records two blits, so up to twice as many as command lists in flight
+constexpr UINT kSrvSlots = 32;
+
 static ID3DBlob* Compile(PFN_D3DCompile compile, const char* entry, const char* target)
 {
     ID3DBlob* code = nullptr;
@@ -129,7 +141,7 @@ bool Blitter::Init(ID3D12Device* device, DXGI_FORMAT dstFormat)
     range.NumDescriptors = 1;
     D3D12_ROOT_PARAMETER params[2] = {};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[0].Constants.Num32BitValues = 12;
+    params[0].Constants.Num32BitValues = kConsts;
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[1].DescriptorTable.NumDescriptorRanges = 1;
@@ -175,7 +187,7 @@ bool Blitter::Init(ID3D12Device* device, DXGI_FORMAT dstFormat)
 
     D3D12_DESCRIPTOR_HEAP_DESC hd = {};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = 16;
+    hd.NumDescriptors = kSrvSlots;
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&m_srvHeap)))) {
         Log("blit: CreateDescriptorHeap failed");
@@ -195,10 +207,10 @@ void Blitter::Shutdown()
 
 void Blitter::Record(ID3D12GraphicsCommandList* cl, ID3D12Resource* src, DXGI_FORMAT srcFormat,
                      D3D12_CPU_DESCRIPTOR_HANDLE rtv, UINT dstW, UINT dstH, const CursorDraw* cursor, UINT srcX,
-                     UINT srcW, bool hud)
+                     UINT srcW, bool hud, UINT dstY, const HudMask* mask)
 {
-    // Ring of 16 descriptors; at most a few blits are in flight at once.
-    UINT slot = m_srvNext++ % 16;
+    // Ring of descriptors; at most a few blits are in flight at once.
+    UINT slot = m_srvNext++ % kSrvSlots;
     D3D12_CPU_DESCRIPTOR_HANDLE cpu = m_srvHeap->GetCPUDescriptorHandleForHeapStart();
     D3D12_GPU_DESCRIPTOR_HANDLE gpu = m_srvHeap->GetGPUDescriptorHandleForHeapStart();
     cpu.ptr += (SIZE_T)slot * m_srvInc;
@@ -213,22 +225,28 @@ void Blitter::Record(ID3D12GraphicsCommandList* cl, ID3D12Resource* src, DXGI_FO
 
     D3D12_RESOURCE_DESC srcDesc = src->GetDesc();
     if (srcW == 0 || srcX + srcW > (UINT)srcDesc.Width) srcX = 0, srcW = (UINT)srcDesc.Width;
-    float consts[12] = {(float)srcW / (float)dstW, (float)srcDesc.Height / (float)dstH,
-                        m_decodeSrgb ? 1.0f : 0.0f, (float)srcX, 0, 0, 1, 0, hud ? 1.0f : 0.0f, 0, 0, 0};
+    float consts[kConsts] = {(float)srcW / (float)dstW, (float)srcDesc.Height / (float)dstH,
+                             m_decodeSrgb ? 1.0f : 0.0f, (float)srcX, 0, 0, 1, 0, hud ? 1.0f : 0.0f, (float)dstY, 0, 0};
     if (cursor && cursor->visible) {
         consts[4] = cursor->x;
         consts[5] = cursor->y;
         consts[6] = cursor->unit;
         consts[7] = 1.0f;
     }
+    if (hud && mask) {
+        const int n = mask->count < 0 ? 0 : mask->count > kHudMaskSlots ? kHudMaskSlots : mask->count;
+        consts[10] = (float)n;
+        for (int m = 0; m < n; m++)
+            for (int k = 0; k < 4; k++) consts[12 + m * 4 + k] = mask->rect[m][k];
+    }
 
     cl->SetGraphicsRootSignature(m_root);
     cl->SetPipelineState(m_pso);
     cl->SetDescriptorHeaps(1, &m_srvHeap);
-    cl->SetGraphicsRoot32BitConstants(0, 12, consts, 0);
+    cl->SetGraphicsRoot32BitConstants(0, kConsts, consts, 0);
     cl->SetGraphicsRootDescriptorTable(1, gpu);
-    D3D12_VIEWPORT vp = {0, 0, (float)dstW, (float)dstH, 0, 1};
-    D3D12_RECT sc = {0, 0, (LONG)dstW, (LONG)dstH};
+    D3D12_VIEWPORT vp = {0, (float)dstY, (float)dstW, (float)dstH, 0, 1};
+    D3D12_RECT sc = {0, (LONG)dstY, (LONG)dstW, (LONG)(dstY + dstH)};
     cl->RSSetViewports(1, &vp);
     cl->RSSetScissorRects(1, &sc);
     cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
