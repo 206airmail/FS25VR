@@ -5,8 +5,11 @@
 // submits this frame, with the same poses and sizes; the topmost panel hit wins (layers composite in
 // submit order). The hit's spot in the game window moves the OS cursor there (the bridge draws the
 // cursor into the panel images, so it shows where the ray hits) and the trigger clicks there.
-// Rendering: a projection layer of its own (both eyes, located at the frame's display time), drawn
-// on the compositor queue: a short bar at the grip, the ray and a dot where it hits.
+// Rendering: both eyes (located at the frame's display time) into one image of its own, drawn on
+// the compositor queue: a shaded controller mesh at the grip (depth tested), the ray and a cursor
+// where it hits (on top). Submitted last, as one quad layer per eye that shows exactly that eye's
+// projection (pointerLayer=1: composited like the panels, so it stays over them on runtimes that
+// put quad layers above extra projection layers), or as a projection layer (pointerLayer=0).
 
 #include "controllers.h"
 #include "config.h"
@@ -155,7 +158,12 @@ DWORD g_owner = 0;                     // the thread that runs Sync (the composi
 struct Gpu {
     ID3D12Device*              device = nullptr;
     ID3D12RootSignature*       root = nullptr;
-    ID3D12PipelineState*       pso = nullptr;
+    ID3D12PipelineState*       pso = nullptr;      // 2D shapes, no depth test
+    ID3D12PipelineState*       rayPso = nullptr;   // rays and cursors: depth tested (LESS_EQUAL), no depth writes
+    ID3D12PipelineState*       meshPso = nullptr;  // the controller mesh (lit, depth tested)
+    ID3D12Resource*            mesh = nullptr;     // its vertices (upload heap, written once)
+    D3D12_VERTEX_BUFFER_VIEW   meshView = {};
+    UINT                       meshCount = 0;
     ID3D12CommandAllocator*    alloc[3] = {};
     UINT64                     allocFence[3] = {};
     int                        allocIndex = 0;
@@ -172,9 +180,12 @@ struct Gpu {
     std::vector<ID3D12Resource*> images;
     ID3D12DescriptorHeap*      rtvHeap = nullptr;
     UINT                       rtvInc = 0;
+    ID3D12Resource*            depth = nullptr;    // the swapchain image's size (both eyes)
+    ID3D12DescriptorHeap*      dsvHeap = nullptr;
     bool                       waitPending = false;  // acquired, wait timed out: wait on it again
     bool                       acquired = false;     // acquired and waited on: release this frame
     uint32_t                   index = 0;
+    XrCompositionLayerQuad           quad[2] = {{XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}};
     XrCompositionLayerProjection     layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     XrCompositionLayerProjectionView pv[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
                                               {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
@@ -463,9 +474,16 @@ V vs(uint id : SV_VertexID)
     o.uv = float2(id & 1, id >> 1);
     return o;
 }
-// prm.x: 0 = a bar (u across, v along it; prm.y fades it out along v), 1 = a disc
+// prm.x: 0 = a bar (u across, v along it; prm.y fades it out along v), 1 = a disc, 2 = the cursor
+// (a disc of col with a dark rim, readable on bright and dark windows alike)
 float4 ps(V i) : SV_Target
 {
+    if (prm.x > 1.5) {
+        float r = length(i.uv * 2 - 1), aa = max(fwidth(r), 1e-4);
+        float outer = saturate((1 - r) / aa), core = saturate((0.62 - r) / aa);
+        float a = outer * lerp(0.6, 1, core) * col.a;
+        return float4(col.rgb * core * col.a, a);
+    }
     float d = prm.x > 0.5 ? length(i.uv * 2 - 1) : abs(i.uv.x * 2 - 1);
     float a = saturate((1 - d) / max(fwidth(d), 1e-4));
     if (prm.x < 0.5) a *= lerp(1, 1 - i.uv.y, prm.y);
@@ -474,21 +492,129 @@ float4 ps(V i) : SV_Target
 }
 )";
 
+// The controller mesh. r0..r2: the rows of grip space -> eye view (rotation | translation); proj:
+// 2/(R-L), (R+L)/(R-L), 2/(U-D), (U+D)/(U-D) (the tangents of the eye's fov); light.xyz: towards the
+// light (eye view), light.w: the near plane. Opaque.
+const char* kMeshShader = R"(
+cbuffer C : register(b0) { float4 r0; float4 r1; float4 r2; float4 proj; float4 tint; float4 light; };
+struct VI { float3 pos : POSITION; float3 nrm : NORMAL; float3 col : COLOR; };
+struct VO { float4 pos : SV_Position; float3 nrm : NORMAL; float3 col : COLOR; float3 v : TEXCOORD0; };
+VO vs(VI i)
+{
+    VO o;
+    float4 p = float4(i.pos, 1);
+    float3 v = float3(dot(r0, p), dot(r1, p), dot(r2, p));
+    o.pos = float4(proj.x * v.x + proj.y * v.z, proj.z * v.y + proj.w * v.z, -v.z - light.w, -v.z);
+    o.nrm = float3(dot(r0.xyz, i.nrm), dot(r1.xyz, i.nrm), dot(r2.xyz, i.nrm));
+    o.col = i.col * tint.rgb;
+    o.v = v;
+    return o;
+}
+float4 ps(VO i) : SV_Target
+{
+    float3 n = normalize(i.nrm), e = normalize(-i.v), l = light.xyz;
+    float diff = saturate(dot(n, l));
+    float spec = pow(saturate(dot(n, normalize(l + e))), 24) * 0.3;
+    float rim = pow(1 - saturate(dot(n, e)), 3) * 0.2;
+    return float4(i.col * (0.3 + 0.7 * diff) + spec + rim, 1);
+}
+)";
+
 struct DrawConsts {
     float p[4][4];
     float col[4];
     float prm[4];
 };
+struct MeshConsts {
+    float row[3][4];
+    float proj[4];
+    float tint[4];
+    float light[4];
+};
+static_assert(sizeof(MeshConsts) == sizeof(DrawConsts), "the two shaders share one root signature");
 constexpr UINT kConsts = sizeof(DrawConsts) / 4;
+
+// The controller: a low-poly model in grip space (OpenXR grip: z along the tube the closed fingers
+// make, -z towards the thumb), symmetric in x so it serves both hands. A tapered handle, a head
+// with a dark face and a thumbstick, and a tracking ring around the head.
+struct MeshVertex { float p[3], n[3], c[3]; };
+
+std::vector<MeshVertex> BuildControllerMesh()
+{
+    std::vector<MeshVertex> m;
+    auto vert = [&](XrVector3f p, XrVector3f n, const float c[3]) {
+        m.push_back({{p.x, p.y, p.z}, {n.x, n.y, n.z}, {c[0], c[1], c[2]}});
+    };
+    // a frustum around the z axis from (z0, radius r0) to (z1, r1), centre (cx, cy); caps optional
+    constexpr int kSides = 20;
+    auto frustum = [&](float cx, float cy, float z0, float r0, float z1, float r1, const float c[3], bool cap0, bool cap1) {
+        float nr = z1 - z0, nz = -(r1 - r0);
+        if (nr < 0) nr = -nr, nz = -nz;
+        const float nl = sqrtf(nr * nr + nz * nz);
+        nr /= nl, nz /= nl;
+        for (int i = 0; i < kSides; i++) {
+            const float a0 = 2 * kPi * i / kSides, a1 = 2 * kPi * (i + 1) / kSides;
+            const float c0 = cosf(a0), s0 = sinf(a0), c1 = cosf(a1), s1 = sinf(a1);
+            const XrVector3f p00{cx + r0 * c0, cy + r0 * s0, z0}, p01{cx + r0 * c1, cy + r0 * s1, z0},
+                p10{cx + r1 * c0, cy + r1 * s0, z1}, p11{cx + r1 * c1, cy + r1 * s1, z1};
+            const XrVector3f n0{nr * c0, nr * s0, nz}, n1{nr * c1, nr * s1, nz};
+            vert(p00, n0, c), vert(p10, n0, c), vert(p11, n1, c);
+            vert(p00, n0, c), vert(p11, n1, c), vert(p01, n1, c);
+            if (cap0) {
+                const XrVector3f n{0, 0, z0 > z1 ? 1.0f : -1.0f};
+                vert({cx, cy, z0}, n, c), vert(p00, n, c), vert(p01, n, c);
+            }
+            if (cap1) {
+                const XrVector3f n{0, 0, z1 > z0 ? 1.0f : -1.0f};
+                vert({cx, cy, z1}, n, c), vert(p10, n, c), vert(p11, n, c);
+            }
+        }
+    };
+    // the swapchain is sRGB, so these are linear values (the grey they are meant to look, ^2.2)
+    const float body[3] = {0.1483f, 0.1643f, 0.1989f}, face[3] = {0.0177f, 0.0203f, 0.0259f}, stick[3] = {0.0039f, 0.0039f, 0.0050f},
+                ring[3] = {0.4854f, 0.5310f, 0.6121f};
+    // handle (bottom +z) flaring into the head (top -z)
+    frustum(0, 0, 0.062f, 0.013f, 0.052f, 0.017f, body, true, false);
+    frustum(0, 0, 0.052f, 0.017f, -0.008f, 0.019f, body, false, false);
+    frustum(0, 0, -0.008f, 0.019f, -0.026f, 0.025f, body, false, false);
+    frustum(0, 0, -0.026f, 0.025f, -0.038f, 0.030f, body, false, false);
+    frustum(0, 0, -0.038f, 0.030f, -0.044f, 0.027f, body, false, false);
+    frustum(0, 0, -0.044f, 0.027f, -0.0445f, 0.027f, face, false, true);
+    // thumbstick: a post and a cap
+    frustum(0, 0.006f, -0.0445f, 0.0045f, -0.052f, 0.0045f, stick, false, false);
+    frustum(0, 0.006f, -0.052f, 0.0085f, -0.057f, 0.0080f, stick, true, true);
+    // tracking ring: a torus around the head, tilted 25 degrees about x
+    constexpr int kAround = 28, kTube = 8;
+    constexpr float kR = 0.047f, kr = 0.0055f, kTilt = 25.0f * kDeg;
+    const float ct = cosf(kTilt), st = sinf(kTilt);
+    auto tor = [&](int iu, int iv, XrVector3f& p, XrVector3f& n) {
+        const float u = 2 * kPi * iu / kAround, v = 2 * kPi * iv / kTube;
+        n = {cosf(v) * cosf(u), cosf(v) * sinf(u), sinf(v)};
+        p = {(kR + kr * cosf(v)) * cosf(u), (kR + kr * cosf(v)) * sinf(u), kr * sinf(v)};
+        auto tilt = [&](XrVector3f a) { return XrVector3f{a.x, a.y * ct - a.z * st, a.y * st + a.z * ct}; };
+        p = tilt(p);
+        n = tilt(n);
+        p.y -= 0.004f;
+        p.z -= 0.034f;
+    };
+    for (int iu = 0; iu < kAround; iu++)
+        for (int iv = 0; iv < kTube; iv++) {
+            XrVector3f p[4], n[4];
+            tor(iu, iv, p[0], n[0]), tor(iu + 1, iv, p[1], n[1]), tor(iu, iv + 1, p[2], n[2]), tor(iu + 1, iv + 1, p[3], n[3]);
+            vert(p[0], n[0], ring), vert(p[1], n[1], ring), vert(p[3], n[3], ring);
+            vert(p[0], n[0], ring), vert(p[3], n[3], ring), vert(p[2], n[2], ring);
+        }
+    return m;
+}
 
 using PFN_D3DCompile = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR,
                                         LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
 
-ID3DBlob* Compile(PFN_D3DCompile compile, const char* entry, const char* target)
+ID3DBlob* Compile(PFN_D3DCompile compile, const char* src, const char* entry, const char* target)
 {
     ID3DBlob* code = nullptr;
     ID3DBlob* err = nullptr;
-    HRESULT hr = compile(kShader, strlen(kShader), "fs25vr_pointer", nullptr, nullptr, entry, target,
+    HRESULT hr = compile(src, strlen(src), "fs25vr_pointer", nullptr, nullptr, entry, target,
                          D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
     if (FAILED(hr)) Log("controllers: shader %s failed: %s", entry, err ? (const char*)err->GetBufferPointer() : "?");
     if (err) err->Release();
@@ -507,6 +633,11 @@ void DropGpuObjects()
     drop(G.list);
     drop(G.fence);
     drop(G.pso);
+    drop(G.rayPso);
+    drop(G.meshPso);
+    drop(G.mesh);
+    G.meshView = {};
+    G.meshCount = 0;
     drop(G.root);
     G.fenceValue = 0;
     G.ready = false;
@@ -540,9 +671,12 @@ bool InitGpu(ID3D12Device* device, DXGI_FORMAT format)
         Log("controllers: d3dcompiler_47.dll not available; controllers not drawn");
         return false;
     }
-    ID3DBlob* vs = Compile(compile, "vs", "vs_5_0");
-    ID3DBlob* ps = Compile(compile, "ps", "ps_5_0");
-    bool ok = vs && ps;
+    ID3DBlob* vs = Compile(compile, kShader, "vs", "vs_5_0");
+    ID3DBlob* ps = Compile(compile, kShader, "ps", "ps_5_0");
+    ID3DBlob* mvs = Compile(compile, kMeshShader, "vs", "vs_5_0");
+    ID3DBlob* mps = Compile(compile, kMeshShader, "ps", "ps_5_0");
+    bool meshOk = false;
+    bool ok = vs && ps;  // the mesh is optional: a failure there leaves the rays and cursors
     D3D12_ROOT_PARAMETER param = {};
     param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     param.Constants.Num32BitValues = kConsts;
@@ -550,6 +684,7 @@ bool InitGpu(ID3D12Device* device, DXGI_FORMAT format)
     D3D12_ROOT_SIGNATURE_DESC rsd = {};
     rsd.NumParameters = 1;
     rsd.pParameters = &param;
+    rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;  // (the mesh's vertices)
     ID3DBlob* rs = nullptr;
     ID3DBlob* rsErr = nullptr;
     ok = ok && SUCCEEDED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rs, &rsErr)) &&
@@ -578,11 +713,75 @@ bool InitGpu(ID3D12Device* device, DXGI_FORMAT format)
         pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         pd.NumRenderTargets = 1;
         pd.RTVFormats[0] = format;
+        pd.DSVFormat = DXGI_FORMAT_D32_FLOAT;  // matches the D32 buffer that is bound
         pd.SampleDesc.Count = 1;
+        // stencil is off, but keep its ops valid
+        pd.DepthStencilState.DepthEnable = FALSE;
+        pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        pd.DepthStencilState.StencilReadMask = pd.DepthStencilState.StencilWriteMask = 0xff;
+        for (D3D12_DEPTH_STENCILOP_DESC* so : {&pd.DepthStencilState.FrontFace, &pd.DepthStencilState.BackFace}) {
+            so->StencilFailOp = so->StencilDepthFailOp = so->StencilPassOp = D3D12_STENCIL_OP_KEEP;
+            so->StencilFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        }
         ok = SUCCEEDED(device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&G.pso)));
+        // rays and cursors: tested against the mesh's depth, never written
+        pd.DepthStencilState.DepthEnable = TRUE;
+        pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        ok = ok && SUCCEEDED(device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&G.rayPso)));
+        // the mesh: opaque, depth tested, its vertices from a buffer
+        if (mvs && mps) {
+        static const D3D12_INPUT_ELEMENT_DESC il[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"COLOR", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        };
+        pd.VS = {mvs->GetBufferPointer(), mvs->GetBufferSize()};
+        pd.PS = {mps->GetBufferPointer(), mps->GetBufferSize()};
+        pd.InputLayout = {il, (UINT)std::size(il)};
+        b.BlendEnable = FALSE;
+        pd.DepthStencilState.DepthEnable = TRUE;
+        pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+        meshOk = SUCCEEDED(device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&G.meshPso)));
+        }
     }
-    if (vs) vs->Release();
-    if (ps) ps->Release();
+    if (ok && meshOk) {
+        const std::vector<MeshVertex> mesh = BuildControllerMesh();
+        const UINT bytes = (UINT)(mesh.size() * sizeof(MeshVertex));
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC rd = {};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = bytes;
+        rd.Height = 1;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        void* p = nullptr;
+        const D3D12_RANGE none = {0, 0};
+        meshOk = SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                                           nullptr, IID_PPV_ARGS(&G.mesh))) &&
+                 SUCCEEDED(G.mesh->Map(0, &none, &p));
+        if (meshOk) {
+            memcpy(p, mesh.data(), bytes);
+            G.mesh->Unmap(0, nullptr);
+            G.meshView = {G.mesh->GetGPUVirtualAddress(), bytes, (UINT)sizeof(MeshVertex)};
+            G.meshCount = (UINT)mesh.size();
+        }
+    }
+    if (ok && !G.meshCount) {
+        Log("controllers: the controller mesh could not be made; rays and cursors only");
+        if (G.meshPso) G.meshPso->Release();
+        G.meshPso = nullptr;
+        if (G.mesh) G.mesh->Release();
+        G.mesh = nullptr;
+        G.meshView = {};
+    }
+    for (ID3DBlob* blob : {vs, ps, mvs, mps})
+        if (blob) blob->Release();
     for (auto& a : G.alloc)
         ok = ok && SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a)));
     ok = ok && SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, G.alloc[0], nullptr,
@@ -609,6 +808,10 @@ void DestroyChain()
     G.images.clear();
     if (G.rtvHeap) G.rtvHeap->Release();
     G.rtvHeap = nullptr;
+    if (G.depth) G.depth->Release();
+    G.depth = nullptr;
+    if (G.dsvHeap) G.dsvHeap->Release();
+    G.dsvHeap = nullptr;
     G.waitPending = G.acquired = false;
     G.chainFailed = false;
 }
@@ -638,12 +841,50 @@ bool EnsureChain(XrSession session, DXGI_FORMAT format, uint32_t recW, uint32_t 
     D3D12_DESCRIPTOR_HEAP_DESC hd = {};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
     hd.NumDescriptors = n;
-    if (XR_FAILED(r) || !n || FAILED(G.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&G.rtvHeap)))) {
-        Log("controllers: pointer swapchain %ux%u could not be made (%d); controllers not drawn", G.w * 2, G.h, (int)r);
+    // the mesh's depth buffer, the image's size (cleared each frame; only the compositor queue uses it)
+    D3D12_DESCRIPTOR_HEAP_DESC dh = {};
+    dh.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+    dh.NumDescriptors = 1;
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC dd = {};
+    dd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    dd.Width = G.w * 2;
+    dd.Height = G.h;
+    dd.DepthOrArraySize = 1;
+    dd.MipLevels = 1;
+    dd.Format = DXGI_FORMAT_D32_FLOAT;
+    dd.SampleDesc.Count = 1;
+    dd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+    D3D12_CLEAR_VALUE cv = {};
+    cv.Format = DXGI_FORMAT_D32_FLOAT;
+    cv.DepthStencil.Depth = 1.0f;
+    HRESULT dhr = S_OK;
+    if (XR_SUCCEEDED(r) && n) {
+        dhr = G.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&G.rtvHeap));
+        if (SUCCEEDED(dhr)) dhr = G.device->CreateDescriptorHeap(&dh, IID_PPV_ARGS(&G.dsvHeap));
+        if (SUCCEEDED(dhr))
+            dhr = G.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &dd, D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv,
+                                                    IID_PPV_ARGS(&G.depth));
+    }
+    if (XR_FAILED(r) || !n || FAILED(dhr)) {
+        if (XR_FAILED(r) || !n)
+            Log("controllers: pointer swapchain %ux%u could not be made (%d); controllers not drawn", G.w * 2, G.h, (int)r);
+        else
+            Log("controllers: pointer depth buffer/heaps %ux%u could not be made (hr 0x%08x); controllers not drawn", G.w * 2,
+                G.h, (unsigned)dhr);
         if (G.chain) xrDestroySwapchain(G.chain);
         G.chain = XR_NULL_HANDLE;
+        auto drop = [](auto*& p) {
+            if (p) p->Release();
+            p = nullptr;
+        };
+        drop(G.rtvHeap);
+        drop(G.dsvHeap);
+        drop(G.depth);
         return false;
     }
+    G.device->CreateDepthStencilView(G.depth, nullptr, G.dsvHeap->GetCPUDescriptorHandleForHeapStart());
     G.rtvInc = G.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     for (uint32_t i = 0; i < n; i++) {
         G.images.push_back(imgs[i].texture);
@@ -869,8 +1110,14 @@ void OnProfileChanged(XrSession session)
 }
 
 // (only with room for the eyes, the HUD's centre panel and a part panel besides; OpenXR
-// guarantees 16 layers)
-int LayersReserved(uint32_t maxLayers) { return g_config.controllers && g_config.showControllers && maxLayers >= 4 ? 1 : 0; }
+// guarantees 16 layers). pointerLayer=1: a quad per eye, so two (one, a projection layer, if only
+// that fits).
+static int g_reserved = 0;  // what LayersReserved last said: the quad branch of Render only runs when it was 2
+int LayersReserved(uint32_t maxLayers)
+{
+    if (!g_config.controllers || !g_config.showControllers || maxLayers < 4) return g_reserved = 0;
+    return g_reserved = (g_config.pointerLayer == 1 && maxLayers >= 5 ? 2 : 1);
+}
 
 void Sync(XrSession session, XrSpace local, XrSpace view, XrTime t)
 {
@@ -1133,25 +1380,27 @@ void Acquire(ID3D12Device* device, XrSession session, DXGI_FORMAT format, uint32
     G.acquired = G.index < G.images.size();
 }
 
-XrCompositionLayerBaseHeader* Render(ID3D12CommandQueue* queue, XrSpace local)
+uint32_t Render(ID3D12CommandQueue* queue, XrSpace local, XrCompositionLayerBaseHeader** out, uint32_t room)
 {
 #ifndef NDEBUG
     assert(g_owner == GetCurrentThreadId());
 #endif
-    if (!G.acquired || !queue || !AnythingToDraw()) return nullptr;
+    if (!G.acquired || !queue || !out || room == 0 || !AnythingToDraw()) return 0;
     const int a = G.allocIndex;
-    if (G.fence->GetCompletedValue() < G.allocFence[a]) return nullptr;  // (normally long done)
+    if (G.fence->GetCompletedValue() < G.allocFence[a]) return 0;  // (normally long done)
     G.allocIndex = (a + 1) % 3;
-    if (FAILED(G.alloc[a]->Reset()) || FAILED(G.list->Reset(G.alloc[a], G.pso))) return nullptr;
+    if (FAILED(G.alloc[a]->Reset()) || FAILED(G.list->Reset(G.alloc[a], G.pso))) return 0;
     ID3D12GraphicsCommandList* cl = G.list;
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = G.rtvHeap->GetCPUDescriptorHandleForHeapStart();
     rtv.ptr += (SIZE_T)G.index * G.rtvInc;
+    const D3D12_CPU_DESCRIPTOR_HANDLE dsv = G.dsvHeap->GetCPUDescriptorHandleForHeapStart();
     const float clear[4] = {0, 0, 0, 0};
     cl->ClearRenderTargetView(rtv, clear, 0, nullptr);
-    cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    cl->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+    cl->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
     cl->SetGraphicsRootSignature(G.root);
-    cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     constexpr float kNear = 0.02f;
+    const XrVector3f eyeMid = Mul(Add(I.views[0].pose.position, I.views[1].pose.position), 0.5f);  // one light for both eyes
     for (int e = 0; e < 2; e++) {
         D3D12_VIEWPORT vp = {(float)(e * G.w), 0, (float)G.w, (float)G.h, 0, 1};
         D3D12_RECT sc = {(LONG)(e * G.w), 0, (LONG)((e + 1) * G.w), (LONG)G.h};
@@ -1189,39 +1438,84 @@ XrCompositionLayerBaseHeader* Render(ID3D12CommandQueue* queue, XrSpace local)
                                      Add(vb, Mul(side, wb))};
             draw(c, col, 0, fade);
         };
-        // a disc facing the eye
-        auto dot = [&](XrVector3f p0, float radius, const float col[4]) {
+        // a disc facing the eye (kind 1: plain, 2: the cursor), at least minPx pixels in radius
+        auto dot = [&](XrVector3f p0, float radius, float minPx, const float col[4], float kind) {
             const XrVector3f v = PoseApply(inv, p0);
             if (v.z > -kNear) return;
-            const float r = std::max(radius, -v.z * px * 2.5f);
+            const float r = std::max(radius, -v.z * px * minPx);
             const XrVector3f c[4] = {{v.x - r, v.y + r, v.z}, {v.x + r, v.y + r, v.z}, {v.x - r, v.y - r, v.z},
                                      {v.x + r, v.y - r, v.z}};
-            draw(c, col, 1, 0);
+            draw(c, col, kind, 0);
         };
+        // the controllers first (depth tested against each other), lit from above and the eye's side
+        if (G.meshCount) {
+            cl->SetPipelineState(G.meshPso);
+            cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            cl->IASetVertexBuffers(0, 1, &G.meshView);
+            for (const Hand& hd : I.hand) {
+                if (!hd.gripValid) continue;
+                const XrQuaternionf q = QMul(inv.orientation, hd.grip.orientation);
+                const XrVector3f t = PoseApply(inv, hd.grip.position);
+                if (t.z > 0.2f) continue;  // well behind the eye
+                const XrVector3f ax = QRot(q, {1, 0, 0}), ay = QRot(q, {0, 1, 0}), az = QRot(q, {0, 0, 1});
+                MeshConsts k{};
+                const float rows[3][4] = {{ax.x, ay.x, az.x, t.x}, {ax.y, ay.y, az.y, t.y}, {ax.z, ay.z, az.z, t.z}};
+                std::copy(&rows[0][0], &rows[0][0] + 12, &k.row[0][0]);
+                k.proj[0] = 2 / (R - L), k.proj[1] = (R + L) / (R - L), k.proj[2] = 2 / (U - D), k.proj[3] = (U + D) / (U - D);
+                k.tint[0] = k.tint[1] = k.tint[2] = k.tint[3] = 1;
+                XrVector3f toEye = Sub(eyeMid, hd.grip.position);
+                const float te = Len(toEye);
+                toEye = te > 1e-4f ? Mul(toEye, 1.0f / te) : XrVector3f{0, 0, 1};
+                XrVector3f l = Add(XrVector3f{0, 0.75f, 0}, Mul(toEye, 0.65f));
+                l = QRot(inv.orientation, Mul(l, 1.0f / std::max(Len(l), 1e-4f)));
+                k.light[0] = l.x, k.light[1] = l.y, k.light[2] = l.z, k.light[3] = kNear;
+                cl->SetGraphicsRoot32BitConstants(0, kConsts, &k, 0);
+                cl->DrawInstanced(G.meshCount, 1, 0, 0);
+            }
+        }
+        // then the rays and cursors over them. The ray ends at the hit (nothing beyond it), the
+        // cursor sits on that point.
+        cl->SetPipelineState(G.rayPso);
+        cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         for (int h = 0; h < 2; h++) {
             const Hand& hd = I.hand[h];
             const bool active = h == I.active || I.grabHand == h;
-            if (hd.gripValid) {
-                // the controller: a short bar through the grip, along the hand
-                const float body[4] = {0.78f, 0.82f, 0.88f, 0.9f};
-                const XrVector3f z = QRot(hd.grip.orientation, {0, 0, 1});
-                bar(Add(hd.grip.position, Mul(z, 0.07f)), Sub(hd.grip.position, Mul(z, 0.05f)), 0.028f, body, 0);
-            }
             if (!hd.aimValid) continue;
             const float ray[4] = {0.35f, 0.78f, 1.0f, active ? 0.85f : 0.35f};
             bar(hd.aim.position, hd.end, 0.003f, ray, hd.endHit ? 0.0f : 1.0f);
             if (hd.endHit) {
-                const float spot[4] = {1.0f, 1.0f, 1.0f, active ? 0.95f : 0.5f};
-                dot(hd.end, 0.006f, spot);
+                const float spot[4] = {1.0f, 1.0f, 1.0f, active ? 1.0f : 0.55f};
+                dot(hd.end, 0.007f, 4.0f, spot, 2);
             }
         }
     }
-    if (FAILED(cl->Close())) return nullptr;
+    if (FAILED(cl->Close())) return 0;
     ID3D12CommandList* lists[] = {cl};
     queue->ExecuteCommandLists(1, lists);
     G.allocFence[a] = ++G.fenceValue;
     queue->Signal(G.fence, G.allocFence[a]);
 
+    if (g_config.pointerLayer == 1 && g_reserved == 2 && room >= 2) {
+        // one quad per eye, seen only by that eye: the plane 1 m ahead of the eye that its fov
+        // spans, so the quad shows exactly what a projection view with that pose and fov would
+        for (int e = 0; e < 2; e++) {
+            const XrFovf& f = I.views[e].fov;
+            const float L = tanf(f.angleLeft), R = tanf(f.angleRight), U = tanf(f.angleUp), D = tanf(f.angleDown);
+            const XrPosef& ep = I.views[e].pose;
+            XrCompositionLayerQuad& q = G.quad[e];
+            q = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+            q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+            q.space = local;
+            q.eyeVisibility = e == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
+            q.subImage.swapchain = G.chain;
+            q.subImage.imageRect = {{(int32_t)(e * G.w), 0}, {(int32_t)G.w, (int32_t)G.h}};
+            q.pose.orientation = ep.orientation;
+            q.pose.position = PoseApply(ep, {(L + R) * 0.5f, (U + D) * 0.5f, -1.0f});
+            q.size = {R - L, U - D};
+            out[e] = (XrCompositionLayerBaseHeader*)&q;
+        }
+        return 2;
+    }
     for (int e = 0; e < 2; e++) {
         G.pv[e] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
         G.pv[e].pose = I.views[e].pose;
@@ -1234,7 +1528,8 @@ XrCompositionLayerBaseHeader* Render(ID3D12CommandQueue* queue, XrSpace local)
     G.layer.space = local;
     G.layer.viewCount = 2;
     G.layer.views = G.pv;
-    return (XrCompositionLayerBaseHeader*)&G.layer;
+    out[0] = (XrCompositionLayerBaseHeader*)&G.layer;
+    return 1;
 }
 
 void Release()
