@@ -14,6 +14,7 @@
 #include "controllers.h"
 #include "config.h"
 #include "log.h"
+#include "rendermodels.h"
 #include "window.h"
 #include "xr.h"
 
@@ -1006,7 +1007,7 @@ bool CreateHandSpaces(XrSession session)
 
 namespace ctl {
 
-void InitSession(XrInstance instance, XrSession session, bool async, bool eyeGaze)
+void InitSession(XrInstance instance, XrSession session, bool async, bool eyeGaze, bool renderModels)
 {
     ShutdownSession();
     I.instance = instance;
@@ -1063,6 +1064,8 @@ void InitSession(XrInstance instance, XrSession session, bool async, bool eyeGaz
         Log("controllers: action set 'fs25vr' created and attached (aim, grip, select, squeeze, thumbstick, menu; "
             "bindings for %d of 5 controller types); drawn: %s",
             ok, g_config.showControllers ? "yes" : "no (showControllers=0)");
+        // the runtime's controller models (#40), drawn in place of the built-in mesh once loaded
+        if (g_config.showControllers) rm::InitSession(instance, session, renderModels, hands);
     }
 }
 
@@ -1077,6 +1080,7 @@ void CancelInput()
 
 void ShutdownSession()
 {
+    rm::ShutdownSession();  // (its loaders use the session: stopped first)
     CancelInput();
     DestroyChain();
     for (Hand& h : I.hand) {
@@ -1093,12 +1097,14 @@ void ReleaseGpu()
 {
     DestroyChain();
     DropGpuObjects();
+    rm::ReleaseGpu();
     G = Gpu{};
 }
 
 void OnProfileChanged(XrSession session)
 {
     if (!I.enabled || session != I.session) return;
+    rm::Refresh();  // (the interaction render models follow the devices in use)
     for (int h = 0; h < 2; h++) {
         XrInteractionProfileState st{XR_TYPE_INTERACTION_PROFILE_STATE};
         XrResult r = xrGetCurrentInteractionProfile(session, I.hand[h].path, &st);
@@ -1211,6 +1217,7 @@ void Sync(XrSession session, XrSpace local, XrSpace view, XrTime t)
         if (XR_SUCCEEDED(xrLocateViews(session, &li, &vs, 2, &n, I.views)) && n == 2 &&
             (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) && (vs.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT))
             I.viewsValid = true;
+        rm::Sync(local, t);  // the runtime's controller models: enumerated, located, posed
     }
 }
 
@@ -1398,6 +1405,8 @@ uint32_t Render(ID3D12CommandQueue* queue, XrSpace local, XrCompositionLayerBase
     const int a = G.allocIndex;
     if (G.fence->GetCompletedValue() < G.allocFence[a]) return 0;  // (normally long done)
     G.allocIndex = (a + 1) % 3;
+    // the runtime's controller models: any upload is submitted ahead of this frame's drawing
+    const bool models = rm::Prepare(G.device, queue, G.format);
     if (FAILED(G.alloc[a]->Reset()) || FAILED(G.list->Reset(G.alloc[a], G.pso))) return 0;
     ID3D12GraphicsCommandList* cl = G.list;
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = G.rtvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -1461,8 +1470,9 @@ uint32_t Render(ID3D12CommandQueue* queue, XrSpace local, XrCompositionLayerBase
             cl->SetPipelineState(G.meshPso);
             cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             cl->IASetVertexBuffers(0, 1, &G.meshView);
-            for (const Hand& hd : I.hand) {
-                if (!hd.gripValid) continue;
+            for (int h = 0; h < 2; h++) {
+                const Hand& hd = I.hand[h];
+                if (!hd.gripValid || (models && rm::HandHasModel(h))) continue;
                 const XrQuaternionf q = QMul(inv.orientation, hd.grip.orientation);
                 const XrVector3f t = PoseApply(inv, hd.grip.position);
                 if (t.z > 0.2f) continue;  // well behind the eye
@@ -1481,6 +1491,11 @@ uint32_t Render(ID3D12CommandQueue* queue, XrSpace local, XrCompositionLayerBase
                 cl->SetGraphicsRoot32BitConstants(0, kConsts, &k, 0);
                 cl->DrawInstanced(G.meshCount, 1, 0, 0);
             }
+        }
+        if (models) {
+            const float proj[4] = {2 / (R - L), (R + L) / (R - L), 2 / (U - D), (U + D) / (U - D)};
+            rm::Draw(cl, inv, proj, eyeMid, kNear);
+            cl->SetGraphicsRootSignature(G.root);  // (the rays' again)
         }
         // then the rays and cursors over them. The ray ends at the hit (nothing beyond it), the
         // cursor sits on that point.
