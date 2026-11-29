@@ -59,6 +59,8 @@ struct HudPart {
     uint64_t rawFrame = ~0ull;  // the frame (presentCount) 'raw' was reported in
     float    raw[4] = {};
     bool     shown = false;     // has a panel: 'rect', grown at once, shrunk to 'acc' once per window
+    bool     tooLarge = false;  // on the centre panel for its size (until it is under kHudLeaveArea)
+    LARGE_INTEGER tooLargeLogged{};
     float    rect[4] = {};
     bool     accValid = false;  // the union of the reports since accStart
     float    acc[4] = {};
@@ -3220,6 +3222,7 @@ constexpr float kHudGridX = 1.0f / 480.0f, kHudGridY = 1.0f / 270.0f;  // 4 pixe
 constexpr double kHudHold = 1.0;         // seconds a part keeps its panel after it last drew
 constexpr double kHudShrinkWindow = 1.0; // seconds of reports a panel shrinks to fit (it grows at once)
 constexpr float kHudMaxArea = 0.25f;     // a part drawing over more of the screen stays on the centre panel
+constexpr float kHudLeaveArea = 0.225f;  // ... until it draws under this (no flipping at the limit)
 
 void RectUnion(float* a, const float* b)
 {
@@ -3279,7 +3282,15 @@ HudRects UpdateHudParts()
             r[1] = std::max(0.0f, floorf(p.raw[1] / kHudGridY - 1.0f) * kHudGridY);
             r[2] = std::min(1.0f, ceilf(p.raw[2] / kHudGridX + 1.0f) * kHudGridX);
             r[3] = std::min(1.0f, ceilf(p.raw[3] / kHudGridY + 1.0f) * kHudGridY);
-            if ((r[2] - r[0]) * (r[3] - r[1]) > kHudMaxArea || r[2] <= r[0] || r[3] <= r[1]) {
+            const float a = (r[2] - r[0]) * (r[3] - r[1]);
+            const bool tooLarge = a > (p.tooLarge ? kHudLeaveArea : kHudMaxArea);
+            if (tooLarge && !p.tooLarge &&
+                (p.tooLargeLogged.QuadPart == 0 || Seconds(p.tooLargeLogged, now) > 10.0)) {
+                p.tooLargeLogged = now;
+                Log("HUD part %d: %s draws over %.0f%% of the screen, on the centre panel", id, p.key.c_str(), a * 100.0f);
+            }
+            if (r[2] > r[0] && r[3] > r[1]) p.tooLarge = tooLarge;
+            if (tooLarge || r[2] <= r[0] || r[3] <= r[1]) {
                 p.shown = p.accValid = false;  // all of it on the centre panel, at once
                 continue;
             }

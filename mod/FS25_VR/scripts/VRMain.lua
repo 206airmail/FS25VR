@@ -171,12 +171,14 @@ end
 ---------------------------------------------------------------------------------------------------
 -- HUD parts (#24): with the HUD on its own layer and hudSplit on, every part of the HUD gets its own
 -- panel: each HUD display (HUDDisplay instances and the other displays of g_currentMission.hud) and
--- each mod's draw (g_modEventListeners). While one of them draws, the screen-space bounds of its
--- render calls (renderOverlay, renderText, drawFilledRect, drawLine2D) are collected; that box goes
--- to the bridge (vr.setHudRect, screen coordinates) as the part's rectangle for the frame. The
+-- each mod's drawing (its g_modEventListeners draw, and functions it appends or prepends to the HUD's
+-- or the mission's draw functions with Utils, #33). While one of them draws, the screen-space bounds
+-- of its render calls (renderOverlay, renderText, drawFilledRect, drawLine2D) are collected, clipped
+-- to the 2D mask while one is set (the minimap draws the whole map behind its mask, #32); that box
+-- goes to the bridge (vr.setHudRect, screen coordinates) as the part's rectangle for the frame. The
 -- bridge pads, holds and merges them and cuts them out of the centre panel; whatever is drawn
 -- outside any part (or by code that is not wrapped) stays on the centre panel, so nothing is lost.
--- Each part has a stable key (its class name, or mod name + listener name) under which the bridge
+-- Each part has a stable key (its class name, or "<mod name>.draw": one part per mod) under which the bridge
 -- saves its placement (hudLayout.xml). The move / resize API for the controllers (#14):
 -- VRMod:getHudPlacement / setHudPlacement / saveHudLayout / resetHudLayout, by key ("centre" is the
 -- centre panel).
@@ -196,15 +198,58 @@ local bx0, by0, bx1, by1, hits = huge, huge, -huge, -huge, 0
 -- text state, tracked through the setters (the game resets these after use)
 local textAlign, textVAlign, textWrap, textBold = 0, 0, 0, false
 local measureW, measureH, measureCount = {}, {}, 0
+-- the 2D mask (set2DMaskFromTexture): while one is set, nothing shows outside its rectangle
+local maskOn, mx0, my0, mx1, my1 = false, 0, 0, 0, 0
+-- A mod part's separate groups (a mod may draw in several places, e.g. next to the speed meter and
+-- under the clock): render calls further than kBoxGap from every group start a new one, up to
+-- kMaxBoxes; each group is its own part ("<key>", "<key>#2", ...), in the order they first draw.
+local kBoxGap, kMaxBoxes = 0.05, 3
+local multi, nbox = false, 0
+local boxes = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}}
+
+local function addBox(x0, y0, x1, y1)
+    local best, bestD = nil, huge
+    for i = 1, nbox do
+        local b = boxes[i]
+        local d = math.max(b[1] - x1, x0 - b[3], b[2] - y1, y0 - b[4], 0)
+        if d < bestD then
+            best, bestD = i, d
+        end
+    end
+    if best == nil or (bestD > kBoxGap and nbox < kMaxBoxes) then
+        nbox = nbox + 1
+        local b = boxes[nbox]
+        b[1], b[2], b[3], b[4] = x0, y0, x1, y1
+        return
+    end
+    local b = boxes[best]
+    if x0 < b[1] then b[1] = x0 end
+    if y0 < b[2] then b[2] = y0 end
+    if x1 > b[3] then b[3] = x1 end
+    if y1 > b[4] then b[4] = y1 end
+end
 
 local function extend(x0, y0, x1, y1)
     if x1 < x0 then x0, x1 = x1, x0 end
     if y1 < y0 then y0, y1 = y1, y0 end
+    if maskOn then
+        if x0 < mx0 then x0 = mx0 end
+        if y0 < my0 then y0 = my0 end
+        if x1 > mx1 then x1 = mx1 end
+        if y1 > my1 then y1 = my1 end
+        if x1 <= x0 or y1 <= y0 then
+            hits = hits + 1  -- (a render call all the same, for the self-check)
+            return           -- all of it hidden by the mask
+        end
+    end
     if x0 < bx0 then bx0 = x0 end
     if y0 < by0 then by0 = y0 end
     if x1 > bx1 then bx1 = x1 end
     if y1 > by1 then by1 = y1 end
     hits = hits + 1
+    if multi then
+        addBox(x0, y0, x1, y1)
+    end
 end
 
 -- The real global table: render functions are replaced there (this mod's environment only
@@ -280,6 +325,11 @@ function VRMod:installRenderWrappers()
         end
         o[name] = G[name]
     end
+    -- (optional: without it, a masked draw counts its whole overlay)
+    local set2DMask = G.set2DMaskFromTexture
+    if type(set2DMask) == "function" then
+        o.set2DMaskFromTexture = set2DMask
+    end
     textAlign = RenderText ~= nil and RenderText.ALIGN_LEFT or 0
     textVAlign = RenderText ~= nil and RenderText.VERTICAL_ALIGN_BASELINE or 0
     local renderOverlay, renderText, drawFilledRect, drawLine2D = o.renderOverlay, o.renderText, o.drawFilledRect, o.drawLine2D
@@ -328,6 +378,19 @@ function VRMod:installRenderWrappers()
             return setTextBold(b, ...)
         end,
     }
+    if o.set2DMaskFromTexture ~= nil then
+        -- set2DMaskFromTexture(texture, ?, x, y, w, h); texture 0 turns the mask off
+        wrappers.set2DMaskFromTexture = function(...)
+            local id, _, x, y, w, h = ...
+            if id ~= nil and id ~= 0 and type(x) == "number" and type(y) == "number" and type(w) == "number" and
+                type(h) == "number" and w > 0 and h > 0 then
+                maskOn, mx0, my0, mx1, my1 = true, x, y, x + w, y + h
+            else
+                maskOn = false
+            end
+            return set2DMask(...)
+        end
+    end
     local ok, err = pcall(function()
         for name, fn in pairs(wrappers) do
             G[name] = fn
@@ -394,7 +457,20 @@ end
 -- End of an attributed draw: its bounds to the bridge; passes the draw's results on.
 local function finishPart(part, ...)
     hudParts.depth = 0
-    if bx1 > bx0 and by1 > by0 and part.id ~= false then
+    if part.multi then
+        multi = false
+        for i = 1, nbox do
+            local b = boxes[i]
+            local id = part.ids[i]
+            if id == nil then
+                id = VRMod:getHudPartId(i == 1 and part.key or (part.key .. "#" .. i)) or false
+                part.ids[i] = id
+            end
+            if id and b[3] > b[1] and b[4] > b[2] then
+                VRMod.api.setHudRect(id, b[1], b[2], b[3] - b[1], b[4] - b[2])
+            end
+        end
+    elseif bx1 > bx0 and by1 > by0 and part.id ~= false then
         if part.id == nil then
             part.id = VRMod:getHudPartId(part.key) or false
         end
@@ -413,29 +489,48 @@ end
 local function drawDone(ok, ...)
     if not ok then
         hudParts.depth = 0
+        maskOn, multi = false, false  -- (a draw that failed between setting and clearing its mask)
         error((...), 0)
     end
     return ...
 end
 
-local function attributed(part, draw, obj, ...)
+-- draw(...) as part 'part' (the arguments and results pass through unchanged)
+local function attributed(part, draw, ...)
     if not VRMod.hudRectsActive or hudParts.depth > 0 then
-        return draw(obj, ...)
+        return draw(...)
     end
     hudParts.depth = 1
     bx0, by0, bx1, by1, hits = huge, huge, -huge, -huge, 0
-    return finishPart(part, drawDone(pcall(draw, obj, ...)))
+    maskOn, multi, nbox = false, part.multi == true, 0
+    return finishPart(part, drawDone(pcall(draw, ...)))
 end
 
--- Wraps obj.draw (once per object) as part 'key'. game: a game display (for the self-check).
--- dynamic: obj's own draw is looked up on its class at each call (HUDDisplay instances).
-local function wrapDraw(obj, key, game, dynamic)
-    if type(obj) ~= "table" or hudParts.wrapped[obj] ~= nil or type(obj.draw) ~= "function" or type(key) ~= "string" then
+-- One part per mod, for all of its drawing (key "<mod name>.draw"; its separate groups "#2", "#3")
+local function modPart(key)
+    hudParts.modParts = hudParts.modParts or {}
+    local part = hudParts.modParts[key]
+    if part == nil then
+        part = {key = key, game = false, multi = true, ids = {}}
+        hudParts.modParts[key] = part
+    end
+    return part
+end
+
+-- Wraps obj.draw (once per object) as part 'key', or as the shared part 'shared'. game: a game
+-- display (for the self-check). dynamic: obj's own draw is looked up on its class at each call
+-- (HUDDisplay instances).
+local function wrapDraw(obj, key, game, dynamic, shared)
+    if type(obj) ~= "table" or hudParts.wrapped[obj] ~= nil or type(obj.draw) ~= "function" or
+        (shared == nil and type(key) ~= "string") then
         return
     end
-    local n = (hudParts.keyCount[key] or 0) + 1
-    hudParts.keyCount[key] = n
-    local part = {key = n > 1 and (key .. "#" .. n) or key, game = game}
+    local part = shared
+    if part == nil then
+        local n = (hudParts.keyCount[key] or 0) + 1
+        hudParts.keyCount[key] = n
+        part = {key = n > 1 and (key .. "#" .. n) or key, game = game}
+    end
     hudParts.wrapped[obj] = part
     local own = rawget(obj, "draw")
     if dynamic and own == nil then
@@ -486,22 +581,147 @@ if HUDDisplay ~= nil and type(HUDDisplay.new) == "function" then
     end
 end
 
--- The mod a listener belongs to: the mod environment holding it (key: mod name + its name there)
-local function listenerKey(listener)
+-- The mod a listener belongs to: the mod whose environment (_G[mod name]) holds it
+local function listenerMod(listener)
     local G = realGlobals()
     if g_modIsLoaded ~= nil then
         for modName, _ in pairs(g_modIsLoaded) do
-            local env = rawget(G, modName)
+            local env = type(modName) == "string" and rawget(G, modName) or nil
             if type(env) == "table" then
                 for k, v in pairs(env) do
                     if v == listener and type(k) == "string" then
-                        return modName .. "." .. k
+                        return modName
                     end
                 end
             end
         end
     end
-    return classKey(listener)
+    return nil
+end
+
+-- Mods drawing from the HUD's or the mission's draw functions (#33; e.g. FS25_EnhancedVehicle appends
+-- its HUD to HUD.drawControlledEntityHUD): Utils.appendedFunction / prependedFunction on one of them
+-- wrap the mod's function as that mod's part. The game's function runs outside it as before (its
+-- displays keep their own parts). overwrittenFunction is left alone: the mod's function calls the
+-- game's there, so the game's displays would become the mod's part.
+local ownModName = g_currentModName
+
+-- The draw functions mods hook (function -> name; and what those hooks return, so chains are seen)
+local function hookTargets()
+    local t = hudParts.hookTargets
+    if t == nil then
+        t = setmetatable({}, {__mode = "k"})
+        hudParts.hookTargets = t
+        if type(HUD) == "table" then
+            for k, v in pairs(HUD) do
+                if type(k) == "string" and type(v) == "function" and string.sub(k, 1, 4) == "draw" then
+                    t[v] = "HUD." .. k
+                end
+            end
+        end
+        for _, name in ipairs({"BaseMission", "FSBaseMission", "Mission00"}) do
+            local cls = rawget(realGlobals(), name)
+            local fn = type(cls) == "table" and cls.draw or nil
+            if type(fn) == "function" and t[fn] == nil then
+                t[fn] = name .. ".draw"
+            end
+        end
+    end
+    return t
+end
+
+-- whether 'where' (a chunk position) is in mod 'name''s folder (or zip)
+local function inModFolder(where, name)
+    local i = string.find(where, name, 1, true)
+    while i ~= nil do
+        local before, after = string.sub(where, i - 1, i - 1), string.sub(where, i + #name, i + #name)
+        if (before == "/" or before == "\\") and (after == "/" or after == "\\" or after == ".") then
+            return true
+        end
+        i = string.find(where, name, i + 1, true)
+    end
+    return false
+end
+
+-- The mod whose code called the hook: the first caller up the stack whose script is in a mod's
+-- folder (release builds have no debug library; error's position prefix names the chunk).
+local function callerMod()
+    if type(g_modIsLoaded) ~= "table" then
+        return nil
+    end
+    local dirs = type(g_modNameToDirectory) == "table" and g_modNameToDirectory or {}
+    for level = 2, 12 do
+        local _, where = pcall(error, "", level)
+        if type(where) == "string" and where ~= "" then
+            -- the mod whose folder (g_modNameToDirectory) the chunk is in; else by its name in the
+            -- path; the longest match wins (a mod's folder inside another's path)
+            local found, foundLen, byName, byNameLen = nil, 0, nil, 0
+            for name, _ in pairs(g_modIsLoaded) do
+                if type(name) == "string" and name ~= ownModName and name ~= VRMod.modName then
+                    local dir = dirs[name]
+                    if type(dir) == "string" and #dir > foundLen and string.find(where, dir, 1, true) then
+                        found, foundLen = name, #dir
+                    elseif #name > byNameLen and inModFolder(where, name) then
+                        byName, byNameLen = name, #name
+                    end
+                end
+            end
+            if found ~= nil or byName ~= nil then
+                return found or byName
+            end
+        end
+    end
+    return nil
+end
+
+-- Utils.appendedFunction / prependedFunction's newFunc, wrapped when oldFunc is a target
+local function hookedDraw(oldFunc, newFunc)
+    -- (no bridge: once loadMap found none, nothing is wrapped; before it, the wrapper is inert)
+    if type(oldFunc) ~= "function" or type(newFunc) ~= "function" or (VRMod.api == nil and VRMod.enabled ~= nil) then
+        return nil
+    end
+    local target = hookTargets()[oldFunc]
+    if target == nil then
+        return nil
+    end
+    local modName = callerMod()
+    -- (a hook whose mod is not found: keyed by what it hooks)
+    local part = modPart(modName ~= nil and (modName .. ".draw") or ("mods." .. target))
+    log("HUD parts: %s draws from %s", part.key, target)
+    return function(...)
+        return attributed(part, newFunc, ...)
+    end, target
+end
+
+if type(Utils) == "table" and g_dedicatedServer == nil then
+    -- (overwrittenFunction's newFunc is not wrapped; its result stays a target for later hooks)
+    local overwritten = Utils.overwrittenFunction
+    if type(overwritten) == "function" then
+        Utils.overwrittenFunction = function(oldFunc, newFunc, ...)
+            local result = overwritten(oldFunc, newFunc, ...)
+            local t = hudParts.hookTargets
+            if t ~= nil and type(result) == "function" and oldFunc ~= nil and t[oldFunc] ~= nil then
+                t[result] = t[oldFunc]
+            end
+            return result
+        end
+    end
+    for _, name in ipairs({"appendedFunction", "prependedFunction"}) do
+        local orig = Utils[name]
+        if type(orig) == "function" then
+            Utils[name] = function(oldFunc, newFunc, ...)
+                local ok, fn, target = pcall(hookedDraw, oldFunc, newFunc)
+                if not ok or fn == nil then
+                    return orig(oldFunc, newFunc, ...)
+                end
+                local result = orig(oldFunc, fn, ...)
+                if type(result) == "function" and hudParts.hookTargets ~= nil then
+                    hudParts.hookTargets[result] = target  -- (a later hook on the hooked function)
+                end
+                return result
+            end
+        end
+    end
 end
 
 -- Once per mission HUD, and when listeners are added: wraps the HUD's displays (those HUDDisplay.new
@@ -542,8 +762,11 @@ function VRMod:hookHudParts()
         for _, listener in ipairs(listeners) do
             if listener ~= VRMod and type(listener) == "table" and hudParts.wrapped[listener] == nil and
                 type(listener.draw) == "function" then
-                local key = listenerKey(listener)
-                if key ~= nil then
+                local modName = listenerMod(listener)
+                local key = modName == nil and classKey(listener) or nil
+                if modName ~= nil then
+                    wrapDraw(listener, nil, false, false, modPart(modName .. ".draw"))
+                elseif key ~= nil then
                     wrapDraw(listener, key, false, false)
                 else
                     hudParts.wrapped[listener] = false  -- no stable key: its drawing stays on the centre panel
@@ -615,6 +838,7 @@ end
 -- Each update: whether parts are collected this frame (also resets a draw that errored)
 function VRMod:updateHudParts(active)
     hudParts.depth = 0
+    maskOn = false  -- (the game turns its mask off after each masked draw)
     VRMod.hudRectsActive = active
     if active then
         self:hookHudParts()
