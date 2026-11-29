@@ -206,6 +206,10 @@ struct State {
 
     // frame rate statistics
     uint64_t       statPresents = 0, statStereo = 0;
+    uint64_t       statBoth = 0;          // stereo frames that held both eyes (two-plane mode)
+    bool           curBoth = false;       // the frame being presented holds both eyes
+    double         statWorstFrame = 0;    // longest frame-to-frame interval in the window (seconds)
+    LARGE_INTEGER  statLastPresent{};
     uint64_t       statPairsAligned = 0;  // pairs that straddled a headset frame (shared view query)
     ULONGLONG      statStart = 0;
     // where frame time goes (seconds, summed over the stats window)
@@ -1555,6 +1559,7 @@ void CopyFrame(IDXGISwapChain* swap)
         }
         S.cur.shouldRender = S.shouldRender;
         S.cur.eye = stereo ? rec.eye : -1;
+        S.curBoth = both;
         if (stereo && S.dumpRemaining > 0) {
             DumpBackbuffer(bb, rec.eye);
             S.dumpRemaining--;
@@ -2008,13 +2013,21 @@ void LogStats()
 {
     S.statPresents++;
     if (S.cur.eye >= 0) S.statStereo++;
+    if (S.cur.eye >= 0 && S.curBoth) S.statBoth++;
+    S.curBoth = false;
+    LARGE_INTEGER t = Now();
+    if (S.statLastPresent.QuadPart) S.statWorstFrame = std::max(S.statWorstFrame, Seconds(S.statLastPresent, t));
+    S.statLastPresent = t;
     ULONGLONG now = GetTickCount64();
     if (!S.statStart) S.statStart = now;
     if (now - S.statStart < 10000) return;
     double sec = (now - S.statStart) / 1000.0;
     double n = (double)std::max<uint64_t>(1, S.statPresents);
-    Log("frame rate: %.1f fps (%.1f stereo frames/s = %.1f updates per eye/s), render %ux%u%s", S.statPresents / sec,
-        S.statStereo / sec, S.statStereo / sec / 2, S.bbW, S.bbH, S.shouldRender ? "" : " [headset not rendering]");
+    // a two-plane frame updates both eyes, an alternating one only its own eye
+    double eyeUpdates = (S.statBoth + (S.statStereo - S.statBoth) / 2.0) / sec;
+    Log("frame rate: %.1f fps, slowest frame %.1f ms (%.1f stereo frames/s, %.1f of them both eyes = %.1f updates per eye/s), render %ux%u%s",
+        S.statPresents / sec, S.statWorstFrame * 1000, S.statStereo / sec, S.statBoth / sec, eyeUpdates, S.bbW, S.bbH,
+        S.shouldRender ? "" : " [headset not rendering]");
     Log("  per frame CPU: game %.1f ms, VR submit %.1f ms, Present %.1f ms, waiting for headset %.1f ms%s",
         S.tGame / n * 1000, S.tSubmit / n * 1000, S.tPresent / n * 1000, S.async ? 0.0 : S.tWait / n * 1000,
         S.async ? " (async: headset paced separately)" : "");
@@ -2026,9 +2039,9 @@ void LogStats()
             "begin %.2f ms, image acquire %.2f ms, end %.2f ms",
             S.compFrames / sec, S.cEyeImages / sec, S.cWait / cn * 1000, S.cBegin / cn * 1000,
             S.cAcquire / cn * 1000, S.cEnd / cn * 1000);
-        if (S.statStereo)
+        if (S.statStereo > S.statBoth)
             Log("  stereo pairs straddling a headset frame (both eyes from one head pose): %.0f%%",
-                100.0 * S.statPairsAligned / std::max(1.0, S.statStereo / 2.0));
+                100.0 * S.statPairsAligned / std::max(1.0, (S.statStereo - S.statBoth) / 2.0));
         if (S.statStereo && g_config.turnReprojection)
             Log("  turn correction: largest %.1f deg (%s)", S.statTurnMax * 57.2958,
                 S.turnCount ? "mod reports the camera heading" : "no heading from the mod");
@@ -2043,7 +2056,8 @@ void LogStats()
         Log("  per frame GPU: game %.2f ms (left eye %.2f, right eye %.2f), VR copy %.2f ms; main loop CPU left %.2f / right %.2f ms",
             g.gpuFrame, g.gpuFrameL, g.gpuFrameR, g.gpuVr, g.runFrameL, g.runFrameR);
     }
-    S.statPresents = S.statStereo = 0;
+    S.statPresents = S.statStereo = S.statBoth = 0;
+    S.statWorstFrame = 0;
     S.tGame = S.tWait = S.tSubmit = S.tPresent = S.tLockWait = S.tChainWait = 0;
     S.statStart = now;
 }
