@@ -2227,7 +2227,7 @@ void CopyFrame(IDXGISwapChain* swap)
     if ((S.shouldRender || g_config.forceRender || S.async) && EnsureSwapchains(S.bbW, S.bbH, eyeW)) {
         // the game draws the OS cursor, which is not part of the backbuffer; draw one into the copy
         CursorDraw cursor;
-        if (g_config.showCursor && CursorInBackbuffer(S.bbW, S.bbH, cursor.x, cursor.y)) {
+        if (g_config.showCursor && !ctl::PointerActive() && CursorInBackbuffer(S.bbW, S.bbH, cursor.x, cursor.y)) {
             cursor.visible = true;
             cursor.unit = std::max(1.0f, (float)S.bbH / 1080.0f * 1.25f);
         }
@@ -2287,7 +2287,7 @@ void CopyFrame(IDXGISwapChain* swap)
                     // so it is on the panel showing that part of the UI. The overlay has the game
                     // window's layout, so the window position maps 1:1 to overlay pixels.
                     CursorDraw hudCursor;
-                    if (g_config.showCursor && CursorInBackbuffer((UINT)hd.Width, hd.Height, hudCursor.x, hudCursor.y)) {
+                    if (g_config.showCursor && !ctl::PointerActive() && CursorInBackbuffer((UINT)hd.Width, hd.Height, hudCursor.x, hudCursor.y)) {
                         hudCursor.visible = true;
                         hudCursor.unit = std::max(1.0f, (float)hd.Height / 1080.0f * 1.25f);
                     }
