@@ -2821,6 +2821,7 @@ void CompositorFrame()
     {
         std::lock_guard<std::recursive_mutex> lock(S.mtx);
         const uint32_t cap = std::min<uint32_t>(S.maxLayers, (uint32_t)(sizeof(layers) / sizeof(layers[0])));
+        ctl::LayersReserved(S.maxLayers);  // refreshes the reservation Render's quad branch checks (the menu has no HUD pass)
         if ((S.shouldRender || g_config.forceRender) && layerCount < cap)
             layerCount += ctl::Render(S.cQueue, local, layers + layerCount, cap - layerCount);
     }
