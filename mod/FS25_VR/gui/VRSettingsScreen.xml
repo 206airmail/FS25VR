@@ -12,8 +12,8 @@
                 <Text profile="fs25_textDefault" id="statusText" anchors="1 1 0.5 0.5" pivot="1 0.5" position="-30px 0px" size="700px 60px" textSize="20px" textBold="true" textAlignment="right" textMaxNumLines="2" text="" />
             </GuiElement>
             <ScrollingLayout profile="fs25_settingsLayout" id="boxLayout" topClipperElementName="topClipper" bottomClipperElementName="bottomClipper">
-                <Text profile="fs25_settingsSectionHeader" id="noteText" size="100% 90px" textSize="16px" textUpperCase="false" textMaxNumLines="4" text="" />
-                <Text profile="fs25_settingsSectionHeader" id="header_view" text="" />
+                <Text profile="fs25_settingsSectionHeader" id="noteText" size="815px 90px" textSize="16px" textUpperCase="false" textMaxNumLines="4" text="" />
+                <Text profile="fs25_settingsSectionHeader" name="sectionHeader" id="header_view" text="" />
                 <Bitmap profile="fs25_multiTextOptionContainer">
                     <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_worldScale" onClick="onClickOption" focusInit="onOpen">
                         <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_worldScale" text="" />
@@ -26,7 +26,7 @@
                     </MultiTextOption>
                     <Text profile="fs25_settingsMultiTextOptionTitle" id="label_symmetricFrustum" text="" />
                 </Bitmap>
-                <Text profile="fs25_settingsSectionHeader" id="header_menu" text="" />
+                <Text profile="fs25_settingsSectionHeader" name="sectionHeader" id="header_menu" text="" />
                 <Bitmap profile="fs25_multiTextOptionContainer">
                     <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_menuDistance" onClick="onClickOption">
                         <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_menuDistance" text="" />
@@ -39,7 +39,7 @@
                     </MultiTextOption>
                     <Text profile="fs25_settingsMultiTextOptionTitle" id="label_menuWidth" text="" />
                 </Bitmap>
-                <Text profile="fs25_settingsSectionHeader" id="header_hud" text="" />
+                <Text profile="fs25_settingsSectionHeader" name="sectionHeader" id="header_hud" text="" />
                 <Bitmap profile="fs25_multiTextOptionContainer">
                     <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudLayer" onClick="onClickOption">
                         <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudLayer" text="" />
@@ -76,7 +76,7 @@
                     </MultiTextOption>
                     <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudHeight" text="" />
                 </Bitmap>
-                <Text profile="fs25_settingsSectionHeader" id="header_rendering" text="" />
+                <Text profile="fs25_settingsSectionHeader" name="sectionHeader" id="header_rendering" text="" />
                 <Bitmap profile="fs25_multiTextOptionContainer">
                     <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_displayPlanes" onClick="onClickOption">
                         <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_displayPlanes" text="" />
@@ -119,7 +119,7 @@
                     </MultiTextOption>
                     <Text profile="fs25_settingsMultiTextOptionTitle" id="label_eyeOrder" text="" />
                 </Bitmap>
-                <Text profile="fs25_settingsSectionHeader" id="header_window" text="" />
+                <Text profile="fs25_settingsSectionHeader" name="sectionHeader" id="header_window" text="" />
                 <Bitmap profile="fs25_multiTextOptionContainer">
                     <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_fitWindow" onClick="onClickOption">
                         <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_fitWindow" text="" />
@@ -142,12 +142,13 @@
             <Bitmap profile="fs25_settingsTooltipSeparator" />
             <Bitmap profile="fs25_startClipper" name="topClipper" />
             <Bitmap profile="fs25_stopClipper" name="bottomClipper" />
-        </GuiElement>
-        <ThreePartBitmap profile="fs25_sliderDockedBg">
-            <ThreePartBitmap profile="fs25_sliderDockedBox">
-                <Slider profile="fs25_sliderDocked" dataElementId="boxLayout" />
+            <!-- the scrollbar at the list's right edge (base frames dock it at the screen edge) -->
+            <ThreePartBitmap profile="fs25_sliderDockedBg">
+                <ThreePartBitmap profile="fs25_sliderDockedBox">
+                    <Slider profile="fs25_sliderDocked" dataElementId="boxLayout" />
+                </ThreePartBitmap>
             </ThreePartBitmap>
-        </ThreePartBitmap>
+        </GuiElement>
     </GuiElement>
     <BoxLayout profile="fs25_buttonBox" id="buttonBox">
         <Button profile="buttonBack" id="buttonBack" onClick="onClickBack" text="Back">

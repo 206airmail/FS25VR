@@ -16,6 +16,8 @@ VRSettingsScreen = {}
 local VRSettingsScreen_mt = Class(VRSettingsScreen, ScreenElement)
 
 VRSettingsScreen.GUI_NAME = "VRSettingsScreen"
+-- row backgrounds, as SettingsScreen.COLOR_ALTERNATING
+VRSettingsScreen.COLOR_ALTERNATING = {[true] = {0.02956, 0.02956, 0.02956, 0.6}, [false] = {0.02956, 0.02956, 0.02956, 0.2}}
 -- Fallback path (an older bridge without api.settingsPath): the bridge uses modSettings\FS25_VR\,
 -- whatever the mod's zip is called. With profileDir in fs25vr.ini only api.settingsPath() is right.
 VRSettingsScreen.DEFAULT_FILE = (g_modSettingsDirectory or (getUserProfileAppPath() .. "modSettings/")) .. "FS25_VR/settings.xml"
@@ -327,6 +329,17 @@ function VRSettingsScreen:onOpen()
     end
     self:setStatus(self.readFailed and text("readFailed") or "")
     if self.boxLayout ~= nil then
+        -- the row containers' background comes from Lua, as in the base game's settings pages
+        -- (SettingsGeneralFrame:onFrameOpen); the profile alone draws them opaque white
+        local isAlternate = true
+        for _, container in pairs(self.boxLayout.elements) do
+            if container.name == "sectionHeader" then
+                isAlternate = true
+            elseif container.profile == "fs25_multiTextOptionContainer" and container.setImageColor ~= nil then
+                container:setImageColor(nil, unpack(VRSettingsScreen.COLOR_ALTERNATING[isAlternate]))
+                isAlternate = not isAlternate
+            end
+        end
         self.boxLayout:invalidateLayout()
     end
 end
