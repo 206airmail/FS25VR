@@ -34,10 +34,10 @@
                     <Text profile="fs25_settingsMultiTextOptionTitle" id="label_menuDistance" text="" />
                 </Bitmap>
                 <Bitmap profile="fs25_multiTextOptionContainer">
-                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_menuWidth" onClick="onClickOption">
-                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_menuWidth" text="" />
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_menuSize" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_menuSize" text="" />
                     </MultiTextOption>
-                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_menuWidth" text="" />
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_menuSize" text="" />
                 </Bitmap>
                 <Text profile="fs25_settingsSectionHeader" name="sectionHeader" id="header_hud" text="" />
                 <Bitmap profile="fs25_multiTextOptionContainer">
@@ -65,10 +65,10 @@
                     <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudDistance" text="" />
                 </Bitmap>
                 <Bitmap profile="fs25_multiTextOptionContainer">
-                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudWidth" onClick="onClickOption">
-                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudWidth" text="" />
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudSize" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_hudSize" text="" />
                     </MultiTextOption>
-                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudWidth" text="" />
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_hudSize" text="" />
                 </Bitmap>
                 <Bitmap profile="fs25_multiTextOptionContainer">
                     <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_hudHeight" onClick="onClickOption">

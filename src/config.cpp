@@ -29,21 +29,25 @@ struct Key {
     float lo, hi;
     bool player;  // in settings.xml (else fs25vr.ini only)
     int live = 0; // player keys: kLive = ApplySetting may change it while the game runs, plus vr::kLive* effects
+    bool legacy = false;  // old player key: still read (fs25vr.ini, settings.xml) to migrate, never written or offered
 };
 
-constexpr int kLive = 1;  // the vr::kLive* bits are higher
+constexpr int kLive = 1;       // the vr::kLive* bits are higher
+constexpr int kLiveSize = 16;  // a menu / HUD size or distance: the derived widths are recomputed
 
 Config& C = g_config;
 const Key kKeys[] = {
     // player settings
     {L"worldScale", kFloat, &C.worldScale, 0.02f, 100.0f, true, kLive | vr::kLiveView},
-    {L"menuDistance", kFloat, &C.menuDistance, 0.2f, 20.0f, true, kLive},
-    {L"menuWidth", kFloat, &C.menuWidth, 0.1f, 40.0f, true, kLive},
+    {L"menuDistance", kFloat, &C.menuDistance, 0.2f, 20.0f, true, kLive | kLiveSize},
+    {L"menuSize", kFloat, &C.menuSize, 5.0f, 170.0f, true, kLive | kLiveSize},
+    {L"menuWidth", kFloat, &C.menuWidth, 0.1f, 40.0f, true, 0, true},  // old: menuSize when that is not set
     {L"hudLayer", kBool, &C.hudLayer, 0, 1, true},
     {L"hudFollow", kInt, &C.hudFollow, 0, 2, true, kLive | vr::kLiveHud},
     {L"hudFollowAngle", kFloat, &C.hudFollowAngle, 5.0f, 170.0f, true, kLive},
-    {L"hudDistance", kFloat, &C.hudDistance, 0.2f, 20.0f, true, kLive},
-    {L"hudWidth", kFloat, &C.hudWidth, 0.1f, 40.0f, true, kLive},
+    {L"hudDistance", kFloat, &C.hudDistance, 0.2f, 20.0f, true, kLive | kLiveSize},
+    {L"hudSize", kFloat, &C.hudSize, 5.0f, 170.0f, true, kLive | kLiveSize},
+    {L"hudWidth", kFloat, &C.hudWidth, 0.1f, 40.0f, true, 0, true},  // old: hudSize when that is not set
     {L"hudHeight", kFloat, &C.hudHeight, -10.0f, 10.0f, true, kLive},
     {L"fitWindow", kBool, &C.fitWindow, 0, 1, true},
     {L"syncEyes", kBool, &C.syncEyes, 0, 1, true},
@@ -275,7 +279,7 @@ bool WriteSettings(const std::wstring& dir, const std::wstring& path)
                     "     Keys as in the README's fs25vr.ini table. Created from fs25vr.ini on the first start. -->\r\n"
                     "<fs25vr version=\"1\">\r\n", f) >= 0;
     for (const Key& k : kKeys)
-        if (k.player) ok = ok && fprintf(f, "    <setting key=\"%ls\" value=\"%ls\" />\r\n", k.name, Format(k).c_str()) > 0;
+        if (k.player && !k.legacy) ok = ok && fprintf(f, "    <setting key=\"%ls\" value=\"%ls\" />\r\n", k.name, Format(k).c_str()) > 0;
     ok = ok && fputs("</fs25vr>\r\n", f) >= 0 && fflush(f) == 0 && !ferror(f);
     ok = (fclose(f) == 0) && ok;  // a half-written file is deleted below, never renamed into place
     // never replaces a settings.xml that appeared meanwhile (no MOVEFILE_REPLACE_EXISTING)
@@ -286,6 +290,55 @@ bool WriteSettings(const std::wstring& dir, const std::wstring& path)
         SetLastError(err);
     }
     return ok;
+}
+
+// Menu screen and HUD panel size: an angle (menuSize, hudSize); the width in metres follows from it
+// and the distance. Older versions had a width instead (menuWidth, hudWidth). The size comes from
+// the most important file that sets the size or the old width (settings.xml over fs25vr.ini; in one
+// file the size over the width). From an old width, or with neither set but the distance changed,
+// the size is the angle that width had at that distance: no visible change after an update.
+struct SizeKeys {
+    const float* size;
+    const float* width;
+    const float* distance;
+    int  rank = 0;           // 0 = neither set; file * 2 - 1 = that file's width, file * 2 = its size
+    bool distanceSet = false;
+};
+SizeKeys g_sizes[2] = {{&C.menuSize, &C.menuWidth, &C.menuDistance}, {&C.hudSize, &C.hudWidth, &C.hudDistance}};
+
+// a key was read from file 1 (fs25vr.ini) or 2 (settings.xml)
+void NoteSizeKey(const Key& k, int file)
+{
+    for (SizeKeys& s : g_sizes) {
+        int rank = k.ptr == s.size ? file * 2 : k.ptr == s.width ? file * 2 - 1 : 0;
+        if (rank && rank >= s.rank) s.rank = rank;
+        if (k.ptr == s.distance) s.distanceSet = true;
+    }
+}
+
+const Key* KeyOf(const float* p)
+{
+    for (const Key& k : kKeys)
+        if (k.ptr == p) return &k;
+    return nullptr;
+}
+
+// Once (a second call does nothing): before a new settings.xml is written, else after reading it.
+void MigrateSizes()
+{
+    constexpr double kDeg = 180.0 / 3.14159265358979;
+    for (SizeKeys& s : g_sizes) {
+        const bool fromWidth = s.rank ? (s.rank & 1) != 0 : s.distanceSet;
+        if (!fromWidth) continue;
+        const Key* size = KeyOf(s.size);
+        const Key* width = KeyOf(s.width);
+        double deg = 2.0 * atan((double)*s.width / (2.0 * (double)*s.distance)) * kDeg;
+        Store(*size, size->ptr, std::round(deg * 10.0) / 10.0);  // 0.1 degree: a readable value, < 0.2 % off
+        Log("config: %ls=%ls (from %ls=%ls %ls; %ls is an old key, used only while %ls is not set)", size->name,
+            Format(*size).c_str(), width->name, Format(*width).c_str(), s.rank ? L"at that distance" : L"(default) at the set distance",
+            width->name, size->name);
+        s.rank = 100;  // the size is set now
+    }
 }
 
 const Key* Find(const std::wstring& name)
@@ -305,7 +358,8 @@ void LoadConfig()
     for (const Key& k : kKeys) {
         wchar_t buf[64];
         GetPrivateProfileStringW(L"vr", k.name, L"", buf, 64, ini);
-        if (buf[0] && !Parse(k, buf)) Log("config: fs25vr.ini %ls=%ls is not a valid value; kept %ls", k.name, buf, Format(k).c_str());
+        if (buf[0] && Parse(k, buf)) NoteSizeKey(k, 1);
+        else if (buf[0]) Log("config: fs25vr.ini %ls=%ls is not a valid value; kept %ls", k.name, buf, Format(k).c_str());
     }
 
     std::wstring profile = ProfileDir(ini);
@@ -335,6 +389,7 @@ void LoadConfig()
                 if (iniValue[0] && Format(*k) != before)
                     Log("config: %ls=%ls from settings.xml (fs25vr.ini's %ls is ignored: player settings live in settings.xml)",
                         k->name, Format(*k).c_str(), iniValue);
+                NoteSizeKey(*k, 2);
                 applied++;
             }
             Log("config: player settings from %ls (%d keys)", path.c_str(), applied);
@@ -342,19 +397,25 @@ void LoadConfig()
                    err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
             // it exists (or cannot be checked) but could not be read: never overwrite it
             Log("config: could not read %ls (error %lu); player settings from fs25vr.ini this time", path.c_str(), err);
-        } else if (WriteSettings(dir, path)) {
-            Log("config: created %ls from fs25vr.ini (player settings live there from now on)", path.c_str());
         } else {
-            Log("config: could not create %ls (error %lu); player settings from fs25vr.ini", path.c_str(), GetLastError());
+            MigrateSizes();  // the new file gets the size an old width in fs25vr.ini had
+            if (WriteSettings(dir, path))
+                Log("config: created %ls from fs25vr.ini (player settings live there from now on)", path.c_str());
+            else
+                Log("config: could not create %ls (error %lu); player settings from fs25vr.ini", path.c_str(), GetLastError());
         }
     }
 
+    MigrateSizes();
+    DeriveWidths();
+
     g_startSettings.clear();
     for (const Key& k : kKeys)
-        if (k.player) g_startSettings.emplace_back(Utf8(k.name), Utf8(Format(k)));
+        if (k.player && !k.legacy) g_startSettings.emplace_back(Utf8(k.name), Utf8(Format(k)));
 
-    Log("config: hudLayer=%d hudFollow=%d (%.0f deg) hud=%.2fm away, %.2fm wide, %.2fm up", C.hudLayer, C.hudFollow,
-        C.hudFollowAngle, C.hudDistance, C.hudWidth, C.hudHeight);
+    Log("config: hudLayer=%d hudFollow=%d (%.0f deg) hud=%.2fm away, %.1f deg = %.2fm wide, %.2fm up", C.hudLayer, C.hudFollow,
+        C.hudFollowAngle, C.hudDistance, C.hudSize, C.hudWidth, C.hudHeight);
+    Log("config: menu screen %.2fm away, %.1f deg = %.2fm wide", C.menuDistance, C.menuSize, C.menuWidth);
     Log("config: enabled=%d forceNoVsync=%d presentLag=%d worldScale=%.2f menu=%.1fm/%.1fm fitWindow=%d syncEyes=%d/%d eyeOrder=%d symmetric=%d async=%d turn=%d displayPlanes=%d dlssStereo=%d frameLock=%d eyeCant=%.1f debug=%d",
         C.enabled, C.forceNoVsync, C.presentLag, C.worldScale, C.menuDistance, C.menuWidth, C.fitWindow, C.syncEyes,
         C.syncPhase, C.eyeOrder, C.symmetricFrustum, C.asyncSubmit, C.turnReprojection, C.displayPlanes, C.dlssStereo,
@@ -371,7 +432,7 @@ const char* PlayerKeyName(int id)
     static std::vector<std::string> names;  // main thread (Lua) only
     if (names.empty())
         for (const Key& k : kKeys) names.push_back(Utf8(k.name));
-    return id >= 0 && id < (int)std::size(kKeys) && kKeys[id].player ? names[id].c_str() : nullptr;
+    return id >= 0 && id < (int)std::size(kKeys) && kKeys[id].player && !kKeys[id].legacy ? names[id].c_str() : nullptr;
 }
 
 bool PlayerKeyLive(int id)
@@ -397,10 +458,18 @@ bool ApplySetting(int id, double value)
         case kFloat: changed = *(float*)k.ptr != v.f; *(float*)k.ptr = v.f; break;
         default: changed = *(int*)k.ptr != v.i; *(int*)k.ptr = v.i; break;
         }
+        if (changed && (k.live & kLiveSize)) DeriveWidths();  // the widths the headset thread reads, under the same lock
         return changed;
     }, k.live);
     if (changed) Log("config: live %ls=%ls", k.name, Format(k).c_str());
     return true;
+}
+
+void DeriveWidths()
+{
+    constexpr float kRad = 3.14159265f / 180.0f;
+    C.menuWidth = 2.0f * C.menuDistance * tanf(C.menuSize * 0.5f * kRad);
+    C.hudWidth = 2.0f * C.hudDistance * tanf(C.hudSize * 0.5f * kRad);
 }
 
 const std::string& SettingsPath()

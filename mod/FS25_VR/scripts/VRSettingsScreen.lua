@@ -30,12 +30,12 @@ VRSettingsScreen.DEFAULT_FILE = (g_modSettingsDirectory or (getUserProfileAppPat
 VRSettingsScreen.SETTINGS = {
     {key = "worldScale", kind = "float", def = 1.0, lo = 0.02, hi = 100, from = 0.5, to = 2.0, step = 0.05, dec = 2, unit = ""},
     {key = "menuDistance", kind = "float", def = 2.0, lo = 0.2, hi = 20, from = 0.5, to = 5.0, step = 0.1, dec = 1, unit = " m"},
-    {key = "menuWidth", kind = "float", def = 2.6, lo = 0.1, hi = 40, from = 0.5, to = 6.0, step = 0.1, dec = 1, unit = " m"},
+    {key = "menuSize", kind = "float", def = 66, lo = 20, hi = 150, from = 30, to = 120, step = 5, dec = 0, unit = "°"},
     {key = "hudLayer", kind = "bool", def = 1},
     {key = "hudFollow", kind = "int", def = 0, lo = 0, hi = 2, values = {0, 1, 2}, names = {"follow0", "follow1", "follow2"}},
     {key = "hudFollowAngle", kind = "float", def = 40, lo = 5, hi = 170, from = 10, to = 120, step = 5, dec = 0, unit = "°"},
     {key = "hudDistance", kind = "float", def = 1.2, lo = 0.2, hi = 20, from = 0.3, to = 5.0, step = 0.1, dec = 1, unit = " m"},
-    {key = "hudWidth", kind = "float", def = 1.4, lo = 0.1, hi = 40, from = 0.3, to = 5.0, step = 0.1, dec = 1, unit = " m"},
+    {key = "hudSize", kind = "float", def = 60.5, lo = 10, hi = 120, from = 20, to = 100, step = 5, dec = 0, unit = "°"},
     {key = "hudHeight", kind = "float", def = -0.1, lo = -10, hi = 10, from = -1.0, to = 1.0, step = 0.05, dec = 2, unit = " m"},
     {key = "fitWindow", kind = "bool", def = 1},
     {key = "syncEyes", kind = "bool", def = 1},
@@ -51,6 +51,9 @@ VRSettingsScreen.SETTINGS = {
     {key = "frameLock", kind = "lock", def = -1, lo = 0, hi = 6, values = {-1, 0, 1, 2, 3, 4, 5, 6},
         names = {"lockAuto", "lockOff", "lock1", "lock2", "lock3", "lock4", "lock5", "lock6"}},
 }
+-- Old keys the bridge still reads to migrate (the width in metres, now derived from the size and the
+-- distance): dropped from the file on Save, so it never holds a size and a width that disagree.
+VRSettingsScreen.OLD_KEYS = {menuwidth = true, hudwidth = true}
 VRSettingsScreen.BY_KEY = {}
 for _, s in ipairs(VRSettingsScreen.SETTINGS) do
     VRSettingsScreen.BY_KEY[s.key] = s
@@ -93,8 +96,8 @@ VRSettingsScreen.TEXTS = {
         tip_symmetricFrustum = "On (default): each eye renders a centred view enclosing its field of view; the game's ambient occlusion needs this. Off: the exact off-centre view. Left Alt + J switches while playing.",
         label_menuDistance = "Menu screen distance",
         tip_menuDistance = "How far the flat screen for menus, the map and loading screens is in front of you. Default 2.0 m.",
-        label_menuWidth = "Menu screen width",
-        tip_menuWidth = "Width of the flat menu screen. Default 2.6 m.",
+        label_menuSize = "Menu screen size",
+        tip_menuSize = "How big the flat menu screen looks: the angle it spans across your view. Its distance only changes how far away it sits. Default 66°.",
         label_hudLayer = "HUD on its own panel",
         tip_hudLayer = "With both eyes in one frame: the game HUD is shown on its own panel in front of you instead of inside each eye's image. Default on.",
         label_hudFollow = "HUD panel placement",
@@ -103,8 +106,8 @@ VRSettingsScreen.TEXTS = {
         tip_hudFollowAngle = "Lazy follow: how far you can look away before the HUD panel turns after you. Default 40°.",
         label_hudDistance = "HUD distance",
         tip_hudDistance = "Distance of the HUD panel in front of the recentred head position. Default 1.2 m.",
-        label_hudWidth = "HUD width",
-        tip_hudWidth = "Width of the HUD panel; its height follows the game window's aspect. Default 1.4 m.",
+        label_hudSize = "HUD size",
+        tip_hudSize = "How big the HUD panel looks: the angle it spans across your view (its height follows the game window's aspect). Its distance only changes how far away it sits. Default 60.5°.",
         label_hudHeight = "HUD height",
         tip_hudHeight = "Height of the HUD panel; negative is below eye level. Default -0.10 m.",
         label_displayPlanes = "Display mode",
@@ -158,12 +161,14 @@ VRSettingsScreen.TEXTS = {
         label_worldScale = "Weltmaßstab",
         label_symmetricFrustum = "Zentrierte Projektion",
         label_menuDistance = "Abstand Menübildschirm",
-        label_menuWidth = "Breite Menübildschirm",
+        label_menuSize = "Größe Menübildschirm",
+        tip_menuSize = "Wie groß der Menübildschirm wirkt: der Winkel, den er in deinem Blickfeld einnimmt. Der Abstand ändert nur, wie weit weg er steht. Standard 66°.",
         label_hudLayer = "HUD auf eigener Fläche",
         label_hudFollow = "Position der HUD-Fläche",
         label_hudFollowAngle = "HUD-Folgewinkel",
         label_hudDistance = "HUD-Abstand",
-        label_hudWidth = "HUD-Breite",
+        label_hudSize = "HUD-Größe",
+        tip_hudSize = "Wie groß die HUD-Fläche wirkt: der Winkel, den sie in deinem Blickfeld einnimmt (die Höhe folgt dem Seitenverhältnis des Spielfensters). Der Abstand ändert nur, wie weit weg sie steht. Standard 60,5°.",
         label_hudHeight = "HUD-Höhe",
         label_displayPlanes = "Darstellungsmodus",
         label_dlssStereo = "DLSS mit beiden Augen",
@@ -486,6 +491,8 @@ function VRSettingsScreen:readEntries()
                     else
                         log("settings.xml: %s=\"%s\" is not a valid value (the bridge keeps its start value)", name, tostring(raw))
                     end
+                elseif VRSettingsScreen.OLD_KEYS[string.lower(name)] then
+                    -- an old key (OLD_KEYS): not kept, Save drops it
                 else
                     local lower = string.lower(name)
                     if extraIndex[lower] == nil then

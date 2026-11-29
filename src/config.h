@@ -10,7 +10,8 @@ struct Config {
     int   presentLag      = 0;      // frames between a Lua camera update and the Present that shows it
     float worldScale      = 1.0f;   // >1 makes the world feel smaller
     float menuDistance    = 2.0f;   // metres to the flat menu screen
-    float menuWidth       = 2.6f;   // metres
+    float menuSize        = 66.0f;  // degrees: how wide the menu screen looks (its width follows from the distance)
+    float menuWidth       = 2.6f;   // metres: derived from menuSize and menuDistance (DeriveWidths); an old key read only to migrate
     // displayPlanes=4: the game HUD on its own panel in front of you instead of inside each eye image
     bool  hudLayer        = true;
     // HUD panel placement: 0 = fixed in front of the recentred position (like the menu), 1 = on the
@@ -18,7 +19,8 @@ struct Config {
     int   hudFollow       = 0;
     float hudFollowAngle  = 40.0f;  // degrees (hudFollow=2)
     float hudDistance     = 1.2f;   // metres in front of the recentred head position
-    float hudWidth        = 1.4f;   // metres (the height follows the overlay's aspect: the game window's)
+    float hudSize         = 60.5f;  // degrees: how wide the HUD panel looks
+    float hudWidth        = 1.4f;   // metres, derived like menuWidth (the height follows the overlay's aspect: the game window's)
     float hudHeight       = -0.1f;  // metres up (negative: below eye level)
     bool  fitWindow       = true;   // shrink a window taller than the screen, keep rendering at full size
     bool  syncEyes        = true;   // freeze the simulation on second-eye frames
@@ -58,5 +60,8 @@ int SettingIdCount();
 const char* PlayerKeyName(int id);  // nullptr: not a player key
 bool PlayerKeyLive(int id);
 bool ApplySetting(int id, double value);
+// menuWidth / hudWidth from the angular sizes and distances (width = 2 * distance * tan(size / 2)).
+// LoadConfig calls it; a live change of a size or distance too (under the state lock, see xr.h).
+void DeriveWidths();
 // Outside DllMain, once: logs whether the shell agrees with the profile folder LoadConfig used.
 void CheckProfileDir();
