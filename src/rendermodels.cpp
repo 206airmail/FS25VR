@@ -1457,8 +1457,8 @@ void Sync(XrSpace local, XrTime t)
         }
         if (m.asset->state != kReady) continue;
         XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
-        // (VALID, as the rays and the built-in mesh use: the spec suggests TRACKED, but then a controller
-        // with inferred tracking, out of the cameras' view, would vanish while its ray still shows)
+        // (VALID here; Draw also needs the hand connected and tracked, as the rays and the built-in mesh:
+        // a switched-off controller can report a valid but stale pose)
         const XrSpaceLocationFlags need = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
         if (XR_FAILED(xrLocateSpace(m.space, local, t, &loc)) || (loc.locationFlags & need) != need) continue;
         bool statesOk = true;
@@ -1516,11 +1516,12 @@ bool Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, DXGI_FORMAT format
     return true;
 }
 
-void Draw(ID3D12GraphicsCommandList* cl, const XrPosef& eye, const float proj[4], XrVector3f eyeMid, float nearZ)
+void Draw(ID3D12GraphicsCommandList* cl, const XrPosef& eye, const float proj[4], XrVector3f eyeMid, float nearZ,
+          const bool handOk[2])
 {
     if (!R.enabled || !G.ready) return;
     bool any = false;
-    for (const Model& m : R.models) any = any || (m.located && m.hand >= 0 && Usable(m));
+    for (const Model& m : R.models) any = any || (m.located && m.hand >= 0 && handOk[m.hand] && Usable(m));
     if (!any) return;
     cl->SetGraphicsRootSignature(G.root);
     cl->SetPipelineState(G.pso);
@@ -1531,7 +1532,7 @@ void Draw(ID3D12GraphicsCommandList* cl, const XrPosef& eye, const float proj[4]
     for (const Model& m : R.models) {
         // (only the models held in a hand: one with no hand, e.g. put down, is not drawn, so a hand
         // never shows both a runtime model and the built-in mesh)
-        if (!m.located || m.hand < 0 || !Usable(m)) continue;
+        if (!m.located || m.hand < 0 || !handOk[m.hand] || !Usable(m)) continue;
         const Asset& a = *m.asset;
         // (well behind the eye: skipped)
         const float oz = view.m[2][0] * m.origin.x + view.m[2][1] * m.origin.y + view.m[2][2] * m.origin.z + view.m[2][3];
