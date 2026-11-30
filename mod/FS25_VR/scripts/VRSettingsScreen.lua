@@ -44,6 +44,7 @@ VRSettingsScreen.SETTINGS = {
     {key = "syncPhase", kind = "parity", def = 0, values = {0, 1}, names = {"phase0", "phase1"}},
     {key = "eyeOrder", kind = "parity", def = 0, values = {0, 1}, names = {"order0", "order1"}},
     {key = "symmetricFrustum", kind = "bool", def = 1},
+    {key = "runtimeCentre", kind = "bool", def = 1},
     {key = "clipMouse", kind = "bool", def = 1},
     {key = "showCursor", kind = "bool", def = 1},
     {key = "turnReprojection", kind = "int", def = 1, lo = 0, hi = 2, values = {0, 1, 2}, names = {"turn0", "turn1", "turn2"}},
@@ -72,7 +73,7 @@ VRSettingsScreen.OLD_KEYS = {menuwidth = true, hudwidth = true}
 -- Keys added to the screen after the first bridge with settings.xml: an older bridge lacks them
 VRSettingsScreen.NEWER_KEYS = {foveationInner = true, foveationOuter = true, foveationRate = true, foveationDepthOnly = true,
     asyncSubmit = true, controllers = true, showControllers = true, pointerLayer = true, controllerModel = true,
-    submitDepth = true, startInVr = true, debugLog = true}
+    submitDepth = true, startInVr = true, runtimeCentre = true, debugLog = true}
 VRSettingsScreen.BY_KEY = {}
 for _, s in ipairs(VRSettingsScreen.SETTINGS) do
     VRSettingsScreen.BY_KEY[s.key] = s
@@ -121,6 +122,8 @@ VRSettingsScreen.TEXTS = {
         tip_worldScale = "Above 1 the world feels smaller, below 1 bigger. Default 1.00.",
         label_symmetricFrustum = "Centred projection",
         tip_symmetricFrustum = "On (default): each eye renders a centred view enclosing its field of view; the game's ambient occlusion needs this. Off: the exact off-centre view. Left Alt + J switches while playing.",
+        label_runtimeCentre = "Use the SteamVR centre",
+        tip_runtimeCentre = "On (default): the game uses the centre you set in SteamVR (seated position) and does not recentre to where you look when it starts. Left Alt + R still recentres to your head, until the game closes. Off: the game recentres to your head when it starts.",
         label_menuDistance = "Menu screen distance",
         tip_menuDistance = "How far the flat screen for menus, the map and loading screens is in front of you. Default 2.0 m.",
         label_menuSize = "Menu screen size",
@@ -225,6 +228,7 @@ VRSettingsScreen.TEXTS = {
         lockAuto = "Auto", lockOff = "Aus",
         label_worldScale = "Weltmaßstab",
         label_symmetricFrustum = "Zentrierte Projektion",
+        label_runtimeCentre = "SteamVR-Zentrum nutzen",
         label_menuDistance = "Abstand Menübildschirm",
         label_menuSize = "Größe Menübildschirm",
         tip_menuSize = "Wie groß der Menübildschirm wirkt: der Winkel, den er in deinem Blickfeld einnimmt. Der Abstand ändert nur, wie weit weg er steht. Standard 66°.",
