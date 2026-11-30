@@ -73,6 +73,9 @@ struct Hand {
     XrPath   path = XR_NULL_PATH;
     XrSpace  aimSpace = XR_NULL_HANDLE, gripSpace = XR_NULL_HANDLE;
     bool     aimValid = false, gripValid = false;
+    // a controller is bound to this hand (its interaction profile is not none); an idle or switched
+    // off controller can still report an "active" pose at a stale spot (seen: just above the eyes)
+    bool     connected = false;
     XrPosef  aim{}, grip{};
     bool     select = false, squeeze = false, menu = false;      // held now
     bool     selectDown = false, squeezeDown = false, menuDown = false;  // pressed this frame
@@ -287,12 +290,16 @@ bool Suggest(const char* profile, const Bind* binds, int count)
     return true;
 }
 
-bool LocateValid(XrSpace space, XrSpace base, XrTime t, XrPosef& out)
+bool LocateValid(XrSpace space, XrSpace base, XrTime t, XrPosef& out, bool needTracked = false)
 {
     XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
     if (XR_FAILED(xrLocateSpace(space, base, t, &loc))) return false;
     if (!(loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) ||
         !(loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT))
+        return false;
+    // a controller: some tracking now (a pose only "valid" from an untracked device is a stale spot)
+    if (needTracked && !(loc.locationFlags & (XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT |
+                                              XR_SPACE_LOCATION_POSITION_TRACKED_BIT)))
         return false;
     out = loc.pose;
     return true;
@@ -1114,6 +1121,8 @@ void OnProfileChanged(XrSession session)
         uint32_t n = 0;
         if (XR_SUCCEEDED(r) && st.interactionProfile != XR_NULL_PATH)
             xrPathToString(I.instance, st.interactionProfile, sizeof(name), &n, name);
+        // (a failed query: assume connected, as before, rather than hide a working controller)
+        I.hand[h].connected = XR_FAILED(r) || st.interactionProfile != XR_NULL_PATH;
         Log("controllers: %s hand interaction profile: %s", h ? "right" : "left", XR_SUCCEEDED(r) ? name : "(query failed)");
     }
 }
@@ -1169,6 +1178,18 @@ void Sync(XrSession session, XrSpace local, XrSpace view, XrTime t)
     }
     if (!I.enabled) return;
     // (XR_SESSION_NOT_FOCUSED: every action is inactive, read as released / not tracked)
+    // a hand with no controller bound yet: ask again about once a second, in case no profile-changed
+    // event came for a controller that was already on (cheap; the event sets it otherwise)
+    static uint32_t profilePoll = 0;
+    if (++profilePoll % 90 == 0) {
+        for (Hand& h : I.hand) {
+            if (h.connected) continue;
+            XrInteractionProfileState st{XR_TYPE_INTERACTION_PROFILE_STATE};
+            if (XR_SUCCEEDED(xrGetCurrentInteractionProfile(session, h.path, &st)) &&
+                st.interactionProfile != XR_NULL_PATH)
+                h.connected = true;
+        }
+    }
     for (Hand& h : I.hand) {
         XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
         gi.subactionPath = h.path;
@@ -1199,12 +1220,12 @@ void Sync(XrSession session, XrSpace local, XrSpace view, XrTime t)
         gi.action = I.aim;
         r = xrGetActionStatePose(session, &gi, &ps);
         if (XR_FAILED(r)) return Fail("xrGetActionStatePose", r);
-        h.aimValid = ps.isActive && LocateValid(h.aimSpace, local, t, h.aim);
+        h.aimValid = ps.isActive && h.connected && LocateValid(h.aimSpace, local, t, h.aim, true);
         ps = {XR_TYPE_ACTION_STATE_POSE};
         gi.action = I.grip;
         r = xrGetActionStatePose(session, &gi, &ps);
         if (XR_FAILED(r)) return Fail("xrGetActionStatePose", r);
-        h.gripValid = ps.isActive && LocateValid(h.gripSpace, local, t, h.grip);
+        h.gripValid = ps.isActive && h.connected && LocateValid(h.gripSpace, local, t, h.grip, true);
     }
     // the eyes, for the pointer layer
     I.viewsValid = false;
@@ -1496,7 +1517,8 @@ uint32_t Render(ID3D12CommandQueue* queue, XrSpace local, XrCompositionLayerBase
         }
         if (models) {
             const float proj[4] = {2 / (R - L), (R + L) / (R - L), 2 / (U - D), (U + D) / (U - D)};
-            rm::Draw(cl, inv, proj, eyeMid, kNear);
+            const bool handOk[2] = {I.hand[0].gripValid, I.hand[1].gripValid};
+            rm::Draw(cl, inv, proj, eyeMid, kNear, handOk);
             cl->SetGraphicsRootSignature(G.root);  // (the rays' again)
         }
         // then the rays and cursors over them. The ray ends at the hit (nothing beyond it), the

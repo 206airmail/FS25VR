@@ -46,7 +46,9 @@ bool HandHasModel(int hand);
 // (2/(R-L), (R+L)/(R-L), 2/(U-D), (U+D)/(U-D)); eyeMid: between the eyes (local), for the light.
 // The command list's root signature and pipeline are changed (the caller sets its own again).
 bool Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, DXGI_FORMAT format);
-void Draw(ID3D12GraphicsCommandList* cl, const XrPosef& eye, const float proj[4], XrVector3f eyeMid, float nearZ);
+// handOk[h]: the hand's controller is connected and tracked (controllers.cpp); a model in a hand that is not is skipped.
+void Draw(ID3D12GraphicsCommandList* cl, const XrPosef& eye, const float proj[4], XrVector3f eyeMid, float nearZ,
+          const bool handOk[2]);
 // Device change (compositor stopped, GPU drained): every GPU object and cached asset.
 void ReleaseGpu();
 
