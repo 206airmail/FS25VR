@@ -465,7 +465,6 @@ void WatchUpscalerTargets()
     static uint32_t builtW = 0, builtH = 0;  // display size the upscaler was built for (or seen without one)
     static uint32_t lastDesc[2] = {};        // descriptor size last seen
     static uint32_t cand[4] = {};            // pending (display, max render size): must hold for 0.5 s
-    static uint32_t reqDisp[2] = {};         // display size at the last request
     static uint32_t givenUp[6] = {};         // the (descriptor, render size, display) given up on: not retried
     static ULONGLONG candSince = 0, lastTry = 0;
     static int tries = 0, offFrames = 0;
@@ -511,11 +510,11 @@ void WatchUpscalerTargets()
     const bool mismatch = desc[0] != full[0] || desc[1] != full[1];  // DLSS: +0x23C follows, the descriptor not
     if (pending) {
         if (flagSet) return;  // the update has not run yet
-        // an update ran with the flag: the upscaler was recreated for the display at the request (the
-        // descriptor may stay: +0x23C is rounded up to 16)
+        // an update ran with the flag: the upscaler was recreated for the display that update stored
+        // (+0x24C, read now; the descriptor may stay: +0x23C is rounded up to 16)
         pending = false;
-        builtW = reqDisp[0];
-        builtH = reqDisp[1];
+        builtW = disp[0];
+        builtH = disp[1];
         if (!mismatch) {
             Log("upscaler targets: rebuilt; motion vector target %ux%u, render size %ux%u, display %ux%u", desc[0],
                 desc[1], full[0], full[1], disp[0], disp[1]);
@@ -552,8 +551,6 @@ void WatchUpscalerTargets()
     }
     tries++;
     lastTry = now;
-    reqDisp[0] = disp[0];
-    reqDisp[1] = disp[1];
     Log("upscaler targets: display %ux%u (built for %ux%u), motion vector target %ux%u, render size %ux%u: "
         "upscaler rebuild requested",
         disp[0], disp[1], builtW, builtH, desc[0], desc[1], full[0], full[1]);
