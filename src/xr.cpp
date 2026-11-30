@@ -2504,8 +2504,10 @@ void UpdateVrSize()
     }
     UINT w, h;
     VrTargetSize(w, h);
+    static bool waitLogged = false;
     if (w == S.vrSizeW && h == S.vrSizeH) {
         S.vrCandW = S.vrCandH = 0;
+        waitLogged = false;
         if (S.recScaleKnown) S.vrSizeExact = true;
         return;
     }
@@ -2521,7 +2523,6 @@ void UpdateVrSize()
     }
     // not while the session is unfocused (SteamVR's dashboard: its resolution slider sends a stream
     // of changes): the 1 s starts once the game has the focus again
-    static bool waitLogged = false;
     if (S.sessionState != XR_SESSION_STATE_FOCUSED) {
         if (!waitLogged) Log("VR window size: %ux%u waits until the session is focused again (dashboard open?)", w, h);
         waitLogged = true;

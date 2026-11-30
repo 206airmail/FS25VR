@@ -351,23 +351,36 @@ bool InstallUpscalerHooks(bool final)
 // Upscaler targets after a run-time window size change (any upscaler, any displayPlanes).
 //
 // Static RE (same build):
-//  - The upscaler manager's per-frame update (rva 0x424CB0, display size = plane 0's) recomputes
-//    the max render size mgr+0x23C and the render size mgr+0x244 every frame, but rebuilds the
-//    "Converted Motion Vector Target" descriptor at mgr+0x360 (width/height at +0x394/+0x398,
-//    copied from +0x23C, rva 0x42638E..0x426434) only when it recreates the upscaler: a quality or
-//    mode change, or the flag mgr+0x2D4 (cleared at the end of the update).
+//  - The upscaler manager's per-frame update (rva 0x424CB0) gets the display size (plane 0's size
+//    times scene+0x4A88, rounded up to 4; caller rva 0x40E420) and stores it at mgr+0x24C every
+//    frame (rva 0x426557, mov [r14+24Ch],rdi). DLSS recomputes the max render size mgr+0x23C and
+//    the render size mgr+0x244 every frame; XeSS (create rva 0x4220C0), FSR3 (create rva 0x423D30)
+//    and DLAA write +0x23C only when they create the upscaler. The "Converted Motion Vector Target"
+//    descriptor at mgr+0x360 (width/height at +0x394/+0x398, copied from +0x23C, rva
+//    0x42638E..0x426434) is rebuilt only when the upscaler is recreated: a quality or mode change,
+//    or the flag mgr+0x2D4 (cleared at the end of the update).
 //  - DLSS evaluate (rva 0x421BC0) asks the DynamicResolutionTextureCollection (rva 0x5609E0 ->
 //    0x561D90) for a texture of size mgr+0x244 with that descriptor as the "full resolution"; a
 //    bigger request is clamped and logged ("requested texture of size ... but full resolution is
-//    only ..."), so after a resize to a bigger window the motion vectors stay at the old size.
+//    only ..."), so after a resize to a bigger window the motion vectors stay at the old size. The
+//    other upscalers keep the sizes they were created with.
 //  - The engine's render reset (rva 0x40C0B0, used by the setDLSSQuality / fsrQuality / xessQuality
 //    console commands) sets mgr+0x2D4 = 1 (rva 0x40C1C3: scene+0x5698 = mgr). The window's own
 //    resize path (D3D12RenderWindow vt+0xC0, SDL RESIZED -> ResizeBuffers) does not, and the
 //    resolution setting needs a restart (SettingsModel RESOLUTION), so nothing rebuilds it.
+//  - The flag is not all the reset does: it also frees scene+0x1750/0x1758/0x1760, clears the lists
+//    at scene+0x1790/0x17D0, resets scene+0x1730, calls rva 0x40BE30 (destroys the per-plane
+//    0x198-byte elements at scene+0x2610) and redoes the environment probe (scene+0x5380/0x1510).
+//    Only the upscaler part is redone here. If "full resolution is only" still shows up after a
+//    resize, look at the other callers of rva 0x5609E0 (post-FX, rva 0x60xxxx).
 //  - Scene renderer: engine object (a function-static, getter rva 0x3FEF30) +0xB8 (rva 0x97796).
-// Fix: when the descriptor's size differs from the max render size for 0.5 s with a temporal
-// upscaler (mgr+0x214), set mgr+0x2D4 as the engine's reset does; the next update recreates the
-// upscaler at the current size and rebuilds the descriptor. No engine code is called or patched.
+// Fix: with a temporal upscaler (mgr+0x214, created: +0x215), when the display size differs from
+// the one it was built for, or the descriptor's size from the max render size, for 0.5 s, set
+// mgr+0x2D4 as the engine's reset does; the next update recreates the upscaler at the current size
+// and rebuilds the descriptor. A request counts as done once the update has cleared the flag (the
+// display is then the one it was built for); while the descriptor still differs from the max render
+// size it is retried, up to 3 tries per (descriptor, render size, display). No engine code is
+// called or patched.
 
 namespace {
 
@@ -375,6 +388,7 @@ constexpr uint32_t kSceneMgr = 0x5698;      // scene renderer: upscaler manager
 constexpr uint32_t kMgrTemporal = 0x214;    // mgr: temporal upscaler active (byte)
 constexpr uint32_t kMgrUpscalerOk = 0x215;  // mgr: upscaler created (byte; 0: +0x23C is overwritten after the copy)
 constexpr uint32_t kMgrMaxRender = 0x23C;   // mgr: max render width, height
+constexpr uint32_t kMgrDisplay = 0x24C;     // mgr: display width, height (stored every update)
 constexpr uint32_t kMgrRebuild = 0x2D4;     // mgr: recreate the upscaler at the next update (byte)
 constexpr uint32_t kMgrMvDescSize = 0x394;  // mgr: converted motion vector descriptor width, height
 
@@ -382,7 +396,7 @@ std::atomic<BYTE*> g_engineObj{nullptr};  // the engine object (its +0xB8: scene
 uint32_t g_objScene = 0;                  // 0xB8
 
 // Reads the manager's sizes (false if a pointer on the way is missing or unreadable).
-bool ReadMgr(BYTE*& mgr, bool& temporal, uint32_t full[2], uint32_t desc[2])
+bool ReadMgr(BYTE*& mgr, bool& temporal, bool& flagSet, uint32_t full[2], uint32_t desc[2], uint32_t disp[2])
 {
     __try {
         BYTE* scene = *(BYTE**)(g_engineObj.load(std::memory_order_acquire) + g_objScene);
@@ -394,6 +408,9 @@ bool ReadMgr(BYTE*& mgr, bool& temporal, uint32_t full[2], uint32_t desc[2])
         full[1] = *(volatile uint32_t*)(mgr + kMgrMaxRender + 4);
         desc[0] = *(volatile uint32_t*)(mgr + kMgrMvDescSize);
         desc[1] = *(volatile uint32_t*)(mgr + kMgrMvDescSize + 4);
+        disp[0] = *(volatile uint32_t*)(mgr + kMgrDisplay);
+        disp[1] = *(volatile uint32_t*)(mgr + kMgrDisplay + 4);
+        flagSet = *(volatile BYTE*)(mgr + kMgrRebuild) != 0;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -418,6 +435,11 @@ bool InstallUpscalerTargetWatch(bool final)
     BYTE* d0 = FindTextPattern("41 8B 86 3C 02 00 00 89 45 84 41 8B 86 40 02 00 00 89 45 88");
     BYTE* d1 = FindTextPattern("C7 45 80 FF FF FF FF C7 45 8C 01 00 00 00 0F 28 4D 80 41 0F 11 8E 90 03 00 00");
     if (!d0 || d1 != d0 + 0x94) return fail("motion vector descriptor code not found");
+    // end of the update: cmp [r14+215h],cl; jne; mov [r14+23Ch],rdi; mov [r14+244h],rdi; mov [r14+260h],ecx;
+    // then at +0x3F mov [r14+24Ch],rdi (the display size, every frame)
+    static const BYTE kDispStore[] = {0x49, 0x89, 0xBE, 0x4C, 0x02, 0x00, 0x00};
+    BYTE* e = FindTextPattern("38 8E 15 02 00 00 75 15 49 89 BE 3C 02 00 00 49 89 BE 44 02 00 00 41 89 8E 60 02 00 00");
+    if (!e || memcmp(e + 0x3F, kDispStore, sizeof(kDispStore)) != 0) return fail("display size store not found");
     // call getter; mov rcx,[rax+0B8h]; movss xmm2,[rcx+4A88h]; movss xmm1,[rcx+4A84h]; mov byte [rcx+14F5h],1
     BYTE* site = FindTextPattern(
         "E8 ?? ?? ?? ?? 48 8B 88 B8 00 00 00 F3 0F 10 91 88 4A 00 00 F3 0F 10 89 84 4A 00 00 C6 81 F5 14 00 00 01");
@@ -440,46 +462,104 @@ bool InstallUpscalerTargetWatch(bool final)
 void WatchUpscalerTargets()
 {
     if (!g_engineObj.load(std::memory_order_acquire)) return;
-    static uint32_t candW = 0, candH = 0;
-    static uint32_t givenUp[4] = {};  // the (descriptor, render size) pair given up on: not retried
+    static uint32_t builtW = 0, builtH = 0;  // display size the upscaler was built for (or seen without one)
+    static uint32_t lastDesc[2] = {};        // descriptor size last seen
+    static uint32_t cand[4] = {};            // pending (display, max render size): must hold for 0.5 s
+    static uint32_t reqDisp[2] = {};         // display size at the last request
+    static uint32_t givenUp[6] = {};         // the (descriptor, render size, display) given up on: not retried
     static ULONGLONG candSince = 0, lastTry = 0;
-    static int tries = 0;
+    static int tries = 0, offFrames = 0;
+    static bool pending = false;  // our flag not consumed by an update yet
     BYTE* mgr = nullptr;
-    bool temporal = false;
-    uint32_t full[2], desc[2];
-    if (!ReadMgr(mgr, temporal, full, desc) || !temporal || !full[0] || !full[1]) {
-        candW = candH = 0;
+    bool temporal = false, flagSet = false;
+    uint32_t full[2], desc[2], disp[2];
+    if (!ReadMgr(mgr, temporal, flagSet, full, desc, disp)) {
+        cand[0] = cand[1] = 0;
         return;
     }
-    if (desc[0] == full[0] && desc[1] == full[1]) {
-        if (tries) Log("upscaler targets: motion vector target %ux%u matches the render size", desc[0], desc[1]);
-        candW = candH = 0;
+    // no upscaler (or not created yet): one created later is created at the then current size. Two
+    // Presents in a row, so the update's own +0x215 reset (if it ever runs alongside) is not taken
+    // for one.
+    if (!temporal || !full[0] || !full[1]) {
+        if (++offFrames >= 2) {
+            builtW = disp[0];
+            builtH = disp[1];
+            lastDesc[0] = desc[0];
+            lastDesc[1] = desc[1];
+            tries = 0;
+            pending = false;
+        }
+        cand[0] = cand[1] = 0;
+        return;
+    }
+    offFrames = 0;
+    if (!builtW) {  // the first look: the upscaler there was created for this size
+        builtW = disp[0];
+        builtH = disp[1];
+        lastDesc[0] = desc[0];
+        lastDesc[1] = desc[1];
+        return;
+    }
+    // any recreation (the engine's own, at a quality or mode change, or ours) rebuilds the descriptor
+    // for the current display
+    if (desc[0] != lastDesc[0] || desc[1] != lastDesc[1]) {
+        lastDesc[0] = desc[0];
+        lastDesc[1] = desc[1];
+        builtW = disp[0];
+        builtH = disp[1];
+    }
+    const bool mismatch = desc[0] != full[0] || desc[1] != full[1];  // DLSS: +0x23C follows, the descriptor not
+    if (pending) {
+        if (flagSet) return;  // the update has not run yet
+        // an update ran with the flag: the upscaler was recreated for the display at the request (the
+        // descriptor may stay: +0x23C is rounded up to 16)
+        pending = false;
+        builtW = reqDisp[0];
+        builtH = reqDisp[1];
+        if (!mismatch) {
+            Log("upscaler targets: rebuilt; motion vector target %ux%u, render size %ux%u, display %ux%u", desc[0],
+                desc[1], full[0], full[1], disp[0], disp[1]);
+            cand[0] = cand[1] = 0;
+            tries = 0;
+        }
+    }
+    // XeSS, FSR3, DLAA write +0x23C only when they create the upscaler: only the display shows a resize
+    const bool moved = disp[0] != builtW || disp[1] != builtH;
+    if (!moved && !mismatch) {
+        cand[0] = cand[1] = 0;
         tries = 0;
         return;
     }
     const ULONGLONG now = GetTickCount64();
-    if (full[0] != candW || full[1] != candH) {  // a new size: wait until it holds (the window moves in steps)
-        candW = full[0];
-        candH = full[1];
+    if (disp[0] != cand[0] || disp[1] != cand[1] || full[0] != cand[2] || full[1] != cand[3]) {
+        // a new size: wait until it holds (the window moves in steps)
+        cand[0] = disp[0], cand[1] = disp[1], cand[2] = full[0], cand[3] = full[1];
         candSince = now;
         tries = 0;
         return;
     }
     if (now - candSince < 500 || (tries && now - lastTry < 1000)) return;
-    if (desc[0] == givenUp[0] && desc[1] == givenUp[1] && full[0] == givenUp[2] && full[1] == givenUp[3]) return;
+    if (desc[0] == givenUp[0] && desc[1] == givenUp[1] && full[0] == givenUp[2] && full[1] == givenUp[3] &&
+        disp[0] == givenUp[4] && disp[1] == givenUp[5])
+        return;
     if (tries >= 3) {
-        Log("upscaler targets: motion vector target stays %ux%u for render size %ux%u; giving up", desc[0], desc[1],
-            full[0], full[1]);
+        Log("upscaler targets: motion vector target stays %ux%u (render size %ux%u, display %ux%u); giving up",
+            desc[0], desc[1], full[0], full[1], disp[0], disp[1]);
         givenUp[0] = desc[0], givenUp[1] = desc[1], givenUp[2] = full[0], givenUp[3] = full[1];
+        givenUp[4] = disp[0], givenUp[5] = disp[1];
         tries = 0;
         return;
     }
     tries++;
     lastTry = now;
-    Log("upscaler targets: motion vector target %ux%u, render size %ux%u: upscaler rebuild requested", desc[0], desc[1],
-        full[0], full[1]);
+    reqDisp[0] = disp[0];
+    reqDisp[1] = disp[1];
+    Log("upscaler targets: display %ux%u (built for %ux%u), motion vector target %ux%u, render size %ux%u: "
+        "upscaler rebuild requested",
+        disp[0], disp[1], builtW, builtH, desc[0], desc[1], full[0], full[1]);
     __try {
         *(volatile BYTE*)(mgr + kMgrRebuild) = 1;
+        pending = true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
