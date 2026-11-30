@@ -87,7 +87,7 @@ const Key kKeys[] = {
     {L"debugEyeCant", kFloat, &C.debugEyeCant, -30.0f, 30.0f, false},
     {L"deferPatches", kBool, &C.deferPatches, 0, 1, false},
     {L"debugLog", kBool, &C.debugLog, 0, 1, true, kLive},
-    {L"dashboardHold", kInt, &C.dashboardHold, 0, 4, false},  // experiment; read per game frame
+    {L"dashboardHold", kInt, &C.dashboardHold, 0, 3, false},  // experiment; read per game frame
 };
 
 // Keys of older versions that are gone (no effect now): skipped without a warning. The four fixed

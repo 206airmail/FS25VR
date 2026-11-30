@@ -66,7 +66,7 @@ struct Config {
                                     // GPU has room for the dashboard (0 = no cap; async submission only)
     int   dashboardHold   = 0;      // experiment (fs25vr.ini only): dashboard open, the game thread is held after Present (no new
                                     // game GPU work) and one game frame (two with alternating eyes) passes every this many
-                                    // seconds (1..4: under Windows' 5 s hung-window limit); 0 = off. Async submission only
+                                    // seconds (1..3: under Windows' 5 s hung-window limit); 0 = off. Async submission only
     float debugEyeCant    = 0;      // debug (displayPlanes=4): turn each eye outward by this many degrees, rendered and submitted
     bool  deferPatches    = false;  // debug: skip the load-time engine scan (simulates a DRM-wrapped exe)
     bool  debugLog        = false;  // verbose per-frame logging

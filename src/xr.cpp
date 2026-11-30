@@ -3811,7 +3811,8 @@ void DiagUpdate(const prof::Totals& gpu, bool stopping)
             }
             continue;
         }
-        if (Seconds(p.tLine, now) >= 2.0) {
+        // every 2 s for the first 20 s of a period, then every 30 s (a dashboard left open for long)
+        if (Seconds(p.tLine, now) >= (Seconds(p.t0, now) < 20.0 ? 2.0 : 30.0)) {
             char head[32];
             snprintf(head, sizeof(head), "+%.0f s, last", Seconds(p.t0, now));
             DiagLine(p, i, head, Seconds(p.tLine, now), S.gameFramesTot - p.gamesL, std::max(p.maxFrameL, openFrame),
@@ -4065,7 +4066,7 @@ int DashboardFps()
 // the headset fed with the last images. State lock held.
 bool HoldWanted()
 {
-    return g_config.dashboardHold > 0 && S.async && S.compAlive && S.compRun && S.session && S.running && !S.vrOff &&
+    return g_config.dashboardHold > 0 && S.async && S.compAlive && S.compRun && S.session && S.running && !S.vrOff && S.vrWant.load() != 0 &&
            !S.fatal && S.sessionState == XR_SESSION_STATE_VISIBLE;
 }
 
@@ -4154,7 +4155,7 @@ void HoldForDashboard()
         std::lock_guard<std::recursive_mutex> lock(S.mtx);
         S.holdSince = h0;
     }
-    const double limit = std::clamp(g_config.dashboardHold, 1, 4);
+    const double limit = std::clamp(g_config.dashboardHold, 1, 3);
     const char* why = nullptr;  // (null: timed out)
     while (true) {
         Sleep(5);
@@ -4209,7 +4210,7 @@ void OnPostPresent()
     if (hold) HoldForDashboard();  // (its time is not pacing: diag lines report it as held)
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
     S.tLockSleep += Seconds(s0, s1);
-    S.tFrameStart = Now();
+    S.tFrameStart = hold ? Now() : s1;
 }
 
 void PostPresentLocked()
