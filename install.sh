@@ -9,9 +9,10 @@
 #
 # Usage:
 #   bash install.sh                        install
-#   bash install.sh --resolution 2568x2584 also switch the game to a 2568x2584 window (vsync off)
-#   bash install.sh --auto-resolution      ... with the size fs25vr.log recommends for your headset
-#   bash install.sh --uninstall            remove the bridge and the mod, restore game.xml
+#   bash install.sh --uninstall            remove the bridge and the mod, restore game.xml (if an
+#                                          older version's --resolution changed it)
+#
+# The render size needs no setting: the bridge sizes the game window for the headset by itself.
 #   bash install.sh --game-dir DIR         game folder, if it is not found automatically
 #
 # The game must be started with these Steam launch options (Properties > Launch options):
@@ -24,8 +25,6 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 game_dir=""
 uninstall=0
-resolution=""
-auto_resolution=0
 
 die() { echo "Error: $*" >&2; exit 1; }
 # an option's value must be present and must not be the next option
@@ -34,16 +33,11 @@ need_value() { [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || die "$1 needs $3"; }
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --game-dir) need_value "$1" "${2-}" "a folder"; game_dir="$2"; shift 2 ;;
-        --resolution) need_value "$1" "${2-}" "WIDTHxHEIGHT"; resolution="$2"; shift 2 ;;
-        --auto-resolution) auto_resolution=1; shift ;;
         --uninstall) uninstall=1; shift ;;
         -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
         *) die "unknown option: $1 (see --help)" ;;
     esac
 done
-if [[ -n "$resolution" && ! "$resolution" =~ ^[0-9]+x[0-9]+$ ]]; then
-    die "--resolution expects WIDTHxHEIGHT, e.g. 2568x2584"
-fi
 
 # --- find the game ------------------------------------------------------------------------------
 
@@ -202,29 +196,6 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
             path = os.path.join(d, f)
             z.write(path, os.path.relpath(path, src).replace(os.sep, "/"))
 PY
-fi
-
-# --- render size --------------------------------------------------------------------------------
-
-if [[ $auto_resolution -eq 1 ]]; then
-    log="$x64/fs25vr.log"
-    size="$( [[ -f "$log" ]] && grep -o 'recommended render size for the centred frustum: [0-9]*x[0-9]*' "$log" | tail -n1 | grep -o '[0-9]*x[0-9]*$' || true)"
-    [[ -n "$size" ]] || die "no recommended size yet. Play once in VR (load a savegame with the headset on), quit the game, then run this again."
-    resolution="$size"
-    echo "Recommended size for your headset: $resolution"
-fi
-
-if [[ -n "$resolution" ]]; then
-    [[ -f "$game_xml" ]] || die "game.xml not found at $game_xml. Start the game once, then try again."
-    [[ -f "$backup" ]] || cp "$game_xml" "$backup"
-    w="${resolution%x*}"
-    h="${resolution#*x}"
-    sed -i -e "s|<width>[0-9]*</width>|<width>$w</width>|" \
-           -e "s|<height>[0-9]*</height>|<height>$h</height>|" \
-           -e "s|<fullscreenMode>[^<]*</fullscreenMode>|<fullscreenMode>windowed</fullscreenMode>|" \
-           -e "s|\(<vsync[^>]*>\)[^<]*</vsync>|\1false</vsync>|" \
-           -e "s|<renderer>[^<]*</renderer>|<renderer>D3D_12</renderer>|" "$game_xml"
-    echo "game.xml: windowed ${w}x${h}, vsync off, D3D12 (backup: $backup)"
 fi
 
 echo "fs25vr installed:"

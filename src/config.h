@@ -62,6 +62,8 @@ struct Config {
     int   foveationRate   = 1;      // 1 = middle 2x1, outer 2x2; 2 = middle 2x2, outer 4x4 (2x2 if the GPU lacks 4x4)
     bool  foveationDepthOnly = true;  // depth-only passes (a depth prepass) at a scene size get the same rates (0: full rate, as before)
     int   frameLock       = -1;     // displayPlanes=4: game frame every N headset frames, phase-locked (-1 = auto N, 0 = off, 1..6 = fixed N)
+    int   dashboardFps    = 15;     // SteamVR dashboard open (session not focused): game frames capped to this many per second, so the
+                                    // GPU has room for the dashboard (0 = no cap; async submission only)
     float debugEyeCant    = 0;      // debug (displayPlanes=4): turn each eye outward by this many degrees, rendered and submitted
     bool  deferPatches    = false;  // debug: skip the load-time engine scan (simulates a DRM-wrapped exe)
     bool  debugLog        = false;  // verbose per-frame logging

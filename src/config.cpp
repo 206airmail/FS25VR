@@ -64,6 +64,7 @@ const Key kKeys[] = {
     {L"displayPlanes", kInt, &C.displayPlanes, 0, 4, true},
     {L"dlssStereo", kInt, &C.dlssStereo, 0, 2, true},
     {L"frameLock", kLock, &C.frameLock, 0, 6, true, kLive | vr::kLiveLock},
+    {L"dashboardFps", kInt, &C.dashboardFps, 0, 90, true, kLive},  // read per game frame
     {L"foveation", kInt, &C.foveation, 0, 2, true, kLive},
     {L"foveationInner", kFloat, &C.foveationInner, 0.1f, 2.0f, true, kLive},
     {L"foveationOuter", kFloat, &C.foveationOuter, 0.1f, 3.0f, true, kLive},
@@ -448,10 +449,10 @@ void LoadConfig()
     Log("config: hudLayer=%d hudFollow=%d (%.0f deg) hud=%.2fm away, %.1f deg = %.2fm wide, %.2fm up", C.hudLayer, C.hudFollow,
         C.hudFollowAngle, C.hudDistance, C.hudSize, C.hudWidth, C.hudHeight);
     Log("config: menu screen %.2fm away, %.1f deg = %.2fm wide", C.menuDistance, C.menuSize, C.menuWidth);
-    Log("config: enabled=%d forceNoVsync=%d presentLag=%d worldScale=%.2f menu=%.1fm/%.1fm fitWindow=%d syncEyes=%d/%d eyeOrder=%d symmetric=%d async=%d turn=%d displayPlanes=%d dlssStereo=%d frameLock=%d eyeCant=%.1f debug=%d",
+    Log("config: enabled=%d forceNoVsync=%d presentLag=%d worldScale=%.2f menu=%.1fm/%.1fm fitWindow=%d syncEyes=%d/%d eyeOrder=%d symmetric=%d async=%d turn=%d displayPlanes=%d dlssStereo=%d frameLock=%d dashboardFps=%d eyeCant=%.1f debug=%d",
         C.enabled, C.forceNoVsync, C.presentLag, C.worldScale, C.menuDistance, C.menuWidth, C.fitWindow, C.syncEyes,
         C.syncPhase, C.eyeOrder, C.symmetricFrustum, C.asyncSubmit, C.turnReprojection, C.displayPlanes, C.dlssStereo,
-        C.frameLock, C.debugEyeCant, C.debugLog);
+        C.frameLock, C.dashboardFps, C.debugEyeCant, C.debugLog);
 }
 
 int SettingIdCount()

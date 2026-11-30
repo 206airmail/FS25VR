@@ -33,7 +33,8 @@ RESOLUTION
   Nothing to set: the mod sizes the game for the headset by itself (from
   SteamVR's resolution setting). Keep the game's display settings for your
   monitor. If you ran SET VR RESOLUTION.bat with an older version, set the
-  game's resolution back to your monitor's in its display settings.
+  game's resolution back to your monitor's in its display settings (or run
+  UNINSTALL.bat, which restores your old settings, and install again).
 
 IN THE GAME'S GRAPHICS OPTIONS, PLEASE TURN OFF
   - Frame generation (FSR 3 frame generation)
