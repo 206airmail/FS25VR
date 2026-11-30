@@ -78,6 +78,7 @@ const Key kKeys[] = {
     {L"pointerLayer", kInt, &C.pointerLayer, 0, 1, true},
     {L"controllerModel", kBool, &C.controllerModel, 0, 1, true},
     {L"submitDepth", kBool, &C.submitDepth, 0, 1, true},
+    {L"runtimeCentre", kBool, &C.runtimeCentre, 0, 1, true, kLive},
     {L"startInVr", kBool, &C.startInVr, 0, 1, true},
     {L"profile", kBool, &C.profile, 0, 1, false},
     {L"forceRender", kBool, &C.forceRender, 0, 1, false},

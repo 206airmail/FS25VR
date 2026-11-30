@@ -272,6 +272,7 @@ struct State {
     // hudFollow=2 (compositor): the panel's heading around the recentred position, and whether it
     // is turning after the head (until it is nearly in front again)
     float          hudYaw = 0;
+    bool           centreLogged = false;
     bool           hudYawSet = false;
     bool           hudTurning = false;
     UINT           hudFailW = 0, hudFailH = 0, hudFailMask = 0;  // size whose HUD swapchain build failed, and which copy counts (bit 1: one, bit 2: two) failed
@@ -364,7 +365,7 @@ struct State {
     int            nextSlot = 0;
 
     XrPosef        recenter{{0, 0, 0, 1}, {0, 0, 0}};
-    bool           recenterPending = true;
+    bool           recenterPending = false;  // true: recentre to the head at the next frame (the runtime's centre is the identity)
 
     UINT           bbW = 0, bbH = 0;
     UINT           recW = 0, recH = 0;   // runtime's recommended per-eye resolution
@@ -1763,7 +1764,14 @@ void PollEvents()
                 bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
                 if (XR_SUCCEEDED(xrBeginSession(S.session, &bi))) {
                     S.running = true;
-                    S.recenterPending = true;
+                    if (g_config.runtimeCentre) {
+                        // the centre stays what it is: the runtime's at the first start, the current one after a flat switch
+                        if (!S.centreLogged) Log("recentre: using the runtime's centre (SteamVR seated position)");
+                        S.centreLogged = true;
+                    } else {
+                        Log("recentre: runtimeCentre=0, recentring to the head (old behaviour)");
+                        S.recenterPending = true;
+                    }
                     snprintf(S.status, sizeof(S.status), "running");
                 }
             } else if (e->state == XR_SESSION_STATE_STOPPING) {
@@ -1799,7 +1807,16 @@ void PollEvents()
             S.nextInitAttempt = S.presentCount + 600;
             break;
         case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING:
-            S.recenterPending = true;
+            if (((XrEventDataReferenceSpaceChangePending*)&ev)->referenceSpaceType != XR_REFERENCE_SPACE_TYPE_LOCAL) break;
+            if (g_config.runtimeCentre) {
+                // the user reset the seated position in SteamVR: that is the new centre
+                S.recenter = XrPosef{{0, 0, 0, 1}, {0, 0, 0}};
+                S.recenterPending = false;
+                S.hudYawSet = false;
+                Log("recentre: the runtime's centre changed; using it (SteamVR seated position)");
+            } else {
+                S.recenterPending = true;
+            }
             break;
         case XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED:
             ctl::OnProfileChanged(S.session);
@@ -4202,9 +4219,13 @@ void SetTurn(double renderYaw, double liveYaw, double key, int context)
     }
 }
 
-void RequestRecenter()
+void RequestRecenter(bool automatic)
 {
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    // the mod's start-up recentre: not with the runtime's centre (only the user's own Left Alt + R recentres)
+    if (automatic && g_config.runtimeCentre) return;
+    if (!S.running) return;  // (Left Alt + R on the flat screen: nothing to recentre, and VR keeps its centre)
+    Log("recentre: to the head%s", automatic ? " (game start)" : "");
     S.recenterPending = true;
 }
 
