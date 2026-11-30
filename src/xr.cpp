@@ -3189,7 +3189,17 @@ void CompositorFrame()
                 }
                 // submitDepth: each eye's depth (the scene depth at its own size, the DLSS input: its
                 // rectangle maps onto the whole eye image)
-                if (S.depthValid && S.depthChain[0].handle && S.depthChain[1].handle) {
+                // not while the session is only VISIBLE (the SteamVR dashboard is up): with depth layers
+                // the dashboard all but froze the game and itself (2026-11-29: xrEndFrame 250-320 ms, game
+                // GPU frames of seconds); the dashboard needs no positional reprojection of the scene
+                const bool depthFocused = S.sessionState == XR_SESSION_STATE_FOCUSED;
+                if (S.depthValid && !depthFocused) {
+                    static bool pausedLogged = false;
+                    if (!pausedLogged)
+                        Log("depth: not submitted while the session is not focused (SteamVR dashboard); resumes when it is");
+                    pausedLogged = true;
+                }
+                if (S.depthValid && depthFocused && S.depthChain[0].handle && S.depthChain[1].handle) {
                     for (int e = 0; e < 2; e++) {
                         XrCompositionLayerDepthInfoKHR& d = depthInfo[e];
                         d.subImage.swapchain = S.depthChain[e].handle;
