@@ -94,8 +94,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         ApplyFlat(hwnd, wp != 0);
         return 0;
     }
-    if (msg == WM_SIZE && wp != SIZE_MINIMIZED && g_restorePending && g_flatMsg)
+    if (msg == WM_SIZE && wp != SIZE_MINIMIZED && g_restorePending && g_flatMsg) {
+        g_restorePending = false;  // one post (ApplyFlat sets it again if still minimised)
         PostMessageW(hwnd, g_flatMsg, 0, 0);  // the deferred VR restore (ApplyFlat)
+    }
     if (msg == WM_GETMINMAXINFO && g_sizing && !Active(hwnd)) {
         // SDL holds a window it did not make resizable at its current size: let our resize through
         LRESULT r = CallWindowProcW(g_origProc, hwnd, msg, wp, lp);
@@ -452,7 +454,11 @@ void EnsureSubclass(HWND hwnd)
     g_origProc = cur;  // set before WndProc can run on it
     SetLastError(0);
     if (!SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)WndProc) && GetLastError()) {
-        Log("window: subclassing the game window failed (%lu)", GetLastError());
+        static int failLogs = 0;
+        if (failLogs < 5) {
+            failLogs++;
+            Log("window: subclassing the game window failed (%lu)", GetLastError());
+        }
         return;
     }
     g_procHwnd = hwnd;
@@ -614,6 +620,14 @@ bool FlatDisplayBusy()
 {
     const ULONGLONG until = g_restoreUntil;
     if (!until) return false;
+    // a deferred restore whose flat window is gone or replaced: nothing will restore it
+    const HWND fh = g_flatHwnd.load();
+    if (fh && (!IsWindow(fh) || (g_gameHwnd && g_gameHwnd != fh))) {
+        g_flatHwnd = nullptr;
+        g_restoreUntil = 0;
+        Log("flat window: the flat window is gone or replaced; VR starts without restoring it");
+        return false;
+    }
     if (GetTickCount64() < until) return true;
     g_restoreUntil = 0;
     Log("flat window: the game did not return to %ux%u within 3 s; VR starts anyway", g_restoreW.load(),
