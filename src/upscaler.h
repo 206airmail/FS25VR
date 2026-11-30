@@ -16,3 +16,9 @@ bool InstallUpscalerHooks(bool final);
 bool UpscalerDispatchedRecently();
 // The dlssStereo mode in effect (0 when off or when the engine code was not found).
 int DlssStereoActive();
+
+// Any temporal upscaler: after a run-time window size change (flat <-> VR, the headset's resolution)
+// the engine keeps its motion vector target at the old size; this asks it to rebuild the upscaler
+// once the size holds (see upscaler.cpp). Same two-phase install; WatchUpscalerTargets every Present.
+bool InstallUpscalerTargetWatch(bool final);
+void WatchUpscalerTargets();

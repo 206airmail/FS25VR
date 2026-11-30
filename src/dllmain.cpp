@@ -28,6 +28,7 @@ static void Startup(HMODULE self)
     InstallEyeSync(false);
     InstallDisplayPlanes(false);
     InstallUpscalerHooks(false);
+    InstallUpscalerTargetWatch(false);
 }
 
 BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID)

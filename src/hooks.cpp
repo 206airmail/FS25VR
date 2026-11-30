@@ -58,6 +58,7 @@ HRESULT STDMETHODCALLTYPE Hook_Present(IDXGISwapChain* self, UINT sync, UINT fla
 {
     if (t_inPresent || (flags & DXGI_PRESENT_TEST)) return o_Present(self, sync, flags);
     t_inPresent++;
+    WatchUpscalerTargets();
     vr::OnPresent(self);
     HRESULT hr = o_Present(self, SyncInterval(sync), flags);
     vr::OnPostPresent();
@@ -70,6 +71,7 @@ HRESULT STDMETHODCALLTYPE Hook_Present1(IDXGISwapChain1* self, UINT sync, UINT f
 {
     if (t_inPresent || (flags & DXGI_PRESENT_TEST)) return o_Present1(self, sync, flags, params);
     t_inPresent++;
+    WatchUpscalerTargets();
     vr::OnPresent(self);
     HRESULT hr = o_Present1(self, SyncInterval(sync), flags, params);
     vr::OnPostPresent();
@@ -159,6 +161,7 @@ void LateGameInit()
     InstallEyeSync(true);
     InstallDisplayPlanes(true);
     InstallUpscalerHooks(true);
+    InstallUpscalerTargetWatch(true);
     CheckProfileDir();
     InstallWindowHooks();  // re-applies import hooks a wrapper may have overwritten
 }
