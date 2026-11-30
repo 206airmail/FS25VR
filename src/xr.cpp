@@ -20,6 +20,7 @@
 #include "window.h"
 
 #include <dxgi1_4.h>
+#include <tlhelp32.h>
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 
@@ -333,6 +334,19 @@ struct State {
     uint64_t       statOnTime = 0, statLate = 0, statDropped = 0, statOverrun = 0, statLockFrames = 0;
     double         tLockSleep = 0;       // game thread time paced away (seconds, stats window)
     int            dashFps = 0;          // game frames capped to this while the SteamVR dashboard is open (0: not)
+    // diagnostics (DiagUpdate, compositor thread): a summary of each dashboard open and of each
+    // session's first 30 s, from running totals that are never reset
+    LARGE_INTEGER  visibleAt{};          // the session went VISIBLE (event read)
+    LARGE_INTEGER  dashEngagedAt{};      // DashboardFps last turned its cap on
+    LARGE_INTEGER  sessionRunAt{};       // xrBeginSession succeeded (0: its period was summarised)
+    LARGE_INTEGER  lastPostPresent{};    // game thread, after the game's last Present
+    uint64_t       gameFramesTot = 0;    // game Presents
+    double         cWaitTot = 0, cEndTot = 0;  // compositor xrWaitFrame / xrEndFrame seconds
+    double         tHeldTot = 0;         // seconds the game thread was held (dashboardHold), finished holds
+    LARGE_INTEGER  holdSince{};          // the hold in progress began (0: none)
+    bool           schedLogPending = false;  // LogGpuScheduling at the session-start summary (outside the lock)
+    bool           holdLogged = false;   // "held" logged for this open
+    int            holdPass = 0;         // game frames still let through after a hold timed out
     // live heading reported by the mod every game frame, newest last
     TurnSample     turn[kTurnSamples]{};
     int            turnCount = 0;
@@ -1041,6 +1055,7 @@ void DestroySession()
     S.periodOdd = 0;
     S.sessionState = XR_SESSION_STATE_UNKNOWN;
     S.exitAt.QuadPart = 0;
+    S.sessionRunAt.QuadPart = 0;
 }
 
 bool InitGpu()
@@ -1786,6 +1801,7 @@ void PollEvents()
             if (e->session != S.session) break;  // (of a session already destroyed, e.g. by the VR mode key)
             S.sessionState = e->state;
             Log("OpenXR session state %d", e->state);
+            if (e->state == XR_SESSION_STATE_VISIBLE) S.visibleAt = Now();
             if (e->state == XR_SESSION_STATE_READY && S.vrOff) {
                 // switched to the flat screen meanwhile: never begun (ApplyVrMode ends it)
             } else if (e->state == XR_SESSION_STATE_READY) {
@@ -1793,6 +1809,7 @@ void PollEvents()
                 bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
                 if (XR_SUCCEEDED(xrBeginSession(S.session, &bi))) {
                     S.running = true;
+                    S.sessionRunAt = Now();
                     if (g_config.runtimeCentre) {
                         // the centre stays what it is: the runtime's at the first start, the current one after a flat switch
                         if (!S.centreLogged) Log("recentre: using the runtime's centre (SteamVR seated position)");
@@ -2663,6 +2680,73 @@ void ApplyVrMode(std::unique_lock<std::recursive_mutex>& lock)
 
 namespace vr {
 
+// Read-only GPU scheduling facts for the dashboard / slow-session diagnostics: the game queue's
+// priority, hardware-accelerated GPU scheduling (HAGS) and the GPU scheduling priority class of
+// this process and of SteamVR's compositor. Nothing is changed. Once per new queue.
+void LogGpuScheduling(ID3D12CommandQueue* queue, ID3D12Device* dev)
+{
+    const D3D12_COMMAND_QUEUE_DESC qd = queue->GetDesc();
+    char hags[64] = "unknown";
+    char ours[32] = "unknown", comp[48] = "not running";
+    // D3DKMT (gdi32), declared here: d3dkmthk.h needs the WDK's NTSTATUS setup
+    struct OpenFromLuid { LUID luid; UINT hAdapter; };
+    struct QueryInfo { UINT hAdapter; int type; void* data; UINT size; };
+    struct CloseInfo { UINT hAdapter; };
+    using PfnOpen = LONG(APIENTRY*)(OpenFromLuid*);
+    using PfnQuery = LONG(APIENTRY*)(const QueryInfo*);
+    using PfnClose = LONG(APIENTRY*)(const CloseInfo*);
+    using PfnPrio = LONG(APIENTRY*)(HANDLE, int*);
+    HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+    if (!gdi) gdi = LoadLibraryW(L"gdi32.dll");
+    auto open = gdi ? (PfnOpen)GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid") : nullptr;
+    auto query = gdi ? (PfnQuery)GetProcAddress(gdi, "D3DKMTQueryAdapterInfo") : nullptr;
+    auto close = gdi ? (PfnClose)GetProcAddress(gdi, "D3DKMTCloseAdapter") : nullptr;
+    auto prio = gdi ? (PfnPrio)GetProcAddress(gdi, "D3DKMTGetProcessSchedulingPriorityClass") : nullptr;
+    if (open && query && close) {
+        OpenFromLuid o{dev->GetAdapterLuid(), 0};
+        if (open(&o) == 0) {
+            UINT caps = 0;  // D3DKMT_WDDM_2_7_CAPS: bit 0 supported, 1 enabled, 2 enabled by default
+            QueryInfo q{o.hAdapter, 70 /* KMTQAITYPE_WDDM_2_7_CAPS */, &caps, sizeof(caps)};
+            const LONG st = query(&q);
+            if (st == 0)
+                snprintf(hags, sizeof(hags), "%s (supported %d, default %d)", caps & 2 ? "on" : "off", caps & 1,
+                         (caps >> 2) & 1);
+            else
+                snprintf(hags, sizeof(hags), "query failed 0x%08lx", (unsigned long)st);
+            CloseInfo c{o.hAdapter};
+            close(&c);
+        }
+    }
+    static const char* const kClass[] = {"idle", "below normal", "normal", "above normal", "high", "realtime"};
+    auto className = [](int c) { return c >= 0 && c < 6 ? kClass[c] : "?"; };
+    if (prio) {
+        int c = -1;
+        if (prio(GetCurrentProcess(), &c) == 0) snprintf(ours, sizeof(ours), "%s", className(c));
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W pe{sizeof(pe)};
+            for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
+                if (_wcsicmp(pe.szExeFile, L"vrcompositor.exe") != 0) continue;
+                HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pe.th32ProcessID);
+                if (!h) h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+                int cc = -1;
+                LONG st = h ? prio(h, &cc) : -1;
+                if (h && st == 0) snprintf(comp, sizeof(comp), "%s", className(cc));
+                else snprintf(comp, sizeof(comp), "unreadable (%s)", h ? "query failed" : "no access");
+                if (h) CloseHandle(h);
+                break;
+            }
+            CloseHandle(snap);
+        }
+    }
+    Log("gpu scheduling: game queue priority %d (%s), HAGS %s; GPU priority class: game %s, vrcompositor %s; "
+        "process priority 0x%lx; the bridge makes no residency calls (MakeResident/Evict)",
+        qd.Priority, qd.Priority >= D3D12_COMMAND_QUEUE_PRIORITY_GLOBAL_REALTIME ? "realtime"
+                     : qd.Priority >= D3D12_COMMAND_QUEUE_PRIORITY_HIGH         ? "high"
+                                                                                : "normal",
+        hags, ours, comp, (unsigned long)GetPriorityClass(GetCurrentProcess()));
+}
+
 void OnSwapChainCreated(ID3D12CommandQueue* queue, IDXGISwapChain* swap)
 {
     // called from the swap chain creation hook, never with S.mtx already held (StopCompositor
@@ -2708,6 +2792,7 @@ void OnSwapChainCreated(ID3D12CommandQueue* queue, IDXGISwapChain* swap)
         if (S.queue) S.queue->Release();
         queue->AddRef();
         S.queue = queue;
+        LogGpuScheduling(queue, dev);
     }
     Log("swap chain created (queue %p, device %p)", queue, dev);
     prof::Init(dev, queue);
@@ -3615,6 +3700,8 @@ void CompositorFrame()
     S.cBegin += tb;
     S.cAcquire += ta;
     S.cEnd += te;
+    S.cWaitTot += tw;
+    S.cEndTot += te;
     S.cEyeImages += (copy[0] ? 1 : 0) + (copy[1] ? 1 : 0);
     if (g_config.profile) {
         if (!S.compCsv) {
@@ -3635,16 +3722,152 @@ void CompositorFrame()
 }
 
 // Async mode: the OpenXR frame loop runs here at the headset's rate, independent of the game.
+bool QueryVram(double& useMb, double& budgetMb, double& sharedMb);
+void LogGpuScheduling(ID3D12CommandQueue* queue, ID3D12Device* dev);
+
+// Diagnostics periods: 0 = the session not focused (the SteamVR dashboard, or VISIBLE at a session
+// start), 1 = a session's first 30 s. Running line every 2 s, summary at the end. Compositor
+// thread (it keeps running while the game thread stalls), state lock held.
+struct DiagPeriod {
+    bool          on = false;
+    LARGE_INTEGER t0{}, tLine{};
+    // running totals at the start and at the last line
+    uint64_t      games0 = 0, gamesL = 0, comp0 = 0, compL = 0;
+    double        wait0 = 0, waitL = 0, end0 = 0, endL = 0, held0 = 0, heldL = 0;
+    prof::Totals  gpu0{}, gpuL{};
+    double        maxFrame = 0, maxFrameL = 0;  // longest game frame (s): period / since the last line (game thread)
+    double        engage = -1;                  // s from VISIBLE to the pacing cap (-1: not engaged)
+};
+DiagPeriod g_diag[2];
+const char* const kDiagName[2] = {"dashboard", "session start"};
+
+void DiagLine(DiagPeriod& p, int which, const char* head, double sec, uint64_t games, double maxFrame, uint64_t comp,
+              double wait, double end, double held, const prof::Totals& gpu, const prof::Totals& gpuFrom,
+              double openFrame)
+{
+    char gpuText[96] = "GPU n/a (profile=0)";
+    if (prof::Enabled()) {
+        const uint64_t n = gpu.samples - gpuFrom.samples;
+        if (n)
+            snprintf(gpuText, sizeof(gpuText), "GPU game %.1f ms, VR copy %.2f ms per frame (%llu timed)",
+                     (gpu.gpuFrame - gpuFrom.gpuFrame) / n, (gpu.gpuVr - gpuFrom.gpuVr) / n, (unsigned long long)n);
+        else
+            snprintf(gpuText, sizeof(gpuText), "GPU no frame timed");
+    }
+    char engage[64];
+    if (which != 0) snprintf(engage, sizeof(engage), "%s", S.sessionState == XR_SESSION_STATE_FOCUSED ? "focused" : "not focused");
+    else if (p.engage >= 0) snprintf(engage, sizeof(engage), "pacing engaged after %.0f ms", p.engage * 1000);
+    else snprintf(engage, sizeof(engage), "pacing %s", g_config.dashboardFps > 0 ? "not engaged" : "off (dashboardFps=0)");
+    double use = 0, budget = 0, shared = 0;
+    const bool vram = QueryVram(use, budget, shared);
+    const double cn = (double)std::max<uint64_t>(1, comp);
+    Log("diag %s %s %.1f s: game %llu frames (%.1f/s, avg %.0f ms, longest %.0f ms, current %.0f ms), %s; "
+        "headset %.1f fps, xrWaitFrame %.1f ms, xrEndFrame %.1f ms; %s; held %.0f%%; vram %.0f/%.0f MB (%.0f%%)%s",
+        kDiagName[which], head, sec, (unsigned long long)games, sec > 0 ? games / sec : 0.0,
+        games ? sec / games * 1000 : 0.0, maxFrame * 1000, openFrame * 1000, gpuText, sec > 0 ? comp / sec : 0.0,
+        wait / cn * 1000, end / cn * 1000, engage, sec > 0 ? 100.0 * held / sec : 0.0, use, budget,
+        budget > 0 ? 100.0 * use / budget : 0.0, vram ? "" : " (no query)");
+}
+
+void DiagUpdate(const prof::Totals& gpu, bool stopping)
+{
+    const LARGE_INTEGER now = Now();
+    const bool live = !stopping && S.session && S.running && !S.vrOff && !S.fatal;
+    const double held = S.tHeldTot + (S.holdSince.QuadPart ? Seconds(S.holdSince, now) : 0.0);
+    const bool want[2] = {live && S.sessionState == XR_SESSION_STATE_VISIBLE,
+                          live && S.sessionRunAt.QuadPart && Seconds(S.sessionRunAt, now) < 30.0};
+    const double openFrame = S.lastPostPresent.QuadPart ? Seconds(S.lastPostPresent, now) : 0.0;
+    for (int i = 0; i < 2; i++) {
+        DiagPeriod& p = g_diag[i];
+        if (want[i] && !p.on) {
+            p = DiagPeriod{};
+            p.on = true;
+            p.t0 = p.tLine = i == 1 ? S.sessionRunAt : S.visibleAt.QuadPart ? S.visibleAt : now;
+            p.games0 = p.gamesL = S.gameFramesTot;
+            p.comp0 = p.compL = S.compTotal;
+            p.wait0 = p.waitL = S.cWaitTot;
+            p.end0 = p.endL = S.cEndTot;
+            p.held0 = p.heldL = held;
+            p.gpu0 = p.gpuL = gpu;
+            continue;
+        }
+        if (!p.on) continue;
+        if (i == 0 && p.engage < 0 && S.dashFps && S.dashEngagedAt.QuadPart >= p.t0.QuadPart)
+            p.engage = Seconds(p.t0, S.dashEngagedAt);
+        if (!want[i]) {
+            const char* why = !live ? "ended (VR stopped)" : i == 0 ? "closed after" : "summary, first";
+            DiagLine(p, i, why, Seconds(p.t0, now), S.gameFramesTot - p.games0, std::max(p.maxFrame, openFrame),
+                     S.compTotal - p.comp0, S.cWaitTot - p.wait0, S.cEndTot - p.end0, held - p.held0, gpu, p.gpu0,
+                     openFrame);
+            p.on = false;
+            if (i == 1) {
+                S.sessionRunAt.QuadPart = 0;  // once per session
+                int chains = 0;
+                for (const Chain* c : {&S.eyes[0], &S.eyes[1], &S.quad, &S.hud, &S.depthChain[0], &S.depthChain[1]})
+                    chains += c->handle != XR_NULL_HANDLE;
+                Log("diag session start: render %ux%u, eye swapchains %ux%u, %d OpenXR swapchains", S.bbW, S.bbH,
+                    S.eyes[0].w, S.eyes[0].h, chains);
+                S.schedLogPending = true;  // (SteamVR's compositor runs now; logged outside the lock)
+            }
+            continue;
+        }
+        if (Seconds(p.tLine, now) >= 2.0) {
+            char head[32];
+            snprintf(head, sizeof(head), "+%.0f s, last", Seconds(p.t0, now));
+            DiagLine(p, i, head, Seconds(p.tLine, now), S.gameFramesTot - p.gamesL, std::max(p.maxFrameL, openFrame),
+                     S.compTotal - p.compL, S.cWaitTot - p.waitL, S.cEndTot - p.endL, held - p.heldL, gpu, p.gpuL,
+                     openFrame);
+            p.tLine = now;
+            p.gamesL = S.gameFramesTot;
+            p.compL = S.compTotal;
+            p.waitL = S.cWaitTot;
+            p.endL = S.cEndTot;
+            p.heldL = held;
+            p.gpuL = gpu;
+            p.maxFrameL = 0;
+        }
+    }
+}
+
+// Game thread, state lock held, after each game Present: the game frame time for the periods.
+void DiagGameFrame(LARGE_INTEGER now)
+{
+    if (S.lastPostPresent.QuadPart) {
+        const double d = Seconds(S.lastPostPresent, now);
+        for (DiagPeriod& p : g_diag)
+            if (p.on) p.maxFrame = std::max(p.maxFrame, d), p.maxFrameL = std::max(p.maxFrameL, d);
+    }
+    S.lastPostPresent = now;
+    S.gameFramesTot++;
+}
+
 void CompositorLoop()
 {
     Log("compositor thread started");
     while (S.compRun) {
         bool running;
+        ID3D12CommandQueue* schedQueue = nullptr;
+        ID3D12Device* schedDevice = nullptr;
+        // (outside the state lock: the profiler's own lock is never taken inside it)
+        const prof::Totals gpu = prof::Enabled() ? prof::GetTotals() : prof::Totals{};
         {
             std::lock_guard<std::recursive_mutex> lock(S.mtx);
             PollEvents();
-            if (!S.session) break;
+            DiagUpdate(gpu, false);
+            if (S.schedLogPending && S.queue && S.device) {
+                schedQueue = S.queue, schedDevice = S.device;
+                schedQueue->AddRef(), schedDevice->AddRef();
+            }
+            S.schedLogPending = false;
+            if (!S.session) {
+                if (schedQueue) schedQueue->Release(), schedDevice->Release();
+                break;
+            }
             running = S.running;
+        }
+        if (schedQueue) {  // a process snapshot: not with the game waiting on the lock
+            LogGpuScheduling(schedQueue, schedDevice);
+            schedQueue->Release(), schedDevice->Release();
         }
         if (!running) {
             Sleep(10);
@@ -3652,7 +3875,9 @@ void CompositorLoop()
         }
         CompositorFrame();
     }
+    const prof::Totals gpu = prof::Enabled() ? prof::GetTotals() : prof::Totals{};
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    DiagUpdate(gpu, true);  // open periods end here (a restarted compositor starts new ones)
     S.compAlive = false;
     S.compStopped.notify_all();
     Log("compositor thread stopped");
@@ -3763,10 +3988,13 @@ void PostPresentLocked();
 // The GPU's local (dedicated) memory: what the game process uses against the budget Windows gives it
 // (usage above the budget = paging, multi-second stalls). Logged with the 10 s stats and when the
 // SteamVR dashboard opens or closes. Game thread.
-void LogVram(const char* when)
+// Any thread (the compositor's diagnostics too).
+bool QueryVram(double& useMb, double& budgetMb, double& sharedMb)
 {
+    static std::mutex m;
     static IDXGIAdapter3* adapter = nullptr;
     static bool failed = false;
+    std::lock_guard<std::mutex> lock(m);
     if (!adapter && !failed && S.device) {
         IDXGIFactory4* f = nullptr;
         if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&f)))) {
@@ -3778,14 +4006,23 @@ void LogVram(const char* when)
             Log("vram: no adapter query (IDXGIAdapter3)");
         }
     }
-    if (!adapter) return;
+    if (!adapter) return false;
     DXGI_QUERY_VIDEO_MEMORY_INFO local{}, shared{};
-    if (FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local))) return;
-    adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &shared);
+    if (FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local))) return false;
+    if (FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &shared))) shared = {};
     const double mb = 1.0 / (1024.0 * 1024.0);
+    useMb = local.CurrentUsage * mb;
+    budgetMb = local.Budget * mb;
+    sharedMb = shared.CurrentUsage * mb;
+    return true;
+}
+
+void LogVram(const char* when)
+{
+    double use = 0, budget = 0, shared = 0;
+    if (!QueryVram(use, budget, shared)) return;
     Log("  vram%s%s: game uses %.0f of a %.0f MB budget (%.0f%%)%s; shared %.0f MB", when ? " " : "", when ? when : "",
-        local.CurrentUsage * mb, local.Budget * mb, local.Budget ? 100.0 * local.CurrentUsage / local.Budget : 0.0,
-        local.CurrentUsage > local.Budget ? " OVER BUDGET: paging" : "", shared.CurrentUsage * mb);
+        use, budget, budget > 0 ? 100.0 * use / budget : 0.0, use > budget ? " OVER BUDGET: paging" : "", shared);
 }
 
 // The SteamVR dashboard is open (session VISIBLE: shown, but without input focus): the game's frame
@@ -3801,7 +4038,9 @@ int DashboardFps()
                         : 0;
     if (fps != S.dashFps) {
         if (fps) {
-            Log("dashboard: game paced to %d fps while the SteamVR dashboard is open", fps);
+            S.dashEngagedAt = Now();
+            Log("dashboard: game paced to %d fps while the SteamVR dashboard is open (%.0f ms after it went VISIBLE)", fps,
+                S.visibleAt.QuadPart ? Seconds(S.visibleAt, S.dashEngagedAt) * 1000 : -1.0);
             LogVram("at dashboard open");
         } else {
             Log("dashboard: closed, normal pacing");
@@ -3822,6 +4061,14 @@ int DashboardFps()
 // open (DashboardFps) N is at least the headset frames per capped game frame, and the controller
 // learns nothing from those frames; without the frame lock the game sleeps to 1 / cap after the
 // start of its last frame.
+// dashboardHold experiment: the dashboard is open (session VISIBLE) and the compositor thread keeps
+// the headset fed with the last images. State lock held.
+bool HoldWanted()
+{
+    return g_config.dashboardHold > 0 && S.async && S.compAlive && S.compRun && S.session && S.running && !S.vrOff &&
+           !S.fatal && S.sessionState == XR_SESSION_STATE_VISIBLE;
+}
+
 LONGLONG NextSlot(bool stereo)
 {
     const bool want = FrameLockWanted(stereo);
@@ -3830,6 +4077,7 @@ LONGLONG NextSlot(bool stereo)
         S.lockOn = want;
     }
     const int dash = DashboardFps();
+    const bool held = HoldWanted();  // dashboardHold: no evidence either
     if (!want) {
         S.slot = -1;
         if (!dash || !S.tFrameStart.QuadPart) return 0;
@@ -3845,14 +4093,14 @@ LONGLONG NextSlot(bool stereo)
     if (t > S.tick + 2 * lockN + 2) t = S.tick + 1;  // stale (e.g. the clock restarted)
     if (TickQpc(t) + phase < now) {
         if (S.slot >= 0) {
-            if (!dash) S.winOverruns++;
+            if (!dash && !held) S.winOverruns++;
             S.statOverrun++;
         }
         int64_t ahead = (int64_t)std::ceil((double)(now - phase - S.tickQpc.QuadPart) / perTick);
         t = S.tick + std::max<int64_t>(0, ahead);
     }
     S.slot = t;
-    if (!dash) S.winFrames++;
+    if (!dash && !held) S.winFrames++;
     S.statLockFrames++;
     return TickQpc(t) + phase;
 }
@@ -3878,28 +4126,90 @@ void SleepUntil(LONGLONG qpc)
     Sleep(std::max<DWORD>(1, (DWORD)(ns / 1e6)));
 }
 
+// Game thread, no lock held: with dashboardHold, holds the game after its Present (so it queues no
+// new GPU work) until the session is focused again, VR stops, or dashboardHold seconds pass (then
+// this frame and the next go on: a pair with alternating eyes). Never longer than 4 s (the key's
+// limit): the game's window would count as hung at 5 s without its messages.
+void HoldForDashboard()
+{
+    {
+        std::lock_guard<std::recursive_mutex> lock(S.mtx);
+        if (!HoldWanted()) {
+            S.holdLogged = false;
+            S.holdPass = 0;
+            return;
+        }
+        if (S.holdPass > 0) {
+            S.holdPass--;
+            return;
+        }
+        if (!S.holdLogged) {
+            Log("dashboard: game held after Present (dashboardHold=%d: one game frame pair every %d s)",
+                g_config.dashboardHold, g_config.dashboardHold);
+            S.holdLogged = true;
+        }
+    }
+    const LARGE_INTEGER h0 = Now();
+    {
+        std::lock_guard<std::recursive_mutex> lock(S.mtx);
+        S.holdSince = h0;
+    }
+    const double limit = std::clamp(g_config.dashboardHold, 1, 4);
+    const char* why = nullptr;  // (null: timed out)
+    while (true) {
+        Sleep(5);
+        std::lock_guard<std::recursive_mutex> lock(S.mtx);
+        if (!HoldWanted()) {
+            why = S.sessionState == XR_SESSION_STATE_FOCUSED ? "focused" : "VR stopped or not visible";
+            break;
+        }
+        if (Seconds(h0, Now()) >= limit) {
+            S.holdPass = 1;
+            break;
+        }
+    }
+    const LARGE_INTEGER h1 = Now();
+    std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    S.tHeldTot += Seconds(h0, h1);
+    S.holdSince.QuadPart = 0;
+    S.slot = -1;  // the frame lock's slot is long past: start again
+    if (why) {
+        Log("dashboard: hold released (%s) after %.0f ms", why, Seconds(h0, h1) * 1000);
+        S.holdLogged = false;
+        if (!S.dashFps) {  // (with dashboardFps DashboardFps does this when the dashboard closes)
+            ResetWindow(S.tick);
+            S.probeGrace = true;
+        }
+    }
+}
+
 void OnPostPresent()
 {
     LONGLONG wake = 0;
+    bool hold = false;
     {
         LARGE_INTEGER lockStart = Now();
         std::lock_guard<std::recursive_mutex> lock(S.mtx);
         S.tLockWait += Seconds(lockStart, Now());
+        DiagGameFrame(lockStart);
         const bool stereo = S.cur.eye >= 0 && S.curBoth;  // the frame just presented (LogStats resets it)
         PostPresentLocked();
         wake = NextSlot(stereo);
-        if (!wake) {
+        hold = HoldWanted();
+        if (!hold) S.holdLogged = false, S.holdPass = 0;
+        if (!wake && !hold) {
             S.tFrameStart = Now();
             return;
         }
     }
     // paced: wait without the state lock (the compositor and the mod's view queries need it)
     LARGE_INTEGER s0 = Now();
-    for (int i = 0; i < 8 && Now().QuadPart < wake; i++) SleepUntil(wake);
+    for (int i = 0; wake && i < 8 && Now().QuadPart < wake; i++) SleepUntil(wake);
     LARGE_INTEGER s1 = Now();
+    if (hold) HoldForDashboard();  // (its time is not pacing: diag lines report it as held)
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
     S.tLockSleep += Seconds(s0, s1);
-    S.tFrameStart = s1;
+    S.tFrameStart = Now();
 }
 
 void PostPresentLocked()

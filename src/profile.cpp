@@ -45,6 +45,7 @@ double                g_lastRunFrame = 0;
 FILE*                 g_csv = nullptr;
 Summary               g_sum;
 int                   g_sumL = 0, g_sumR = 0;
+Totals                g_tot;
 
 using PFN_ECL = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 PFN_ECL o_ECL = nullptr;
@@ -132,6 +133,9 @@ void Process()
             g_sum.gpuFrame += gpuFrame;
             g_sum.gpuVr += gpuVr;
             g_sum.samples++;
+            g_tot.gpuFrame += gpuFrame;
+            g_tot.gpuVr += gpuVr;
+            g_tot.samples++;
             if (c.eye == 0) g_sum.gpuFrameL += gpuFrame, g_sum.runFrameL += c.runFrame * 1000, g_sumL++;
             if (c.eye == 1) g_sum.gpuFrameR += gpuFrame, g_sum.runFrameR += c.runFrame * 1000, g_sumR++;
         }
@@ -274,6 +278,12 @@ Summary TakeSummary()
     g_sum = Summary{};
     g_sumL = g_sumR = 0;
     return r;
+}
+
+Totals GetTotals()
+{
+    std::lock_guard<std::mutex> lock(g_mtx);
+    return g_tot;
 }
 
 } // namespace prof

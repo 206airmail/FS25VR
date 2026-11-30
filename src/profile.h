@@ -33,4 +33,12 @@ struct Summary {
 };
 Summary TakeSummary();
 
+// Running totals since the start (never reset; ms sums): the difference of two gives a period's
+// averages (the dashboard / session-start diagnostics). Any thread.
+struct Totals {
+    double   gpuFrame = 0, gpuVr = 0;
+    uint64_t samples = 0;
+};
+Totals GetTotals();
+
 } // namespace prof

@@ -87,6 +87,7 @@ const Key kKeys[] = {
     {L"debugEyeCant", kFloat, &C.debugEyeCant, -30.0f, 30.0f, false},
     {L"deferPatches", kBool, &C.deferPatches, 0, 1, false},
     {L"debugLog", kBool, &C.debugLog, 0, 1, true, kLive},
+    {L"dashboardHold", kInt, &C.dashboardHold, 0, 4, false},  // experiment; read per game frame
 };
 
 // Keys of older versions that are gone (no effect now): skipped without a warning. The four fixed
@@ -473,10 +474,10 @@ void LoadConfig()
     Log("config: hudLayer=%d hudFollow=%d (%.0f deg) hud=%.2fm away, %.1f deg = %.2fm wide, %.2fm up", C.hudLayer, C.hudFollow,
         C.hudFollowAngle, C.hudDistance, C.hudSize, C.hudWidth, C.hudHeight);
     Log("config: menu screen %.2fm away, %.1f deg = %.2fm wide", C.menuDistance, C.menuSize, C.menuWidth);
-    Log("config: enabled=%d forceNoVsync=%d presentLag=%d worldScale=%.2f menu=%.1fm/%.1fm fitWindow=%d syncEyes=%d/%d eyeOrder=%d symmetric=%d async=%d turn=%d displayPlanes=%d dlssStereo=%d frameLock=%d dashboardFps=%d eyeCant=%.1f debug=%d",
+    Log("config: enabled=%d forceNoVsync=%d presentLag=%d worldScale=%.2f menu=%.1fm/%.1fm fitWindow=%d syncEyes=%d/%d eyeOrder=%d symmetric=%d async=%d turn=%d displayPlanes=%d dlssStereo=%d frameLock=%d dashboardFps=%d dashboardHold=%d eyeCant=%.1f debug=%d",
         C.enabled, C.forceNoVsync, C.presentLag, C.worldScale, C.menuDistance, C.menuWidth, C.fitWindow, C.syncEyes,
         C.syncPhase, C.eyeOrder, C.symmetricFrustum, C.asyncSubmit, C.turnReprojection, C.displayPlanes, C.dlssStereo,
-        C.frameLock, C.dashboardFps, C.debugEyeCant, C.debugLog);
+        C.frameLock, C.dashboardFps, C.dashboardHold, C.debugEyeCant, C.debugLog);
 }
 
 int SettingIdCount()
