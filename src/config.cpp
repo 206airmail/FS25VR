@@ -68,23 +68,22 @@ const Key kKeys[] = {
     {L"foveationInner", kFloat, &C.foveationInner, 0.1f, 2.0f, true, kLive},
     {L"foveationOuter", kFloat, &C.foveationOuter, 0.1f, 3.0f, true, kLive},
     {L"foveationRate", kInt, &C.foveationRate, 1, 2, true, kLive},
-    // debug / expert (fs25vr.ini)
-    {L"foveationDepthOnly", kBool, &C.foveationDepthOnly, 0, 1, false},
+    {L"foveationDepthOnly", kBool, &C.foveationDepthOnly, 0, 1, true, kLive},  // read per pass
     {L"enabled", kBool, &C.enabled, 0, 1, false},
     {L"forceNoVsync", kBool, &C.forceNoVsync, 0, 1, false},
     {L"presentLag", kInt, &C.presentLag, 0, 64, false},  // xr.cpp clamps to its ring
-    {L"asyncSubmit", kBool, &C.asyncSubmit, 0, 1, false},
-    {L"controllers", kBool, &C.controllers, 0, 1, false},
-    {L"showControllers", kBool, &C.showControllers, 0, 1, false},
-    {L"pointerLayer", kInt, &C.pointerLayer, 0, 1, false},
-    {L"controllerModel", kBool, &C.controllerModel, 0, 1, false},
-    {L"submitDepth", kBool, &C.submitDepth, 0, 1, false},
-    {L"startInVr", kBool, &C.startInVr, 0, 1, false},
+    {L"asyncSubmit", kBool, &C.asyncSubmit, 0, 1, true},
+    {L"controllers", kBool, &C.controllers, 0, 1, true},
+    {L"showControllers", kBool, &C.showControllers, 0, 1, true},
+    {L"pointerLayer", kInt, &C.pointerLayer, 0, 1, true},
+    {L"controllerModel", kBool, &C.controllerModel, 0, 1, true},
+    {L"submitDepth", kBool, &C.submitDepth, 0, 1, true},
+    {L"startInVr", kBool, &C.startInVr, 0, 1, true},
     {L"profile", kBool, &C.profile, 0, 1, false},
     {L"forceRender", kBool, &C.forceRender, 0, 1, false},
     {L"debugEyeCant", kFloat, &C.debugEyeCant, -30.0f, 30.0f, false},
     {L"deferPatches", kBool, &C.deferPatches, 0, 1, false},
-    {L"debugLog", kBool, &C.debugLog, 0, 1, false},
+    {L"debugLog", kBool, &C.debugLog, 0, 1, true, kLive},
 };
 
 // Keys of older versions that are gone (no effect now): skipped without a warning. The four fixed
