@@ -2470,9 +2470,10 @@ void PrepareVrWindow()
 
 // Every Present while a session is open (game thread, under the state lock): the recommended size
 // again every 2 s and at the runtime's views-changed event (SteamVR's resolution setting), and the
-// window's VR size from it. A changed size is applied once it has been stable for 1 s (the setting
-// moves in steps); the first one with the located field of view at once. The engine follows the
-// window, and the swapchains follow the engine's size (EnsureSwapchains).
+// window's VR size from it. A changed size is applied once it has been stable for 1 s with the
+// session focused (the setting moves in steps, on the dashboard); the first one with the located
+// field of view at once. The engine follows the window, and the swapchains follow the engine's
+// size (EnsureSwapchains); upscaler.cpp WatchUpscalerTargets makes the upscaler follow too.
 void UpdateVrSize()
 {
     if (!S.session || S.vrOff || S.fatal || !S.recW || !S.recH) return;
@@ -2503,8 +2504,10 @@ void UpdateVrSize()
     }
     UINT w, h;
     VrTargetSize(w, h);
+    static bool waitLogged = false;
     if (w == S.vrSizeW && h == S.vrSizeH) {
         S.vrCandW = S.vrCandH = 0;
+        waitLogged = false;
         if (S.recScaleKnown) S.vrSizeExact = true;
         return;
     }
@@ -2518,6 +2521,15 @@ void UpdateVrSize()
         S.vrCandSince = now;
         return;
     }
+    // not while the session is unfocused (SteamVR's dashboard: its resolution slider sends a stream
+    // of changes): the 1 s starts once the game has the focus again
+    if (S.sessionState != XR_SESSION_STATE_FOCUSED) {
+        if (!waitLogged) Log("VR window size: %ux%u waits until the session is focused again (dashboard open?)", w, h);
+        waitLogged = true;
+        S.vrCandSince = now;
+        return;
+    }
+    waitLogged = false;
     if (now - S.vrCandSince >= 1000) {
         Log("VR window size: %ux%u -> %ux%u (stable for 1 s)", S.vrSizeW, S.vrSizeH, w, h);
         PublishVrSize(w, h, true);
