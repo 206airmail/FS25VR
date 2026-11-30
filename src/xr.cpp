@@ -2312,6 +2312,7 @@ void BuildStereoFrame(FrameRecord& rec, uint32_t bbW, uint32_t bbH, StereoFrame&
 bool TryInit()
 {
     if (S.fatal || S.vrOff || !S.device || !S.queue) return false;
+    if (FlatDisplayBusy()) return false;  // the window is still on its way back from the flat screen
     if (S.presentCount < S.nextInitAttempt) return false;
     S.nextInitAttempt = S.presentCount + 300;
     if (!InitGpu()) {
@@ -2403,9 +2404,12 @@ void ApplyVrMode(std::unique_lock<std::recursive_mutex>& lock)
         Log("VR mode: switch to VR requested");
         if (S.fatal) {
             Log("VR mode: VR cannot start again in this run (see the earlier lines); flat screen");
-        } else if (!S.session) {
-            S.nextInitAttempt = 0;
-            snprintf(S.status, sizeof(S.status), "starting");
+        } else {
+            FlatDisplay(false);  // the VR window and render size; the session waits for it (TryInit)
+            if (!S.session) {
+                S.nextInitAttempt = 0;
+                snprintf(S.status, sizeof(S.status), "starting");
+            }
         }
         // (a session still ending: a new one once it has ended, see the EXITING event)
     }
@@ -2413,6 +2417,9 @@ void ApplyVrMode(std::unique_lock<std::recursive_mutex>& lock)
         Log("VR mode: the runtime did not end the session within 3 s");
         EndSessionNow(lock, "exit timed out");
     }
+    // the player's flat window (flatWindow) once the session is gone, so no VR frame is copied
+    // from a backbuffer the engine is resizing; the engine follows the window (repeats are no-ops)
+    if (S.vrOff && (!S.session || S.fatal)) FlatDisplay(true);
 }
 
 } // namespace

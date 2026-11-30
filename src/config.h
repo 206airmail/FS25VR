@@ -41,6 +41,8 @@ struct Config {
     int   pointerLayer    = 1;      // the controllers' layer: 0 = a projection layer, 1 = one quad per eye (like the panels)
     bool  controllerModel = true;   // 1 = the runtime's controller models when it has them (XR_EXT_interaction_render_model), 0 = always the built-in mesh
     bool  startInVr       = true;   // 0 = start on the flat screen (no OpenXR session until the VR mode key)
+    int   flatWindow      = 1;      // game window on the flat screen (VR off): 1 = borderless full screen, 2 = window filling the
+                                    // work area, 0 = unchanged (the VR render size, shrunk to fit); restored on the switch back to VR
     bool  submitDepth     = false;  // each eye's scene depth (the DLSS depth input) goes to the runtime with the eyes (XR_KHR_composition_layer_depth, depth.h)
     int   turnReprojection = 1;     // headset smooths turns: 0 off, 1 on foot, 2 also vehicles/other cameras
     bool  profile         = false;  // GPU timestamps + per-frame CSV

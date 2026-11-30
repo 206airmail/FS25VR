@@ -64,6 +64,7 @@ VRSettingsScreen.SETTINGS = {
     {key = "controllerModel", kind = "bool", def = 1},
     {key = "submitDepth", kind = "bool", def = 0},
     {key = "startInVr", kind = "bool", def = 1},
+    {key = "flatWindow", kind = "int", def = 1, lo = 0, hi = 2, values = {1, 2, 0}, names = {"flat1", "flat2", "flat0"}},
     {key = "debugLog", kind = "bool", def = 0},
 }
 -- Old keys the bridge still reads to migrate (the width in metres, now derived from the size and the
@@ -72,7 +73,7 @@ VRSettingsScreen.OLD_KEYS = {menuwidth = true, hudwidth = true}
 -- Keys added to the screen after the first bridge with settings.xml: an older bridge lacks them
 VRSettingsScreen.NEWER_KEYS = {foveationInner = true, foveationOuter = true, foveationRate = true, foveationDepthOnly = true,
     asyncSubmit = true, controllers = true, showControllers = true, pointerLayer = true, controllerModel = true,
-    submitDepth = true, startInVr = true, debugLog = true}
+    submitDepth = true, startInVr = true, flatWindow = true, debugLog = true}
 VRSettingsScreen.BY_KEY = {}
 for _, s in ipairs(VRSettingsScreen.SETTINGS) do
     VRSettingsScreen.BY_KEY[s.key] = s
@@ -107,6 +108,7 @@ VRSettingsScreen.TEXTS = {
         header_controllers = "Controllers", header_advanced = "Advanced",
         rate1 = "Medium (2x1, then 2x2)", rate2 = "Strong (2x2, then 4x4)",
         pointer1 = "One panel per eye", pointer0 = "Projection layer",
+        flat1 = "Full screen (borderless)", flat2 = "Window (fills the screen)", flat0 = "Unchanged (VR size)",
         follow0 = "Fixed", follow1 = "On head", follow2 = "Lazy follow",
         phase0 = "Normal", phase1 = "Other frame",
         order0 = "Left eye first", order1 = "Right eye first",
@@ -185,6 +187,8 @@ VRSettingsScreen.TEXTS = {
         tip_submitDepth = "Send each eye's scene depth to the headset runtime for the runtime's reprojection (SteamVR Motion Smoothing and the like). Needs Display mode: Both eyes in one frame with DLSS or DLAA, and Async submit on. Default off.",
         label_startInVr = "Start in VR",
         tip_startInVr = "On (default): the game starts in VR. Off: it starts on the flat screen. Left Alt + F switches between the two while playing.",
+        label_flatWindow = "Flat screen window",
+        tip_flatWindow = "How the game window looks while VR is off (Left Alt + F): full screen on its monitor (default), a window filling the screen, or unchanged (the VR render size). Switching back to VR restores the VR window. A change applies at the next switch. Needs the game in windowed mode.",
         label_debugLog = "Detailed log",
         tip_debugLog = "Write extra per-frame detail to the log. For bug reports only; it makes the log large. Default off.",
     },
@@ -215,6 +219,7 @@ VRSettingsScreen.TEXTS = {
         header_controllers = "Controller", header_advanced = "Erweitert",
         rate1 = "Mittel (2x1, dann 2x2)", rate2 = "Stark (2x2, dann 4x4)",
         pointer1 = "Eine Fläche pro Auge", pointer0 = "Projektionsebene",
+        flat1 = "Vollbild (randlos)", flat2 = "Fenster (füllt den Bildschirm)", flat0 = "Unverändert (VR-Größe)",
         follow0 = "Fest", follow1 = "Am Kopf", follow2 = "Folgt träge",
         phase0 = "Normal", phase1 = "Anderes Bild",
         order0 = "Linkes Auge zuerst", order1 = "Rechtes Auge zuerst",
@@ -261,6 +266,7 @@ VRSettingsScreen.TEXTS = {
         label_asyncSubmit = "Asynchrones Senden",
         label_submitDepth = "Tiefe an das Headset senden",
         label_startInVr = "In VR starten",
+        label_flatWindow = "Fenster ohne VR",
         label_debugLog = "Ausführliches Log",
     },
 }

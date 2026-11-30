@@ -10,6 +10,14 @@ bool InstallWindowHooks();
 // Called when the game creates/resizes its swap chain with the size it wants to render at.
 void FitWindow(HWND hwnd, UINT renderW, UINT renderH);
 
+// VR mode switch (#10), any thread: flat = give the game window the player's flat state
+// (flatWindow: borderless full screen on its monitor, or a window filling the work area) and let
+// the engine follow it; !flat = restore the VR window (style, position, render size). Applied on
+// the window's thread; a failure leaves the window as it was and is logged.
+void FlatDisplay(bool flat);
+// The switch back to VR is still waiting for the engine to return to the VR render size (3 s at most).
+bool FlatDisplayBusy();
+
 // Size the game asked for (0,0 if not active); used to keep ResizeBuffers at render size.
 void VirtualSize(HWND hwnd, UINT& w, UINT& h);
 
