@@ -42,8 +42,10 @@ struct Config {
     bool  controllerModel = true;   // 1 = the runtime's controller models when it has them (XR_EXT_interaction_render_model), 0 = always the built-in mesh
     bool  runtimeCentre   = true;   // 1 = the centre is the runtime's (SteamVR seated position), no recentre to the head at start; 0 = recentre to the head at start
     bool  startInVr       = true;   // 0 = start on the flat screen (no OpenXR session until the VR mode key)
-    int   flatWindow      = 1;      // game window on the flat screen (VR off): 1 = borderless full screen, 2 = window filling the
-                                    // work area, 0 = unchanged (the VR render size, shrunk to fit); restored on the switch back to VR
+    // game window on the flat screen (VR off; VR on: a window at the headset's size, window.h): 0 = the game's own
+    // display settings (its resolution; full screen / borderless: borderless on its monitor), 1 = borderless full
+    // screen, 2 = a window filling the work area. (Replaces flatWindow, whose saved 1 meant borderless.)
+    int   flatDisplay     = 0;
     bool  submitDepth     = false;  // each eye's scene depth (the DLSS depth input) goes to the runtime with the eyes (XR_KHR_composition_layer_depth, depth.h)
     int   turnReprojection = 1;     // headset smooths turns: 0 off, 1 on foot, 2 also vehicles/other cameras
     bool  profile         = false;  // GPU timestamps + per-frame CSV
@@ -72,6 +74,9 @@ void LoadConfig();
 // The player settings file LoadConfig used, UTF-8 with forward slashes (as the game's XML functions
 // take paths); empty if the profile folder was not found.
 const std::string& SettingsPath();
+// The game's profile folder (<Documents>\My Games\FarmingSimulator2025\, with the trailing backslash);
+// empty if it was not found.
+const std::wstring& ProfileFolder();
 // Every player key with its value after LoadConfig (fs25vr.ini, then settings.xml), formatted as in
 // settings.xml; in settings.xml order. Fixed at load: runtime changes (projection key) do not show.
 const std::vector<std::pair<std::string, std::string>>& StartSettings();

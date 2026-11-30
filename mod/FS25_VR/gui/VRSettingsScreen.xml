@@ -22,10 +22,10 @@
                     <Text profile="fs25_settingsMultiTextOptionTitle" id="label_startInVr" text="" />
                 </Bitmap>
                 <Bitmap profile="fs25_multiTextOptionContainer">
-                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_flatWindow" onClick="onClickOption">
-                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_flatWindow" text="" />
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_flatDisplay" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_flatDisplay" text="" />
                     </MultiTextOption>
-                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_flatWindow" text="" />
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_flatDisplay" text="" />
                 </Bitmap>
                 <Bitmap profile="fs25_multiTextOptionContainer">
                     <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_worldScale" onClick="onClickOption" focusInit="onOpen">

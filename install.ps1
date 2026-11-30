@@ -10,30 +10,17 @@
 .PARAMETER GameDir
   Farming Simulator 25 install folder. Detected from Steam if omitted.
 
-.PARAMETER EyeResolution
-  Switch the game to a window of -EyeWidth x -EyeHeight (vsync off, D3D12). Backs up game.xml.
-  The bridge logs the ideal size for your headset in x64\fs25vr.log
-  ("recommended render size for the centred frustum").
-
-.PARAMETER AutoResolution
-  Like -EyeResolution, but reads the ideal size for your headset from x64\fs25vr.log
-  (written during your first VR session).
-
 .PARAMETER Uninstall
-  Removes the bridge and the mod and restores game.xml if it was changed.
+  Removes the bridge and the mod and restores game.xml if an older version changed it.
+  (The render size needs no setting: the bridge sizes the game window for the headset.)
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File install.ps1
-  powershell -ExecutionPolicy Bypass -File install.ps1 -EyeResolution -EyeWidth 5672 -EyeHeight 4336
   powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall
 #>
 param(
     [string]$GameDir = "",
     [string]$ProfileDir = "$([Environment]::GetFolderPath('MyDocuments'))\My Games\FarmingSimulator2025",
-    [int]$EyeWidth = 2448,
-    [int]$EyeHeight = 2448,
-    [switch]$EyeResolution,
-    [switch]$AutoResolution,
     [switch]$Uninstall
 )
 $ErrorActionPreference = "Stop"
@@ -178,31 +165,6 @@ foreach ($f in (Join-Path $x64 "dinput8.dll"), (Join-Path $x64 "openxr_loader.dl
     if (-not (Test-Path $f)) { continue }
     try { Unblock-File -Path $f }
     catch { try { Remove-Item -Path $f -Stream Zone.Identifier -ErrorAction SilentlyContinue } catch { } }
-}
-
-if ($AutoResolution) {
-    $log = Join-Path $x64 "fs25vr.log"
-    $m = if (Test-Path $log) { Select-String -Path $log -Pattern 'recommended render size for the centred frustum: (\d+)x(\d+)' | Select-Object -Last 1 }
-    if (-not $m) {
-        throw "No recommended size yet. Play once in VR (load a savegame with the headset on), quit the game, then run this again."
-    }
-    $EyeWidth = [int]$m.Matches[0].Groups[1].Value
-    $EyeHeight = [int]$m.Matches[0].Groups[2].Value
-    $EyeResolution = $true
-    Write-Host "Recommended size for your headset: ${EyeWidth}x${EyeHeight}"
-}
-
-if ($EyeResolution) {
-    $gameXml = Join-Path $ProfileDir "game.xml"
-    $bak = "$gameXml.fs25vr-backup"
-    if (-not (Test-Path $bak)) { Copy-Item $gameXml $bak }
-    [xml]$x = Get-Content $gameXml
-    $d = $x.game.graphic.display
-    $d.width = "$EyeWidth"; $d.height = "$EyeHeight"; $d.fullscreenMode = "windowed"
-    $d.vsync.InnerText = "false"
-    $x.game.graphic.renderer = "D3D_12"
-    $x.Save($gameXml)
-    Write-Host "game.xml: windowed ${EyeWidth}x${EyeHeight}, vsync off, D3D12 (backup: $bak)"
 }
 
 Write-Host "fs25vr installed:"

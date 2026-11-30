@@ -29,10 +29,12 @@ INSTALL (2 minutes)
      "VR (OpenXR, stereoscopic 6DOF)" is ticked.
   5. You should see "VR active". Press F8 to recentre your view.
 
-FOR THE SHARPEST PICTURE (do this once, after step 5)
-  6. Quit the game.
-  7. Double-click  SET VR RESOLUTION.bat
-  8. Start the game again.
+RESOLUTION
+  Nothing to set: the mod sizes the game for the headset by itself (from
+  SteamVR's resolution setting). Keep the game's display settings for your
+  monitor. If you ran SET VR RESOLUTION.bat with an older version, set the
+  game's resolution back to your monitor's in its display settings (or run
+  UNINSTALL.bat, which restores your old settings, and install again).
 
 IN THE GAME'S GRAPHICS OPTIONS, PLEASE TURN OFF
   - Frame generation (FSR 3 frame generation)

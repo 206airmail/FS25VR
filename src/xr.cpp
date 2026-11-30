@@ -205,6 +205,7 @@ struct State {
     bool           hasEyeGaze = false;   // XR_EXT_eye_gaze_interaction enabled (foveation=2 at start)
     bool           hasRenderModels = false;  // XR_EXT_render_model + XR_EXT_interaction_render_model enabled (controllerModel)
     bool           hasDepth = false;     // XR_KHR_composition_layer_depth enabled (submitDepth=1 at start)
+    bool           hasViewsChange = false;  // XR_EXT_view_configuration_views_change enabled (its event: SteamVR's resolution changed)
     std::vector<int64_t> swapFormats;    // the session's swapchain formats
     const char*    gazeNote = nullptr;   // why eye-tracked foveation has no gaze (nullptr: it has)
     FovFrame       fovFrame;             // the frame CopyFrame just routed, for fov::OnPresent
@@ -371,6 +372,18 @@ struct State {
 
     UINT           bbW = 0, bbH = 0;
     UINT           recW = 0, recH = 0;   // runtime's recommended per-eye resolution
+    UINT           maxW = 0, maxH = 0;   // and its largest (0: not known)
+    // The game window's VR size (window.h SetVrSize) from the recommended size and the eye's field of
+    // view (the frustum the game renders, centred with symmetricFrustum, spans more than the eye's
+    // own): recScale, known once a view was located (the same headset keeps it for the run).
+    float          recScale[2] = {1, 1};
+    bool           recScaleKnown = false;
+    std::atomic<bool> viewsChanged{false};  // the runtime's views-changed event (compositor thread)
+    ULONGLONG      viewsQueryAt = 0;     // GetTickCount64 of the last recommended size query
+    UINT           vrSizeW = 0, vrSizeH = 0;   // the size published to the window
+    bool           vrSizeExact = false;  // published with the located field of view (else an estimate)
+    UINT           vrCandW = 0, vrCandH = 0;   // a changed size waiting to be stable (1 s)
+    ULONGLONG      vrCandSince = 0;
 
     // Desktop mirror: alternate-eye frames would flicker between the eyes on the monitor, so the
     // last left-eye image is kept and copied back over right-eye frames before they are shown.
@@ -1222,6 +1235,9 @@ bool InitInstance()
     // depth with the eye images (submitDepth=1) only when the runtime lists it
     const bool depthListed = LogInstanceExtensions(XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME);
     bool depthExt = depthListed && g_config.submitDepth;
+    // the event telling that the recommended view sizes changed (SteamVR's resolution setting while
+    // the game runs); without it they are still queried every 2 s (UpdateVrSize)
+    bool viewsChange = LogInstanceExtensions(XR_EXT_VIEW_CONFIGURATION_VIEWS_CHANGE_EXTENSION_NAME);
     static bool depthLogged = false;
     if (!depthLogged)
         Log("OpenXR: depth layers (XR_KHR_composition_layer_depth): %s",
@@ -1240,7 +1256,7 @@ bool InitInstance()
     // XR_EXT_render_model needs XrUuid: core in 1.1, XR_EXT_uuid under 1.0 (the third name, when listed)
     const bool rmUuid = rmCount == 3;
     bool rmOn = false;  // the controller model extensions are in this attempt
-    const char* exts[7] = {};
+    const char* exts[8] = {};
     uint32_t extCount = 0;
     XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
     auto buildExts = [&](XrVersion version) {
@@ -1257,6 +1273,7 @@ bool InitInstance()
             for (uint32_t i = 0; i < rmCount; i++) exts[extCount++] = rmExts[i];
         if (gaze) exts[extCount++] = XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME;
         if (depthExt) exts[extCount++] = XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME;
+        if (viewsChange) exts[extCount++] = XR_EXT_VIEW_CONFIGURATION_VIEWS_CHANGE_EXTENSION_NAME;
         ci.enabledExtensionCount = extCount;
     };
     buildExts(XR_API_VERSION_1_1);
@@ -1278,22 +1295,26 @@ bool InitInstance()
         inst = XR_NULL_HANDLE;
         r = xrCreateInstance(&ci, &inst);
     }
-    // a runtime that lists an optional extension but refuses it: first the same without depth (images
-    // only), then without eye gaze too (fixed foveation), then without the controller models too (the
-    // built-in mesh), then without the cylinder too (flat panels)
-    for (int drop = 0; drop < 4 && XR_FAILED(r) && r != XR_ERROR_RUNTIME_UNAVAILABLE; drop++) {
-        if (drop == 0 && !depthExt) continue;
-        if (drop == 1 && !gaze) continue;
-        if (drop == 2 && !rmCount) continue;
-        if (drop == 3 && !cylinder) break;
+    // a runtime that lists an optional extension but refuses it: first the same without the views
+    // change event (the 2 s queries remain), then without depth (images only), then without eye gaze
+    // too (fixed foveation), then without the controller models too (the built-in mesh), then without
+    // the cylinder too (flat panels)
+    for (int drop = 0; drop < 5 && XR_FAILED(r) && r != XR_ERROR_RUNTIME_UNAVAILABLE; drop++) {
+        if (drop == 0 && !viewsChange) continue;
+        if (drop == 1 && !depthExt) continue;
+        if (drop == 2 && !gaze) continue;
+        if (drop == 3 && !rmCount) continue;
+        if (drop == 4 && !cylinder) break;
         Log("OpenXR: creating the instance failed (%d), retrying without %s", (int)r,
-            drop == 0   ? "XR_KHR_composition_layer_depth (no depth with the eye images)"
-            : drop == 1 ? "XR_EXT_eye_gaze_interaction"
-            : drop == 2 ? "XR_EXT_render_model / XR_EXT_interaction_render_model (the built-in controller mesh is drawn)"
+            drop == 0   ? "XR_EXT_view_configuration_views_change (the headset resolution is still checked every 2 s)"
+            : drop == 1 ? "XR_KHR_composition_layer_depth (no depth with the eye images)"
+            : drop == 2 ? "XR_EXT_eye_gaze_interaction"
+            : drop == 3 ? "XR_EXT_render_model / XR_EXT_interaction_render_model (the built-in controller mesh is drawn)"
                         : "XR_KHR_composition_layer_cylinder");
-        if (drop == 0) depthExt = false;
-        else if (drop == 1) gaze = false;
-        else if (drop == 2) rmCount = 0;
+        if (drop == 0) viewsChange = false;
+        else if (drop == 1) depthExt = false;
+        else if (drop == 2) gaze = false;
+        else if (drop == 3) rmCount = 0;
         else cylinder = false;
         for (XrVersion v : {XR_API_VERSION_1_1, XR_API_VERSION_1_0}) {
             ci.applicationInfo.apiVersion = v;
@@ -1310,6 +1331,7 @@ bool InitInstance()
     S.hasEyeGaze = gaze;
     S.hasRenderModels = rmOn;
     S.hasDepth = depthExt;
+    S.hasViewsChange = viewsChange;
     S.gazeNote = gaze                         ? nullptr
                  : !gazeListed                ? "the headset runtime has no XR_EXT_eye_gaze_interaction"
                  : g_config.foveation != 2    ? "eye gaze is enabled only when foveation is 2 at game start"
@@ -1371,6 +1393,7 @@ bool InitSession()
         S.recW = views[0].recommendedImageRectWidth;
         S.recH = views[0].recommendedImageRectHeight;
         Log("OpenXR recommended eye resolution: %ux%u", S.recW, S.recH);
+        S.viewsQueryAt = GetTickCount64();
     }
 
     XrGraphicsBindingD3D12KHR binding{XR_TYPE_GRAPHICS_BINDING_D3D12_KHR};
@@ -1827,6 +1850,10 @@ void PollEvents()
         case XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED:
             ctl::OnProfileChanged(S.session);
             break;
+        case XR_TYPE_EVENT_DATA_VIEW_CONFIGURATION_VIEWS_CHANGED_EXT:
+            S.viewsChanged = true;  // (read again at the next Present: UpdateVrSize)
+            Log("OpenXR: the runtime reports new recommended view sizes (views changed event)");
+            break;
         case XR_TYPE_EVENT_DATA_INTERACTION_RENDER_MODELS_CHANGED_EXT:
             rm::Refresh();  // (queued by xrSyncActions: the controller models to enumerate again)
             break;
@@ -2030,6 +2057,65 @@ void FitTangents(const XrFovf& eye, float aspect, float t[4], XrFovf& rendered)
     rendered.angleUp = atanf(t[3]);
 }
 
+// The eye's field of view, for the game window's VR size: the frustum the game renders for an eye
+// (centred with symmetricFrustum) spans more than the eye's own, which the recommended size covers,
+// so the same pixel density over it needs that much more. Caller holds S.mtx.
+void NoteFov(const XrFovf& raw)
+{
+    const float l = tanf(raw.angleLeft), r = tanf(raw.angleRight), d = tanf(raw.angleDown), u = tanf(raw.angleUp);
+    const float sw = g_config.symmetricFrustum ? 2.0f * std::max(r, -l) : r - l;
+    const float sh = g_config.symmetricFrustum ? 2.0f * std::max(u, -d) : u - d;
+    S.recScale[0] = sw / std::max(1e-4f, r - l);
+    S.recScale[1] = sh / std::max(1e-4f, u - d);
+    S.recScaleKnown = true;
+}
+
+// The HUD is shown on its own layer (two-plane frames with the HUD layer), not inside the eye images.
+// Temporary states (latency calibration) are left out: the window size would follow them. Caller
+// holds S.mtx.
+bool HudOnOwnLayer()
+{
+    // (the engine's overlay code found, not whether this frame's overlay was: that changes in play)
+    return PlanesMode() && g_config.hudLayer && HudSitesFound() && S.lag == 0;
+}
+
+// The game window's size for the headset (the runtime's recommended pixel density over the rendered
+// frusta): two-plane frames both eyes side by side in one frame, else one eye per frame. The HUD drawn
+// inside the eye images is laid out for the UI's shape (UiSize) and stretched over the image: then
+// each eye's image gets the UI's shape, its shorter side grown (the frustum widens to it, FitTangents),
+// so the HUD keeps its shape and the eye keeps at least the recommended density. Caller holds S.mtx.
+void VrTargetSize(UINT& w, UINT& h)
+{
+    float ew = S.recW * S.recScale[0], eh = S.recH * S.recScale[1];
+    UINT uw, uh;
+    const bool planes = PlanesMode();
+    if (!HudOnOwnLayer() && UiSize(uw, uh) && ew > 0 && eh > 0) {
+        // (at most 2.4:1, e.g. an old VR size saved as the game's resolution, or a 32:9 monitor)
+        const float ui = std::clamp((float)uw / (float)uh, 0.5f, 2.4f);
+        if (ew / eh < ui) ew = eh * ui;
+        else eh = ew / ui;
+    }
+    // within the runtime's largest image and D3D12's largest texture (both sides scaled alike)
+    const float limW = (float)std::min(S.maxW ? S.maxW : 16384u, 16384u) / (planes ? 2.0f : 1.0f);
+    const float limH = (float)std::min(S.maxH ? S.maxH : 16384u, 16384u);
+    const float fit = std::min({1.0f, limW / std::max(1.0f, ew), limH / std::max(1.0f, eh)});
+    w = ((UINT)(ew * fit) + 7) & ~7u;
+    h = ((UINT)(eh * fit) + 7) & ~7u;
+    w = std::min(w, (UINT)limW & ~7u);
+    h = std::min(h, (UINT)limH & ~7u);
+    if (planes) w *= 2;
+}
+
+// The image's shape over the UI's: the menus and HUD are laid out for the game's start size
+// (UiSize: main.lua reads it once) and drawn stretched over whatever size the game renders at. A
+// panel showing a w x h image is made that much taller per pixel, so the UI keeps its own shape.
+float UiStretch(UINT w, UINT h)
+{
+    UINT uw, uh;
+    if (!w || !h || !UiSize(uw, uh)) return 1.0f;
+    return std::clamp(((float)w / (float)h) / ((float)uw / (float)uh), 0.25f, 4.0f);
+}
+
 void ComputeProjection(const XrFovf& eye, float aspect, EyeView& out, XrFovf& rendered)
 {
     float l = tanf(eye.angleLeft), r = tanf(eye.angleRight);
@@ -2199,6 +2285,7 @@ bool GetHeadView(uint64_t target, EyeView& out)
         rec.eyePose[e] = views[e].pose;
         rec.eyeFov[e] = views[e].fov;
     }
+    NoteFov(views[0].fov);  // (the window's VR size, UpdateVrSize)
     const XrVector3f& a = views[0].pose.position;
     const XrVector3f& b = views[1].pose.position;
     rec.pose.position = {0.5f * (a.x + b.x), 0.5f * (a.y + b.y), 0.5f * (a.z + b.z)};
@@ -2332,6 +2419,111 @@ void BuildStereoFrame(FrameRecord& rec, uint32_t bbW, uint32_t bbH, StereoFrame&
     }
 }
 
+// The runtime's recommended eye size (xrEnumerateViewConfigurationViews: needs only the system).
+bool QueryRecommended(UINT& w, UINT& h)
+{
+    if (!S.instance || S.system == XR_NULL_SYSTEM_ID) return false;
+    XrViewConfigurationView views[2] = {{XR_TYPE_VIEW_CONFIGURATION_VIEW}, {XR_TYPE_VIEW_CONFIGURATION_VIEW}};
+    uint32_t n = 0;
+    if (XR_FAILED(xrEnumerateViewConfigurationViews(S.instance, S.system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2,
+                                                    &n, views)) || n < 1)
+        return false;
+    w = views[0].recommendedImageRectWidth;
+    h = views[0].recommendedImageRectHeight;
+    S.maxW = views[0].maxImageRectWidth;
+    S.maxH = views[0].maxImageRectHeight;
+    return w && h;
+}
+
+void PublishVrSize(UINT w, UINT h, bool exact)
+{
+    S.vrSizeW = w;
+    S.vrSizeH = h;
+    S.vrSizeExact = exact;
+    S.vrCandW = S.vrCandH = 0;
+    Log("VR window size: %ux%u from the recommended eye size %ux%u%s (displayPlanes=%d)", w, h, S.recW, S.recH,
+        exact ? "" : ", an estimate until the field of view is known", g_config.displayPlanes);
+    SetVrSize(w, h);
+}
+
+// Before a session (TryInit): the headset's size for the game window, published to the window
+// (SetVrSize), which then makes FlatDisplayBusy wait for the engine. Nothing if no headset answers
+// yet (InitSession reports it).
+void PrepareVrWindow()
+{
+    XrSystemGetInfo sgi{XR_TYPE_SYSTEM_GET_INFO};
+    sgi.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
+    XrSystemId sys = XR_NULL_SYSTEM_ID;
+    if (XR_FAILED(xrGetSystem(S.instance, &sgi, &sys))) return;
+    S.system = sys;
+    UINT w, h;
+    if (!QueryRecommended(w, h)) return;
+    if (S.recW && (w != S.recW || h != S.recH))
+        Log("headset resolution changed: %ux%u -> %ux%u per eye (since the last session)", S.recW, S.recH, w, h);
+    S.recW = w;
+    S.recH = h;
+    S.viewsQueryAt = GetTickCount64();
+    UINT tw, th;
+    VrTargetSize(tw, th);
+    if (tw != S.vrSizeW || th != S.vrSizeH || S.vrSizeExact != S.recScaleKnown) PublishVrSize(tw, th, S.recScaleKnown);
+}
+
+// Every Present while a session is open (game thread, under the state lock): the recommended size
+// again every 2 s and at the runtime's views-changed event (SteamVR's resolution setting), and the
+// window's VR size from it. A changed size is applied once it has been stable for 1 s (the setting
+// moves in steps); the first one with the located field of view at once. The engine follows the
+// window, and the swapchains follow the engine's size (EnsureSwapchains).
+void UpdateVrSize()
+{
+    if (!S.session || S.vrOff || S.fatal || !S.recW || !S.recH) return;
+    if (!S.recScaleKnown && S.running && S.local && S.predictedTime) {
+        // the field of view from the session's first frames (the menus locate no views), so the
+        // exact size follows the estimate at once instead of at the first VR view (a mission)
+        XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
+        li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+        li.displayTime = S.predictedTime;
+        li.space = S.local;
+        XrViewState vs{XR_TYPE_VIEW_STATE};
+        XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+        uint32_t n = 0;
+        if (XR_SUCCEEDED(xrLocateViews(S.session, &li, &vs, 2, &n, views)) && n == 2 &&
+            (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT))
+            NoteFov(views[0].fov);
+    }
+    const ULONGLONG now = GetTickCount64();
+    if (S.viewsChanged.exchange(false) || now - S.viewsQueryAt >= 2000) {
+        S.viewsQueryAt = now;
+        UINT w, h;
+        if (QueryRecommended(w, h) && (w != S.recW || h != S.recH)) {
+            Log("headset resolution changed: %ux%u -> %ux%u per eye (during the session; views changed event %s)", S.recW,
+                S.recH, w, h, S.hasViewsChange ? "enabled" : "not offered");
+            S.recW = w;
+            S.recH = h;
+        }
+    }
+    UINT w, h;
+    VrTargetSize(w, h);
+    if (w == S.vrSizeW && h == S.vrSizeH) {
+        S.vrCandW = S.vrCandH = 0;
+        if (S.recScaleKnown) S.vrSizeExact = true;
+        return;
+    }
+    if (!S.vrSizeExact && S.recScaleKnown) {
+        PublishVrSize(w, h, true);
+        return;
+    }
+    if (w != S.vrCandW || h != S.vrCandH) {
+        S.vrCandW = w;
+        S.vrCandH = h;
+        S.vrCandSince = now;
+        return;
+    }
+    if (now - S.vrCandSince >= 1000) {
+        Log("VR window size: %ux%u -> %ux%u (stable for 1 s)", S.vrSizeW, S.vrSizeH, w, h);
+        PublishVrSize(w, h, true);
+    }
+}
+
 bool TryInit()
 {
     if (S.fatal || S.vrOff || !S.device || !S.queue) return false;
@@ -2344,6 +2536,15 @@ bool TryInit()
         return false;
     }
     if (!S.instance && !InitInstance()) return false;
+    if (!S.session) {
+        // the game window goes to the headset's size first; the session waits for the engine to
+        // follow (3 s at most), so its first frames already have the VR size
+        PrepareVrWindow();
+        if (FlatDisplayBusy()) {
+            S.nextInitAttempt = 0;
+            return false;
+        }
+    }
     if (!S.session && !InitSession()) {
         if (S.session) DestroySession();
         return false;
@@ -2437,12 +2638,13 @@ void ApplyVrMode(std::unique_lock<std::recursive_mutex>& lock)
         Log("VR mode: the runtime did not end the session within 3 s");
         EndSessionNow(lock, "exit timed out");
     }
-    // the player's flat window (flatWindow) once the session is gone, so no VR frame is copied
+    // the player's flat window (flatDisplay: their display settings) once the session is gone, so no VR frame is copied
     // from a backbuffer the engine is resizing; the engine follows the window (repeats are no-ops)
-    // VR on: the VR window and render size, before the session starts (TryInit waits for it);
+    // VR on: the window at the headset's size (SetVrSize, published by TryInit before the session, which waits for it);
     // repeated every frame until the window took the request
-    if (S.vrOff && (!S.session || S.fatal)) FlatDisplay(true);
-    else if (!S.vrOff && !S.fatal) FlatDisplay(false);
+    // VR off for the run (fatal, e.g. no GPU objects): the flat state too, even before any state was given
+    if (S.fatal || (S.vrOff && !S.session)) FlatDisplay(true);
+    else if (!S.vrOff) FlatDisplay(false);
 }
 
 } // namespace
@@ -2811,7 +3013,7 @@ XrCompositionLayerBaseHeader* MenuLayer(XrSpace local, XrCompositionLayerQuad& q
         cyl.pose = S.recenter;  // the cylinder's axis; its image is centred straight ahead (-z)
         cyl.radius = g_config.menuDistance;
         cyl.centralAngle = g_config.menuSize * kDeg;
-        cyl.aspectRatio = (float)S.quad.w / (float)S.quad.h;
+        cyl.aspectRatio = (float)S.quad.w / (float)S.quad.h / UiStretch(S.quad.w, S.quad.h);  // (the shape of the UI)
         return (XrCompositionLayerBaseHeader*)&cyl;
     }
     XrPosef offset{{0, 0, 0, 1}, {0, 0, -g_config.menuDistance}};
@@ -2820,7 +3022,7 @@ XrCompositionLayerBaseHeader* MenuLayer(XrSpace local, XrCompositionLayerQuad& q
     quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
     quad.subImage = sub;
     quad.pose = PoseCompose(S.recenter, offset);
-    quad.size = {g_config.menuWidth, g_config.menuWidth * (float)S.quad.h / (float)S.quad.w};
+    quad.size = {g_config.menuWidth, g_config.menuWidth * (float)S.quad.h / (float)S.quad.w * UiStretch(S.quad.w, S.quad.h)};
     return (XrCompositionLayerBaseHeader*)&quad;
 }
 
@@ -2975,6 +3177,7 @@ int BuildHudPanels(UINT w, UINT h, const HudRects& rects, bool curved, HudPanelQ
     const float d = g_config.hudDistance;
     // metres per pixel: across the flat panel, or along the cylinder's arc
     const float m = (curved ? d * g_config.hudSize * kDeg : g_config.hudWidth) / (float)w;
+    const float my = m * UiStretch(w, h);  // metres per pixel down: the UI keeps its own shape
     int n = 0;
     // r: the rectangle in the image; srcY: the copy's first row in the swapchain
     auto place = [&](int id, const HudPx& r, int32_t srcY, bool band) {
@@ -2995,10 +3198,10 @@ int BuildHudPanels(UINT w, UINT h, const HudRects& rects, bool curved, HudPanelQ
         const float py = ay + ((float)(r.y0 + r.y1) * 0.5f - ay) * scale;
         // the (scaled) rectangle's centre on the flat panel (or the cylinder), from the pivot
         const float cx = (px - (float)w * 0.5f) * m;
-        const float cy = ((float)h * 0.5f - py) * m;
+        const float cy = ((float)h * 0.5f - py) * my;
         HudPanelQuad& o = out[n++];
         o.part = id;
-        o.size = {(float)(r.x1 - r.x0) * m * scale, (float)(r.y1 - r.y0) * m * scale};
+        o.size = {(float)(r.x1 - r.x0) * m * scale, (float)(r.y1 - r.y0) * my * scale};
         o.rect = {{r.x0, srcY + r.y0}, {r.x1 - r.x0, r.y1 - r.y0}};
         o.angle = 0;
         o.cylinder = false;
@@ -3302,7 +3505,7 @@ void CompositorFrame()
                         cp.cylinder = panels[i].cylinder;
                         cp.radius = g_config.hudDistance;
                         cp.angle = panels[i].angle;
-                        cp.aspect = (float)rc.extent.width / (float)std::max(rc.extent.height, 1);
+                        cp.aspect = panels[i].size.width / std::max(panels[i].size.height, 1e-6f);  // (the arc's, for a cylinder)
                         cp.part = panels[i].part;
                         cp.centre = S.hudShownRects.split && i == 0;
                         cp.u0 = (float)rc.offset.x / (float)S.hud.w;
@@ -3322,7 +3525,7 @@ void CompositorFrame()
                             c.pose = follow ? panels[i].pose : PoseCompose(base, panels[i].pose);
                             c.radius = g_config.hudDistance;
                             c.centralAngle = panels[i].angle;
-                            c.aspectRatio = (float)panels[i].rect.extent.width / (float)panels[i].rect.extent.height;
+                            c.aspectRatio = panels[i].size.width / std::max(panels[i].size.height, 1e-6f);  // arc / height
                             layers[layerCount++] = (XrCompositionLayerBaseHeader*)&c;
                             continue;
                         }
@@ -3459,6 +3662,7 @@ void OnPresentImpl(IDXGISwapChain* swap, LARGE_INTEGER onPresentStart)
     // no compositor thread (flat screen, or before the first session): the instance's events are
     // read here, so a lost instance (the runtime quit) is noticed and made again
     if (S.async && !S.compAlive && S.instance) PollEvents();
+    UpdateVrSize();  // the headset's size for the game window (SteamVR's resolution setting)
     if (!S.session) {
         if (TryInit()) StartCompositor();
     }
@@ -3783,6 +3987,7 @@ bool GetView(EyeView& out)
         S.pairViews[0] = views[0];
         S.pairViews[1] = views[1];
         S.pairTime = li.displayTime;
+        NoteFov(views[0].fov);  // (the window's VR size, UpdateVrSize)
         S.pairViewFrame = target;
     }
 
