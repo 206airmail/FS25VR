@@ -133,6 +133,12 @@
                     <Text profile="fs25_settingsMultiTextOptionTitle" id="label_frameLock" text="" />
                 </Bitmap>
                 <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_dashboardFps" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_dashboardFps" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_dashboardFps" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
                     <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_foveation" onClick="onClickOption">
                         <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_foveation" text="" />
                     </MultiTextOption>

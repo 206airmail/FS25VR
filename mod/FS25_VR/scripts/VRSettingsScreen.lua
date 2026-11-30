@@ -53,6 +53,8 @@ VRSettingsScreen.SETTINGS = {
     {key = "dlssStereo", kind = "int", def = 2, lo = 0, hi = 2, values = {2, 0, 1}, names = {"dlss2", "dlss0", "dlss1"}},
     {key = "frameLock", kind = "lock", def = -1, lo = 0, hi = 6, values = {-1, 0, 1, 2, 3, 4, 5, 6},
         names = {"lockAuto", "lockOff", "lock1", "lock2", "lock3", "lock4", "lock5", "lock6"}},
+    {key = "dashboardFps", kind = "int", def = 15, lo = 0, hi = 90, values = {0, 10, 15, 20, 30},
+        names = {"dash0", "dash10", "dash15", "dash20", "dash30"}, offGrid = " fps"},
     {key = "foveation", kind = "int", def = 0, lo = 0, hi = 2, values = {0, 1, 2}, names = {"fov0", "fov1", "fov2"}},
     {key = "foveationInner", kind = "float", def = 0.6, lo = 0.1, hi = 2.0, from = 0.2, to = 1.5, step = 0.1, dec = 1, unit = ""},
     {key = "foveationOuter", kind = "float", def = 1.0, lo = 0.1, hi = 3.0, from = 0.4, to = 2.5, step = 0.1, dec = 1, unit = ""},
@@ -74,7 +76,7 @@ VRSettingsScreen.OLD_KEYS = {menuwidth = true, hudwidth = true}
 -- Keys added to the screen after the first bridge with settings.xml: an older bridge lacks them
 VRSettingsScreen.NEWER_KEYS = {foveationInner = true, foveationOuter = true, foveationRate = true, foveationDepthOnly = true,
     asyncSubmit = true, controllers = true, showControllers = true, pointerLayer = true, controllerModel = true,
-    submitDepth = true, startInVr = true, flatWindow = true, runtimeCentre = true, debugLog = true}
+    submitDepth = true, startInVr = true, flatWindow = true, runtimeCentre = true, debugLog = true, dashboardFps = true}
 VRSettingsScreen.BY_KEY = {}
 for _, s in ipairs(VRSettingsScreen.SETTINGS) do
     VRSettingsScreen.BY_KEY[s.key] = s
@@ -120,6 +122,7 @@ VRSettingsScreen.TEXTS = {
         fov0 = "Off", fov1 = "Fixed", fov2 = "Eye-tracked",
         lockAuto = "Auto", lockOff = "Off", lock1 = "Every refresh", lock2 = "Every 2nd refresh",
         lock3 = "Every 3rd refresh", lock4 = "Every 4th refresh", lock5 = "Every 5th refresh", lock6 = "Every 6th refresh",
+        dash0 = "Off", dash10 = "10 fps", dash15 = "15 fps", dash20 = "20 fps", dash30 = "30 fps",
         label_worldScale = "World scale",
         tip_worldScale = "Above 1 the world feels smaller, below 1 bigger. Default 1.00.",
         label_symmetricFrustum = "Centred projection",
@@ -152,6 +155,8 @@ VRSettingsScreen.TEXTS = {
         tip_dlssStereo = "Both eyes in one frame with DLSS or DLAA on. Per eye (default): each eye keeps its own DLSS history (about twice the DLSS memory). Shared: test only, wrong image. Off: DLSS makes the eyes alternate.",
         label_frameLock = "Frame lock",
         tip_frameLock = "Both eyes in one frame: a game frame starts after every Nth headset refresh, so every image has the same age. Auto (default) picks N from how the game keeps up; Off lets the game run as fast as it can.",
+        label_dashboardFps = "Game fps with SteamVR dashboard",
+        tip_dashboardFps = "While the SteamVR dashboard is open the game runs at most this many frames per second, so the dashboard and the game do not lag; the headset keeps showing the newest image. Normal speed returns when the dashboard closes. Default 15 fps. Off: no limit.",
         label_foveation = "Foveated rendering",
         tip_foveation = "Shades the 3D scene at a lower rate away from where you look, for more fps (needs a GPU with variable rate shading tier 2). Fixed: around each eye's lens centre. Eye-tracked: follows your gaze on headsets with eye tracking, fixed while the gaze is lost. Off (default): nothing changes. Turning it on from Off, or switching to eye-tracked, takes a game restart (the save message says so).",
         label_turnReprojection = "Turn smoothing",
@@ -231,6 +236,7 @@ VRSettingsScreen.TEXTS = {
         dlss0 = "Aus (Augen abwechselnd)", dlss1 = "Geteilt (nur Test)", dlss2 = "Pro Auge",
         fov0 = "Aus", fov1 = "Fest", fov2 = "Blickgesteuert",
         lockAuto = "Auto", lockOff = "Aus",
+        dash0 = "Aus",
         label_worldScale = "Weltmaßstab",
         label_symmetricFrustum = "Zentrierte Projektion",
         label_runtimeCentre = "SteamVR-Zentrum nutzen",
@@ -250,6 +256,8 @@ VRSettingsScreen.TEXTS = {
         label_displayPlanes = "Darstellungsmodus",
         label_dlssStereo = "DLSS mit beiden Augen",
         label_frameLock = "Bildtakt-Kopplung",
+        label_dashboardFps = "Spiel-fps bei SteamVR-Dashboard",
+        tip_dashboardFps = "Solange das SteamVR-Dashboard offen ist, läuft das Spiel mit höchstens so vielen Bildern pro Sekunde, damit Dashboard und Spiel nicht ruckeln; das Headset zeigt weiter das neueste Bild. Schließt das Dashboard, läuft das Spiel wieder normal. Standard 15 fps. Aus: keine Grenze.",
         label_foveation = "Foveated Rendering",
         tip_foveation = "Berechnet die 3D-Szene abseits deines Blickpunkts mit geringerer Schattierungsrate, für mehr fps (braucht eine GPU mit Variable Rate Shading Tier 2). Fest: um die Linsenmitte jedes Auges. Blickgesteuert: folgt deinem Blick bei Headsets mit Eye-Tracking, fest solange der Blick nicht erfasst wird. Aus (Standard): nichts ändert sich. Einschalten aus Aus oder Wechsel zu blickgesteuert braucht einen Neustart des Spiels (die Meldung beim Speichern sagt es).",
         label_turnReprojection = "Drehungen glätten",
@@ -678,6 +686,22 @@ function VRSettingsScreen:buildOption(s, current)
         for i, v in ipairs(s.values) do
             values[i] = v
             texts[i] = text(s.names[i])
+        end
+        -- offGrid (a number with presets): a value from the file between the presets is offered too
+        if s.offGrid ~= nil and current ~= nil then
+            local at = #values + 1
+            for i, v in ipairs(values) do
+                if v == current then
+                    at = nil
+                    break
+                elseif at > #values and v > current then
+                    at = i
+                end
+            end
+            if at ~= nil then
+                table.insert(values, at, current)
+                table.insert(texts, at, tostring(current) .. s.offGrid)
+            end
         end
     else
         local n = math.floor((s.to - s.from) / s.step + 0.5)

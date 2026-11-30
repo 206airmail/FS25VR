@@ -330,6 +330,7 @@ struct State {
     bool           probeGrace = false;   // window right after N changed: not evidence (pairs from before it)
     uint64_t       statOnTime = 0, statLate = 0, statDropped = 0, statOverrun = 0, statLockFrames = 0;
     double         tLockSleep = 0;       // game thread time paced away (seconds, stats window)
+    int            dashFps = 0;          // game frames capped to this while the SteamVR dashboard is open (0: not)
     // live heading reported by the mod every game frame, newest last
     TurnSample     turn[kTurnSamples]{};
     int            turnCount = 0;
@@ -550,6 +551,10 @@ void ResetWindow(int64_t tick)
 // reset it. A try that holds for ~10 s is kept. The window right after any change is not evidence.
 void LockControl(int64_t tick)
 {
+    if (S.dashFps) {  // dashboard pacing (DashboardFps): nothing is learnt from the throttled frames
+        ResetWindow(tick);
+        return;
+    }
     if (S.winStart < 0) S.winStart = tick;
     const bool abort = S.probing && S.winOverruns >= 4 && g_config.frameLock < 0;  // the try is failing
     if (!abort && (double)(tick - S.winStart) * S.tickPeriod < 2e9) return;
@@ -3512,10 +3517,10 @@ void LogStats()
         if (S.statLockFrames) {
             const double hz = S.tickPeriod > 0 ? 1e9 / S.tickPeriod : 0;
             Log("  frame lock: %.1f fps (every %d headset frames at %.1f Hz), image age %d headset frames (%.1f ms); "
-                "pairs on time %llu, late %llu, dropped %llu; game overran its slot %llu times; paced %.1f ms per frame",
+                "pairs on time %llu, late %llu, dropped %llu; game overran its slot %llu times; paced %.1f ms per frame%s",
                 hz / S.lockN, S.lockN, hz, S.lockD, S.lockD * S.tickPeriod / 1e6, (unsigned long long)S.statOnTime,
                 (unsigned long long)S.statLate, (unsigned long long)S.statDropped, (unsigned long long)S.statOverrun,
-                S.tLockSleep / n * 1000);
+                S.tLockSleep / n * 1000, S.dashFps ? " [SteamVR dashboard open: capped, N above is the normal one]" : "");
         }
         S.statOnTime = S.statLate = S.statDropped = S.statOverrun = S.statLockFrames = 0;
         S.tLockSleep = 0;
@@ -3536,9 +3541,38 @@ void LogStats()
 
 void PostPresentLocked();
 
+// The SteamVR dashboard is open (session VISIBLE: shown, but without input focus): the game's frame
+// rate is capped to dashboardFps so the GPU has room for the dashboard (both lagged badly while the
+// game took all of it, 2026-11-29); the compositor keeps showing the newest pair at the headset
+// rate. Async submission only: in sync mode the game thread itself waits in xrWaitFrame. Game
+// thread, state lock held. Returns the cap (0: none) and logs each change.
+int DashboardFps()
+{
+    const int fps = g_config.dashboardFps > 0 && S.async && S.running && !S.vrOff && !S.fatal &&
+                            S.sessionState == XR_SESSION_STATE_VISIBLE
+                        ? g_config.dashboardFps
+                        : 0;
+    if (fps != S.dashFps) {
+        if (fps) {
+            Log("dashboard: game paced to %d fps while the SteamVR dashboard is open", fps);
+        } else {
+            Log("dashboard: closed, normal pacing");
+            // the frame lock goes on with the N and controller state it had: only the window that
+            // spans the throttled frames is not evidence
+            ResetWindow(S.tick);
+            S.probeGrace = true;
+        }
+        S.dashFps = fps;
+    }
+    return fps;
+}
+
 // Frame lock (game thread, right after Present, state lock held): the next game frame starts just
 // after headset frame slot + N begins (or, after an overrun, just after the next headset frame
-// that has not begun yet). Returns the QPC time to sleep until (0: not paced).
+// that has not begun yet). Returns the QPC time to sleep until (0: not paced). With the dashboard
+// open (DashboardFps) N is at least the headset frames per capped game frame, and the controller
+// learns nothing from those frames; without the frame lock the game sleeps to 1 / cap after the
+// start of its last frame.
 LONGLONG NextSlot(bool stereo)
 {
     const bool want = FrameLockWanted(stereo);
@@ -3546,25 +3580,30 @@ LONGLONG NextSlot(bool stereo)
         Log("frame lock %s", want ? "on" : g_config.frameLock == 0 ? "off" : "paused (two-plane stereo frames only)");
         S.lockOn = want;
     }
+    const int dash = DashboardFps();
     if (!want) {
         S.slot = -1;
-        return 0;
+        if (!dash || !S.tFrameStart.QuadPart) return 0;
+        const LONGLONG wake = S.tFrameStart.QuadPart + (LONGLONG)(1e9 / dash * QpcPerNs());
+        return wake > Now().QuadPart ? wake : 0;
     }
+    int lockN = S.lockN;
+    if (dash) lockN = std::max(lockN, (int)std::ceil(1e9 / S.tickPeriod / dash - 0.01));
     const double perTick = S.tickPeriod * QpcPerNs();
     const LONGLONG phase = (LONGLONG)(1e6 * QpcPerNs());  // 1 ms after the compositor's xrWaitFrame returns
     const LONGLONG now = Now().QuadPart;
-    int64_t t = S.slot >= 0 ? S.slot + S.lockN : S.tick + 1;
-    if (t > S.tick + 2 * S.lockN + 2) t = S.tick + 1;  // stale (e.g. the clock restarted)
+    int64_t t = S.slot >= 0 ? S.slot + lockN : S.tick + 1;
+    if (t > S.tick + 2 * lockN + 2) t = S.tick + 1;  // stale (e.g. the clock restarted)
     if (TickQpc(t) + phase < now) {
         if (S.slot >= 0) {
-            S.winOverruns++;
+            if (!dash) S.winOverruns++;
             S.statOverrun++;
         }
         int64_t ahead = (int64_t)std::ceil((double)(now - phase - S.tickQpc.QuadPart) / perTick);
         t = S.tick + std::max<int64_t>(0, ahead);
     }
     S.slot = t;
-    S.winFrames++;
+    if (!dash) S.winFrames++;
     S.statLockFrames++;
     return TickQpc(t) + phase;
 }
