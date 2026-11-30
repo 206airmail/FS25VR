@@ -80,6 +80,7 @@ const Key kKeys[] = {
     {L"submitDepth", kBool, &C.submitDepth, 0, 1, true},
     {L"runtimeCentre", kBool, &C.runtimeCentre, 0, 1, true, kLive},
     {L"startInVr", kBool, &C.startInVr, 0, 1, true},
+    {L"flatWindow", kInt, &C.flatWindow, 0, 2, true, kLive},  // read at each VR / flat switch
     {L"profile", kBool, &C.profile, 0, 1, false},
     {L"forceRender", kBool, &C.forceRender, 0, 1, false},
     {L"debugEyeCant", kFloat, &C.debugEyeCant, -30.0f, 30.0f, false},

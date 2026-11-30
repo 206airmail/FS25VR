@@ -2329,6 +2329,7 @@ void BuildStereoFrame(FrameRecord& rec, uint32_t bbW, uint32_t bbH, StereoFrame&
 bool TryInit()
 {
     if (S.fatal || S.vrOff || !S.device || !S.queue) return false;
+    if (FlatDisplayBusy()) return false;  // the window is still on its way back from the flat screen
     if (S.presentCount < S.nextInitAttempt) return false;
     S.nextInitAttempt = S.presentCount + 300;
     if (!InitGpu()) {
@@ -2430,6 +2431,12 @@ void ApplyVrMode(std::unique_lock<std::recursive_mutex>& lock)
         Log("VR mode: the runtime did not end the session within 3 s");
         EndSessionNow(lock, "exit timed out");
     }
+    // the player's flat window (flatWindow) once the session is gone, so no VR frame is copied
+    // from a backbuffer the engine is resizing; the engine follows the window (repeats are no-ops)
+    // VR on: the VR window and render size, before the session starts (TryInit waits for it);
+    // repeated every frame until the window took the request
+    if (S.vrOff && (!S.session || S.fatal)) FlatDisplay(true);
+    else if (!S.vrOff && !S.fatal) FlatDisplay(false);
 }
 
 } // namespace
