@@ -40,8 +40,8 @@ struct Config {
     bool  showControllers = true;   // draw the controllers and their rays in the headset
     int   pointerLayer    = 1;      // the controllers' layer: 0 = a projection layer, 1 = one quad per eye (like the panels)
     bool  controllerModel = true;   // 1 = the runtime's controller models when it has them (XR_EXT_interaction_render_model), 0 = always the built-in mesh
-    bool  startInVr       = true;   // fs25vr.ini: 0 = start on the flat screen (no OpenXR session until the VR mode key)
-    bool  submitDepth     = false;  // fs25vr.ini: each eye's scene depth (the DLSS depth input) goes to the runtime with the eyes (XR_KHR_composition_layer_depth, depth.h)
+    bool  startInVr       = true;   // 0 = start on the flat screen (no OpenXR session until the VR mode key)
+    bool  submitDepth     = false;  // each eye's scene depth (the DLSS depth input) goes to the runtime with the eyes (XR_KHR_composition_layer_depth, depth.h)
     int   turnReprojection = 1;     // headset smooths turns: 0 off, 1 on foot, 2 also vehicles/other cameras
     bool  profile         = false;  // GPU timestamps + per-frame CSV
     bool  forceRender     = false;  // debug: do the full VR copy even when the headset is idle
@@ -55,7 +55,7 @@ struct Config {
     float foveationInner  = 0.6f;   // full-rate radius, in half eye-image heights from the centre
     float foveationOuter  = 1.0f;   // the middle ring ends here; beyond it the outer rate
     int   foveationRate   = 1;      // 1 = middle 2x1, outer 2x2; 2 = middle 2x2, outer 4x4 (2x2 if the GPU lacks 4x4)
-    bool  foveationDepthOnly = true;  // fs25vr.ini: depth-only passes (a depth prepass) at a scene size get the same rates (0: full rate, as before)
+    bool  foveationDepthOnly = true;  // depth-only passes (a depth prepass) at a scene size get the same rates (0: full rate, as before)
     int   frameLock       = -1;     // displayPlanes=4: game frame every N headset frames, phase-locked (-1 = auto N, 0 = off, 1..6 = fixed N)
     float debugEyeCant    = 0;      // debug (displayPlanes=4): turn each eye outward by this many degrees, rendered and submitted
     bool  deferPatches    = false;  // debug: skip the load-time engine scan (simulates a DRM-wrapped exe)

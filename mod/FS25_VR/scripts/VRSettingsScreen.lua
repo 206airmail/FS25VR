@@ -52,12 +52,27 @@ VRSettingsScreen.SETTINGS = {
     {key = "dlssStereo", kind = "int", def = 2, lo = 0, hi = 2, values = {2, 0, 1}, names = {"dlss2", "dlss0", "dlss1"}},
     {key = "frameLock", kind = "lock", def = -1, lo = 0, hi = 6, values = {-1, 0, 1, 2, 3, 4, 5, 6},
         names = {"lockAuto", "lockOff", "lock1", "lock2", "lock3", "lock4", "lock5", "lock6"}},
-    -- foveationInner / foveationOuter / foveationRate: settings.xml or fs25vr.ini only (kept on Save)
     {key = "foveation", kind = "int", def = 0, lo = 0, hi = 2, values = {0, 1, 2}, names = {"fov0", "fov1", "fov2"}},
+    {key = "foveationInner", kind = "float", def = 0.6, lo = 0.1, hi = 2.0, from = 0.2, to = 1.5, step = 0.1, dec = 1, unit = ""},
+    {key = "foveationOuter", kind = "float", def = 1.0, lo = 0.1, hi = 3.0, from = 0.4, to = 2.5, step = 0.1, dec = 1, unit = ""},
+    {key = "foveationRate", kind = "int", def = 1, lo = 1, hi = 2, values = {1, 2}, names = {"rate1", "rate2"}},
+    {key = "foveationDepthOnly", kind = "bool", def = 1},
+    {key = "asyncSubmit", kind = "bool", def = 1},
+    {key = "controllers", kind = "bool", def = 1},
+    {key = "showControllers", kind = "bool", def = 1},
+    {key = "pointerLayer", kind = "int", def = 1, lo = 0, hi = 1, values = {1, 0}, names = {"pointer1", "pointer0"}},
+    {key = "controllerModel", kind = "bool", def = 1},
+    {key = "submitDepth", kind = "bool", def = 0},
+    {key = "startInVr", kind = "bool", def = 1},
+    {key = "debugLog", kind = "bool", def = 0},
 }
 -- Old keys the bridge still reads to migrate (the width in metres, now derived from the size and the
 -- distance): dropped from the file on Save, so it never holds a size and a width that disagree.
 VRSettingsScreen.OLD_KEYS = {menuwidth = true, hudwidth = true}
+-- Keys added to the screen after the first bridge with settings.xml: an older bridge lacks them
+VRSettingsScreen.NEWER_KEYS = {foveationInner = true, foveationOuter = true, foveationRate = true, foveationDepthOnly = true,
+    asyncSubmit = true, controllers = true, showControllers = true, pointerLayer = true, controllerModel = true,
+    submitDepth = true, startInVr = true, debugLog = true}
 VRSettingsScreen.BY_KEY = {}
 for _, s in ipairs(VRSettingsScreen.SETTINGS) do
     VRSettingsScreen.BY_KEY[s.key] = s
@@ -89,6 +104,9 @@ VRSettingsScreen.TEXTS = {
         on = "On", off = "Off",
         header_view = "View", header_menu = "Menu screen", header_hud = "HUD",
         header_rendering = "Rendering", header_window = "Window",
+        header_controllers = "Controllers", header_advanced = "Advanced",
+        rate1 = "Medium (2x1, then 2x2)", rate2 = "Strong (2x2, then 4x4)",
+        pointer1 = "One panel per eye", pointer0 = "Projection layer",
         follow0 = "Fixed", follow1 = "On head", follow2 = "Lazy follow",
         phase0 = "Normal", phase1 = "Other frame",
         order0 = "Left eye first", order1 = "Right eye first",
@@ -145,6 +163,30 @@ VRSettingsScreen.TEXTS = {
         tip_clipMouse = "Keep the cursor inside the game window while it has focus. Default on.",
         label_showCursor = "Mouse pointer in the headset",
         tip_showCursor = "Draw the mouse pointer into the headset image: on the menu screen, and on the HUD panels when a dialog takes the mouse in 3D (NPC conversations). Default on.",
+        label_foveationInner = "Foveation full-rate radius",
+        tip_foveationInner = "Foveated rendering: the radius around the lens centre that is shaded at full rate, in half eye-image heights. Default 0.6.",
+        label_foveationOuter = "Foveation outer radius",
+        tip_foveationOuter = "Foveated rendering: where the coarsest ring starts, in half eye-image heights. Default 1.0.",
+        label_foveationRate = "Foveation strength",
+        tip_foveationRate = "Foveated rendering: Medium (default) shades the middle ring 2x1 and the outer ring 2x2. Strong: 2x2 and 4x4 (2x2 if the GPU lacks 4x4).",
+        label_foveationDepthOnly = "Foveation in depth passes",
+        tip_foveationDepthOnly = "Foveated rendering: depth-only passes (a depth prepass) get the same rates as the colour pass. Turn off if grass or leaves show speckles or holes. Default on.",
+        label_controllers = "Hand controllers",
+        tip_controllers = "The hand controllers point at the menu and HUD panels and click. Needs Async submit. Default on.",
+        label_showControllers = "Show controllers",
+        tip_showControllers = "Draw the controllers and their rays in the headset. Default on.",
+        label_pointerLayer = "Controller layer",
+        tip_pointerLayer = "One panel per eye (default) draws the controllers like the menu and HUD panels. Projection layer is the older way; use it if the controllers look wrong.",
+        label_controllerModel = "Runtime controller models",
+        tip_controllerModel = "Draw the headset runtime's own controller models when it has them. Off: the built-in shape. Default on.",
+        label_asyncSubmit = "Async submit",
+        tip_asyncSubmit = "The headset frame loop runs on its own thread, so the game never waits for it. Needed for the controllers, Both eyes in one frame, Submit depth and eye-tracked foveation. Default on.",
+        label_submitDepth = "Submit depth to the headset",
+        tip_submitDepth = "Send each eye's scene depth to the headset runtime for the runtime's reprojection (SteamVR Motion Smoothing and the like). Needs Display mode: Both eyes in one frame with DLSS or DLAA, and Async submit on. Default off.",
+        label_startInVr = "Start in VR",
+        tip_startInVr = "On (default): the game starts in VR. Off: it starts on the flat screen. Left Alt + F switches between the two while playing.",
+        label_debugLog = "Detailed log",
+        tip_debugLog = "Write extra per-frame detail to the log. For bug reports only; it makes the log large. Default off.",
     },
     de = {
         title = "VR-Einstellungen",
@@ -170,6 +212,9 @@ VRSettingsScreen.TEXTS = {
         on = "An", off = "Aus",
         header_view = "Ansicht", header_menu = "Menübildschirm", header_hud = "HUD",
         header_rendering = "Darstellung", header_window = "Fenster",
+        header_controllers = "Controller", header_advanced = "Erweitert",
+        rate1 = "Mittel (2x1, dann 2x2)", rate2 = "Stark (2x2, dann 4x4)",
+        pointer1 = "Eine Fläche pro Auge", pointer0 = "Projektionsebene",
         follow0 = "Fest", follow1 = "Am Kopf", follow2 = "Folgt träge",
         phase0 = "Normal", phase1 = "Anderes Bild",
         order0 = "Linkes Auge zuerst", order1 = "Rechtes Auge zuerst",
@@ -205,6 +250,18 @@ VRSettingsScreen.TEXTS = {
         label_fitWindow = "Fenster an Bildschirm anpassen",
         label_clipMouse = "Maus im Fenster halten",
         label_showCursor = "Mauszeiger im Headset",
+        label_foveationInner = "Foveation: Vollrate-Radius",
+        label_foveationOuter = "Foveation: äußerer Radius",
+        label_foveationRate = "Foveation-Stärke",
+        label_foveationDepthOnly = "Foveation in Tiefenpässen",
+        label_controllers = "Handcontroller",
+        label_showControllers = "Controller anzeigen",
+        label_pointerLayer = "Controller-Ebene",
+        label_controllerModel = "Controller-Modelle der Laufzeit",
+        label_asyncSubmit = "Asynchrones Senden",
+        label_submitDepth = "Tiefe an das Headset senden",
+        label_startInVr = "In VR starten",
+        label_debugLog = "Ausführliches Log",
     },
 }
 
@@ -345,7 +402,7 @@ function VRSettingsScreen:applyTexts()
     if self.titleText ~= nil then
         self.titleText:setText(text("title"))
     end
-    for _, sec in ipairs({"view", "menu", "hud", "rendering", "window"}) do
+    for _, sec in ipairs({"view", "menu", "hud", "rendering", "window", "controllers", "advanced"}) do
         local header = self["header_" .. sec]
         if header ~= nil then
             header:setText(text("header_" .. sec))
@@ -569,7 +626,13 @@ function VRSettingsScreen:writeFile()
             i = i + 1
         end
         for _, s in ipairs(VRSettingsScreen.SETTINGS) do
-            add(s.key, self:valueText(s))
+            -- a key an older bridge does not know (it would ignore it, and later let it override fs25vr.ini):
+            -- written only if the file already held it
+            local unknown = VRSettingsScreen.NEWER_KEYS[s.key] and self.rawTexts[s.key] == nil
+                and (self.settingIds == nil or self.settingIds[s.key] == nil)
+            if not unknown then
+                add(s.key, self:valueText(s))
+            end
         end
         for _, e in ipairs(self.extraEntries) do
             add(e.key, e.value)

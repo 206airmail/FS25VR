@@ -16,6 +16,12 @@
                 <Text profile="fs25_settingsSectionHeader" id="noteText" size="815px 90px" textSize="16px" textUpperCase="false" textMaxNumLines="4" text="" />
                 <Text profile="fs25_settingsSectionHeader" name="sectionHeader" id="header_view" text="" />
                 <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_startInVr" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_startInVr" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_startInVr" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
                     <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_worldScale" onClick="onClickOption" focusInit="onOpen">
                         <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_worldScale" text="" />
                     </MultiTextOption>
@@ -103,6 +109,12 @@
                     <Text profile="fs25_settingsMultiTextOptionTitle" id="label_dlssStereo" text="" />
                 </Bitmap>
                 <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_submitDepth" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_submitDepth" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_submitDepth" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
                     <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_frameLock" onClick="onClickOption">
                         <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_frameLock" text="" />
                     </MultiTextOption>
@@ -113,6 +125,30 @@
                         <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_foveation" text="" />
                     </MultiTextOption>
                     <Text profile="fs25_settingsMultiTextOptionTitle" id="label_foveation" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_foveationRate" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_foveationRate" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_foveationRate" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_foveationInner" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_foveationInner" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_foveationInner" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_foveationOuter" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_foveationOuter" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_foveationOuter" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_foveationDepthOnly" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_foveationDepthOnly" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_foveationDepthOnly" text="" />
                 </Bitmap>
                 <Bitmap profile="fs25_multiTextOptionContainer">
                     <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_turnReprojection" onClick="onClickOption">
@@ -156,6 +192,44 @@
                         <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_showCursor" text="" />
                     </MultiTextOption>
                     <Text profile="fs25_settingsMultiTextOptionTitle" id="label_showCursor" text="" />
+                </Bitmap>
+                <Text profile="fs25_settingsSectionHeader" name="sectionHeader" id="header_controllers" text="" />
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_controllers" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_controllers" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_controllers" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_showControllers" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_showControllers" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_showControllers" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_pointerLayer" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_pointerLayer" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_pointerLayer" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_controllerModel" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_controllerModel" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_controllerModel" text="" />
+                </Bitmap>
+                <Text profile="fs25_settingsSectionHeader" name="sectionHeader" id="header_advanced" text="" />
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_asyncSubmit" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_asyncSubmit" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_asyncSubmit" text="" />
+                </Bitmap>
+                <Bitmap profile="fs25_multiTextOptionContainer">
+                    <MultiTextOption profile="fs25_settingsMultiTextOption" id="opt_debugLog" onClick="onClickOption">
+                        <Text profile="fs25_multiTextOptionTooltip" name="ignore" id="tip_debugLog" text="" />
+                    </MultiTextOption>
+                    <Text profile="fs25_settingsMultiTextOptionTitle" id="label_debugLog" text="" />
                 </Bitmap>
             </ScrollingLayout>
             <Bitmap profile="fs25_settingsTooltipSeparator" />
