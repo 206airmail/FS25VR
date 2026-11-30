@@ -14,6 +14,7 @@
 #include "depth.h"
 #include "display.h"
 #include "foveation.h"
+#include "hooks.h"
 #include "log.h"
 #include "profile.h"
 #include "rendermodels.h"
@@ -1086,6 +1087,7 @@ bool InitGpu()
     S.lag = std::clamp(g_config.presentLag, 0, kMaxLag);
     S.async = g_config.asyncSubmit;
     if (S.async) {
+        OwnQueueScope own;  // gameQueuePriority leaves our queue HIGH
         D3D12_COMMAND_QUEUE_DESC qd = {D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_HIGH};
         if (FAILED(S.device->CreateCommandQueue(&qd, IID_PPV_ARGS(&S.cQueue)))) {
             S.cQueue = nullptr;
@@ -1417,7 +1419,10 @@ bool InitSession()
     XrSessionCreateInfo sci{XR_TYPE_SESSION_CREATE_INFO};
     sci.next = &binding;
     sci.systemId = S.system;
-    XR_CHECK(xrCreateSession(S.instance, &sci, &S.session));
+    {
+        OwnQueueScope own;  // queues the runtime makes on the game's device keep their priority
+        XR_CHECK(xrCreateSession(S.instance, &sci, &S.session));
+    }
 
     XrReferenceSpaceCreateInfo rs{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
     rs.poseInReferenceSpace.orientation.w = 1;

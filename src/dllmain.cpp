@@ -23,6 +23,7 @@ static void Startup(HMODULE self)
     }
     InstallGamePatches(false);  // retried once the game runs (see hooks.cpp LateGameInit)
     if (!InstallDxgiHooks()) Log("dxgi hooks failed: no VR output");
+    InstallGameQueueHook();
     InstallWindowHooks();
     ForceWindowedStart();  // (a thread: the window is made seconds after the code is decrypted)
     InstallEyeSync(false);

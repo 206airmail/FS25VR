@@ -39,6 +39,13 @@ PFN_Present1               o_Present1 = nullptr;
 PFN_ResizeBuffers          o_ResizeBuffers = nullptr;
 PFN_ResizeBuffers1         o_ResizeBuffers1 = nullptr;
 
+using PFN_D3D12CreateDevice = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+using PFN_CreateCommandQueue = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_COMMAND_QUEUE_DESC*, REFIID,
+                                                           void**);
+PFN_D3D12CreateDevice  o_D3D12CreateDevice = nullptr;
+PFN_CreateCommandQueue o_CreateCommandQueue = nullptr;
+thread_local int t_ownQueue = 0;  // OwnQueueScope depth: our own (or the runtime's) queues keep their priority
+
 thread_local int t_inPresent = 0;  // Present1 may call Present internally on some runtimes
 
 bool PatchPointer(void** slot, void* value, void** original)
@@ -251,7 +258,102 @@ bool PatchIat(HMODULE mod, const char* dll, const char* func, void* hook, void**
     return false;
 }
 
+// Same, for an import by ordinal (the game imports D3D12CreateDevice from d3d12.dll as ordinal 101).
+bool PatchIatOrdinal(HMODULE mod, const char* dll, WORD ordinal, void* hook, void** original)
+{
+    auto base = (BYTE*)mod;
+    auto dos = (IMAGE_DOS_HEADER*)base;
+    auto nt = (IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+    auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return false;
+    for (auto imp = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir.VirtualAddress); imp->Name; imp++) {
+        if (_stricmp((char*)(base + imp->Name), dll) != 0 || !imp->OriginalFirstThunk) continue;
+        auto names = (IMAGE_THUNK_DATA*)(base + imp->OriginalFirstThunk);
+        auto addrs = (IMAGE_THUNK_DATA*)(base + imp->FirstThunk);
+        for (; names->u1.AddressOfData; names++, addrs++)
+            if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal) && IMAGE_ORDINAL(names->u1.Ordinal) == ordinal)
+                return PatchPointer((void**)&addrs->u1.Function, hook, original);
+    }
+    return false;
+}
+
+// The file name of the module holding 'addr' (who asked for a queue), or "?".
+void ModuleName(const void* addr, char* out, DWORD size)
+{
+    HMODULE m = nullptr;
+    char path[MAX_PATH] = "?";
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR)addr, &m))
+        GetModuleFileNameA(m, path, MAX_PATH);
+    const char* slash = strrchr(path, '\\');
+    strncpy_s(out, size, slash ? slash + 1 : path, _TRUNCATE);
+}
+
+// gameQueuePriority=1: the game's queues that ask for HIGH (or above) are made NORMAL. Only the
+// priority of a copy of the desc changes; a failed NORMAL create falls back to the game's desc.
+HRESULT STDMETHODCALLTYPE Hook_CreateCommandQueue(ID3D12Device* self, const D3D12_COMMAND_QUEUE_DESC* desc,
+                                                  REFIID riid, void** out)
+{
+    if (t_ownQueue || !desc || desc->Priority < D3D12_COMMAND_QUEUE_PRIORITY_HIGH)
+        return o_CreateCommandQueue(self, desc, riid, out);
+    D3D12_COMMAND_QUEUE_DESC d = *desc;
+    d.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+    char caller[64];
+    ModuleName(_ReturnAddress(), caller, sizeof(caller));  // the vtable is shared: others' queues come here too
+    HRESULT hr = o_CreateCommandQueue(self, &d, riid, out);
+    if (SUCCEEDED(hr)) {
+        Log("game queue: type %d priority %d -> %d (gameQueuePriority=1), from %s", (int)desc->Type, desc->Priority,
+            d.Priority, caller);
+        return hr;
+    }
+    Log("game queue: type %d priority %d -> %d failed (0x%08x), from %s; created with the requested priority",
+        (int)desc->Type, desc->Priority, d.Priority, (unsigned)hr, caller);
+    return o_CreateCommandQueue(self, desc, riid, out);
+}
+
+void HookDevice(IUnknown* unk)
+{
+    ID3D12Device* dev = nullptr;
+    if (FAILED(unk->QueryInterface(IID_PPV_ARGS(&dev))) || !dev) {
+        Log("game queue hook: the game's device has no ID3D12Device interface");
+        return;
+    }
+    void** vt = *(void***)dev;
+    void* cur = vt[8];  // ID3D12Device::CreateCommandQueue
+    if (cur != (void*)Hook_CreateCommandQueue) {
+        if (o_CreateCommandQueue && cur != (void*)o_CreateCommandQueue)
+            Log("game queue hook: a second device with another CreateCommandQueue; not hooked");
+        else if (PatchPointer(&vt[8], (void*)Hook_CreateCommandQueue, (void**)&o_CreateCommandQueue))
+            Log("game queue hook: CreateCommandQueue hooked on the game's device");
+        else
+            Log("game queue hook: CreateCommandQueue could not be patched");
+    }
+    dev->Release();
+}
+
+HRESULT WINAPI Hook_D3D12CreateDevice(IUnknown* adapter, D3D_FEATURE_LEVEL level, REFIID riid, void** out)
+{
+    HRESULT hr = o_D3D12CreateDevice(adapter, level, riid, out);
+    if (SUCCEEDED(hr) && out && *out) HookDevice((IUnknown*)*out);
+    return hr;
+}
+
 } // namespace
+
+OwnQueueScope::OwnQueueScope() { t_ownQueue++; }
+OwnQueueScope::~OwnQueueScope() { t_ownQueue--; }
+
+void InstallGameQueueHook()
+{
+    if (g_config.gameQueuePriority != 1) return;
+    HMODULE exe = GetModuleHandleW(nullptr);
+    bool ok = PatchIatOrdinal(exe, "d3d12.dll", 101, (void*)Hook_D3D12CreateDevice, (void**)&o_D3D12CreateDevice);
+    if (!ok)  // a build that imports it by name
+        ok = PatchIat(exe, "d3d12.dll", "D3D12CreateDevice", (void*)Hook_D3D12CreateDevice,
+                      (void**)&o_D3D12CreateDevice);
+    Log(ok ? "game queue hook: D3D12CreateDevice import hooked (gameQueuePriority=1)"
+           : "game queue hook: no D3D12CreateDevice import in the exe; game queue priority left as is");
+}
 
 bool WriteJump(void* target, void* detour)
 {

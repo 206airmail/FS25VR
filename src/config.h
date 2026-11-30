@@ -67,6 +67,9 @@ struct Config {
     int   dashboardHold   = 0;      // experiment (fs25vr.ini only): dashboard open, the game thread is held after Present (no new
                                     // game GPU work) and one game frame (two with alternating eyes) passes every this many
                                     // seconds (1..3: under Windows' 5 s hung-window limit); 0 = off. Async submission only
+    int   gameQueuePriority = 0;    // experiment (fs25vr.ini only, read at startup): 1 = the game's command queues that ask for
+                                    // HIGH priority (or above) are made NORMAL, so they cannot starve the SteamVR compositor /
+                                    // dashboard; our compositor queue stays HIGH. 0 = the game's priority as is
     float debugEyeCant    = 0;      // debug (displayPlanes=4): turn each eye outward by this many degrees, rendered and submitted
     bool  deferPatches    = false;  // debug: skip the load-time engine scan (simulates a DRM-wrapped exe)
     bool  debugLog        = false;  // verbose per-frame logging

@@ -6,5 +6,17 @@ bool InstallDxgiHooks();
 // way swap chains are seen, and with them FitWindow): 0 not yet, 1 hooked, -1 failed.
 int RealFactoryHooked();
 
+// gameQueuePriority=1: hooks the game's D3D12CreateDevice import so the game's HIGH-priority command
+// queues are created NORMAL. Call after LoadConfig, before the game creates its device.
+void InstallGameQueueHook();
+// While one is alive on this thread, CreateCommandQueue calls are ours (or the OpenXR runtime's
+// during xrCreateSession) and keep the priority they ask for.
+struct OwnQueueScope {
+    OwnQueueScope();
+    ~OwnQueueScope();
+    OwnQueueScope(const OwnQueueScope&) = delete;
+    OwnQueueScope& operator=(const OwnQueueScope&) = delete;
+};
+
 // Writes an absolute jump at 'target' to 'detour' (target must have >= 12 patchable bytes).
 bool WriteJump(void* target, void* detour);
