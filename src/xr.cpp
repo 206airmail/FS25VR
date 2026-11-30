@@ -19,6 +19,7 @@
 #include "rendermodels.h"
 #include "window.h"
 
+#include <dxgi1_4.h>
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 
@@ -3476,6 +3477,7 @@ void OnPresentImpl(IDXGISwapChain* swap, LARGE_INTEGER onPresentStart)
     SubmitFrame();
 }
 
+void LogVram(const char* when);
 void LogStats()
 {
     S.statPresents++;
@@ -3533,6 +3535,7 @@ void LogStats()
         Log("  per frame GPU: game %.2f ms (left eye %.2f, right eye %.2f), VR copy %.2f ms; main loop CPU left %.2f / right %.2f ms",
             g.gpuFrame, g.gpuFrameL, g.gpuFrameR, g.gpuVr, g.runFrameL, g.runFrameR);
     }
+    LogVram(nullptr);
     S.statPresents = S.statStereo = S.statBoth = 0;
     S.statWorstFrame = 0;
     S.tGame = S.tWait = S.tSubmit = S.tPresent = S.tLockWait = S.tChainWait = 0;
@@ -3540,6 +3543,34 @@ void LogStats()
 }
 
 void PostPresentLocked();
+
+// The GPU's local (dedicated) memory: what the game process uses against the budget Windows gives it
+// (usage above the budget = paging, multi-second stalls). Logged with the 10 s stats and when the
+// SteamVR dashboard opens or closes. Game thread.
+void LogVram(const char* when)
+{
+    static IDXGIAdapter3* adapter = nullptr;
+    static bool failed = false;
+    if (!adapter && !failed && S.device) {
+        IDXGIFactory4* f = nullptr;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&f)))) {
+            if (FAILED(f->EnumAdapterByLuid(S.device->GetAdapterLuid(), IID_PPV_ARGS(&adapter)))) adapter = nullptr;
+            f->Release();
+        }
+        if (!adapter) {
+            failed = true;
+            Log("vram: no adapter query (IDXGIAdapter3)");
+        }
+    }
+    if (!adapter) return;
+    DXGI_QUERY_VIDEO_MEMORY_INFO local{}, shared{};
+    if (FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local))) return;
+    adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &shared);
+    const double mb = 1.0 / (1024.0 * 1024.0);
+    Log("  vram%s%s: game uses %.0f of a %.0f MB budget (%.0f%%)%s; shared %.0f MB", when ? " " : "", when ? when : "",
+        local.CurrentUsage * mb, local.Budget * mb, local.Budget ? 100.0 * local.CurrentUsage / local.Budget : 0.0,
+        local.CurrentUsage > local.Budget ? " OVER BUDGET: paging" : "", shared.CurrentUsage * mb);
+}
 
 // The SteamVR dashboard is open (session VISIBLE: shown, but without input focus): the game's frame
 // rate is capped to dashboardFps so the GPU has room for the dashboard (both lagged badly while the
@@ -3555,8 +3586,10 @@ int DashboardFps()
     if (fps != S.dashFps) {
         if (fps) {
             Log("dashboard: game paced to %d fps while the SteamVR dashboard is open", fps);
+            LogVram("at dashboard open");
         } else {
             Log("dashboard: closed, normal pacing");
+            LogVram("at dashboard close");
             // the frame lock goes on with the N and controller state it had: only the window that
             // spans the throttled frames is not evidence
             ResetWindow(S.tick);
