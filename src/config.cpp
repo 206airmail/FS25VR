@@ -392,6 +392,17 @@ void LoadConfig()
         if (buf[0] && Parse(k, buf)) NoteSizeKey(k, 1);
         else if (buf[0]) Log("config: fs25vr.ini %ls=%ls is not a valid value; kept %ls", k.name, buf, Format(k).c_str());
     }
+    {
+        // the retired flatWindow's 2 (a window filling the work area) is flatDisplay's 2 (its 1, borderless,
+        // is what flatDisplay=0 gives a full screen / borderless game)
+        wchar_t fd[64], fw[64];
+        GetPrivateProfileStringW(L"vr", L"flatDisplay", L"", fd, 64, ini);
+        GetPrivateProfileStringW(L"vr", L"flatWindow", L"", fw, 64, ini);
+        if (!fd[0] && Trim(fw) == L"2") {
+            C.flatDisplay = 2;
+            Log("config: fs25vr.ini flatWindow=2 (retired) taken as flatDisplay=2");
+        }
+    }
 
     std::wstring profile = ProfileDir(ini);
     g_profileFolder = profile;
@@ -405,8 +416,11 @@ void LoadConfig()
         std::vector<std::pair<std::wstring, std::wstring>> entries;
         if (ReadSettings(path, entries)) {
             int applied = 0;
+            bool flatDisplaySet = false, flatWindow2 = false;  // (the retired flatWindow=2, as above)
             for (auto& [name, value] : entries) {
                 const Key* k = Find(name);
+                if (!k && _wcsicmp(name.c_str(), L"flatWindow") == 0 && Trim(value) == L"2") flatWindow2 = true;
+                if (k && k->ptr == &C.flatDisplay) flatDisplaySet = true;
                 if (!k && Retired(name)) continue;
                 if (!k || !k->player) {
                     Log("config: settings.xml: %ls '%ls' ignored", k ? L"not a player setting (set it in fs25vr.ini):" : L"unknown key", name.c_str());
@@ -424,6 +438,10 @@ void LoadConfig()
                         k->name, Format(*k).c_str(), iniValue);
                 NoteSizeKey(*k, 2);
                 applied++;
+            }
+            if (flatWindow2 && !flatDisplaySet) {
+                C.flatDisplay = 2;
+                Log("config: settings.xml flatWindow=2 (retired) taken as flatDisplay=2");
             }
             Log("config: player settings from %ls (%d keys)", path.c_str(), applied);
         } else if (DWORD err = GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0;

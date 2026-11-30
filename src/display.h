@@ -18,6 +18,8 @@ int DisplayPlanesActive();
 // Mode 4 with hudLayer=1 and the engine's overlay code found: two-plane frames show the HUD on its
 // own layer (not inside the eye images).
 bool HudLayerAvailable();
+// The same without this frame's overlay: the engine's HUD overlay code was found (mode 4, hudLayer=1).
+bool HudSitesFound();
 
 // Helpers shared with upscaler.cpp: the one match of a byte pattern ("48 8B ?? ...") in the exe's
 // .text (null if none or ambiguous); a copy of fn's first n bytes (whole instructions, no

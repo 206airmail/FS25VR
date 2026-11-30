@@ -12,6 +12,7 @@
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <intrin.h>
+#include <atomic>
 
 namespace {
 
@@ -197,14 +198,15 @@ HRESULT STDMETHODCALLTYPE Hook_CreateSwapChain(IDXGIFactory* self, IUnknown* dev
     return hr;
 }
 
-void HookFactory(void* factory)
+bool HookFactory(void* factory)
 {
     IDXGIFactory2* f2 = nullptr;
-    if (FAILED(((IUnknown*)factory)->QueryInterface(IID_PPV_ARGS(&f2)))) return;
+    if (FAILED(((IUnknown*)factory)->QueryInterface(IID_PPV_ARGS(&f2)))) return false;
     void** vt = *(void***)f2;
-    PatchPointer(&vt[10], (void*)Hook_CreateSwapChain, (void**)&o_CreateSwapChain);
-    PatchPointer(&vt[15], (void*)Hook_CreateSwapChainForHwnd, (void**)&o_CreateSwapChainForHwnd);
+    const bool a = PatchPointer(&vt[10], (void*)Hook_CreateSwapChain, (void**)&o_CreateSwapChain);
+    const bool b = PatchPointer(&vt[15], (void*)Hook_CreateSwapChainForHwnd, (void**)&o_CreateSwapChainForHwnd);
     f2->Release();
+    return a && b;
 }
 
 HRESULT WINAPI Hook_CreateDXGIFactory1(REFIID riid, void** out)
@@ -261,17 +263,23 @@ bool WriteJump(void* target, void* detour)
 // generation libraries, which call the real dxgi.dll themselves, so the import hooks above never
 // see the factory. Patching the real factory's vtable directly catches every swap chain, whichever
 // layer creates it. Runs on a worker thread: creating DXGI objects inside DllMain is unsafe.
+static std::atomic<int> g_realFactoryHooked{0};  // 0 not yet, 1 hooked, -1 failed
+
+int RealFactoryHooked() { return g_realFactoryHooked.load(); }
+
 DWORD WINAPI HookRealFactory(void*)
 {
     IDXGIFactory2* f = nullptr;
     HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&f));  // our own import, not the game's
     if (FAILED(hr) || !f) {
         Log("dxgi: could not create a factory to hook (0x%08x)", hr);
+        g_realFactoryHooked = -1;
         return 0;
     }
-    HookFactory(f);
+    const bool ok = HookFactory(f);
     f->Release();
-    Log("dxgi: real factory hooked");
+    Log(ok ? "dxgi: real factory hooked" : "dxgi: the real factory could not be hooked");
+    g_realFactoryHooked = ok ? 1 : -1;
     return 0;
 }
 
@@ -285,5 +293,6 @@ bool InstallDxgiHooks()
     Log("dxgi import hooks: CreateDXGIFactory1=%d CreateDXGIFactory2=%d", a, b);
     HANDLE t = CreateThread(nullptr, 0, HookRealFactory, nullptr, 0, nullptr);
     if (t) CloseHandle(t);
+    else g_realFactoryHooked = -1, Log("dxgi: no thread to hook the real factory (%lu)", GetLastError());
     return true;
 }

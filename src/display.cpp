@@ -814,6 +814,7 @@ int DisplayPlanesActive() { return g_active ? g_mode : 0; }
 BYTE* FindTextPattern(const char* pattern) { return FindPattern(pattern); }
 
 bool HudLayerAvailable() { return g_installed && g_mode == 4 && g_hudRet != nullptr && g_hudFound; }
+bool HudSitesFound() { return g_installed && g_mode == 4 && g_hudRet != nullptr; }
 
 // Copies the first n bytes of fn (whole instructions, no rip-relative operands) and a jump back.
 void* MakeTrampoline(BYTE* fn, size_t n)

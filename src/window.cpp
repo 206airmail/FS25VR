@@ -1,9 +1,11 @@
 #include "window.h"
 #include "config.h"
 #include "log.h"
+#include "hooks.h"
 #include <windowsx.h>
 #include <algorithm>
 #include <atomic>
+#include <cwctype>
 
 namespace {
 
@@ -601,6 +603,21 @@ void ApplyState(HWND hwnd, int state)
     constexpr LONG kEdge = WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE;
     LONG style = (GetWindowLongW(hwnd, GWL_STYLE) & ~kFrame) | (g_baseStyle & kFrame);
     LONG ex = (GetWindowLongW(hwnd, GWL_EXSTYLE) & ~kEdge) | (g_baseEx & kEdge);
+    if (!applied && kind == 0 && g_config.flatDisplay == 0) {
+        // the game's own windowed resolution larger than the work area (with its frame), e.g. an old
+        // VR size saved to game.xml: borderless on the monitor instead of a shrunk window
+        RECT f0 = {0, 0, 0, 0};
+        AdjustWindowRectEx(&f0, (DWORD)style, FALSE, (DWORD)ex);
+        if ((LONG)wantW + (f0.right - f0.left) > mi.rcWork.right - mi.rcWork.left ||
+            (LONG)wantH + (f0.bottom - f0.top) > mi.rcWork.bottom - mi.rcWork.top) {
+            static UINT loggedW = 0, loggedH = 0;
+            if (loggedW != wantW || loggedH != wantH)
+                loggedW = wantW, loggedH = wantH,
+                Log("display: the game's windowed resolution %ux%u does not fit the screen's work area: borderless full "
+                    "screen instead", wantW, wantH);
+            kind = 1;
+        }
+    }
     if (kind == 1) {
         style = (style & ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) | WS_POPUP;
         ex &= ~kEdge;
@@ -723,8 +740,18 @@ bool Post(int state)
 std::atomic<bool> g_windowSeen{false};  // the first swap chain exists (too late to patch)
 std::atomic<bool> g_windowPatched{false};
 
-BYTE* FindWindowModeRead()
+// Readable committed memory (the DRM wrapper changes the protection while it decrypts).
+bool Readable(const MEMORY_BASIC_INFORMATION& mbi)
 {
+    constexpr DWORD kRead = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
+                            PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    return mbi.State == MEM_COMMIT && (mbi.Protect & kRead) && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD));
+}
+
+// The instruction to patch: 'count' gets how many places match (only exactly one is patched).
+BYTE* FindWindowModeRead(int& count)
+{
+    count = 0;
     auto base = (BYTE*)GetModuleHandleW(nullptr);
     auto nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
     auto sec = IMAGE_FIRST_SECTION(nt);
@@ -744,33 +771,85 @@ BYTE* FindWindowModeRead()
         const size_t len = strlen(want) + 1;
         MEMORY_BASIC_INFORMATION mbi;
         if (t < base || t + len > base + nt->OptionalHeader.SizeOfImage || !VirtualQuery(t, &mbi, sizeof(mbi)) ||
-            mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) ||
-            (BYTE*)mbi.BaseAddress + mbi.RegionSize < t + len)
+            !Readable(mbi) || (BYTE*)mbi.BaseAddress + mbi.RegionSize < t + len)
             return false;
         return memcmp(t, want, len) == 0;
     };
-    BYTE* const last = text + size - n;  // the last start the whole pattern fits after
-    for (BYTE* p = text; p <= last; p++) {
-        p = (BYTE*)memchr(p, 0x48, (size_t)(last - p) + 1);
-        if (!p) break;
-        size_t i = 0;
-        while (i < n && (pat[i] < 0 || p[i] == pat[i])) i++;
-        if (i == n && str(p + 13, "game.graphic.display.fullscreenMode") && str(p + 23, "") &&
-            str(p + 37, "exclusive_fullscreen"))
-            return p + 26;
+    BYTE* found = nullptr;
+    // only the readable parts of .text (each run of adjacent readable regions as one)
+    BYTE* const end = text + size;
+    for (BYTE* run = text; run < end;) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery(run, &mbi, sizeof(mbi))) break;
+        BYTE* next = std::min(end, (BYTE*)mbi.BaseAddress + mbi.RegionSize);
+        if (!Readable(mbi)) {
+            run = next;
+            continue;
+        }
+        BYTE* runEnd = next;
+        while (runEnd < end && VirtualQuery(runEnd, &mbi, sizeof(mbi)) && Readable(mbi))
+            runEnd = std::min(end, (BYTE*)mbi.BaseAddress + mbi.RegionSize);
+        if ((size_t)(runEnd - run) >= n) {
+            BYTE* const last = runEnd - n;  // the last start the whole pattern fits after
+            for (BYTE* p = run; p <= last; p++) {
+                p = (BYTE*)memchr(p, 0x48, (size_t)(last - p) + 1);
+                if (!p) break;
+                size_t i = 0;
+                while (i < n && (pat[i] < 0 || p[i] == pat[i])) i++;
+                if (i == n && str(p + 13, "game.graphic.display.fullscreenMode") && str(p + 23, "") &&
+                    str(p + 37, "exclusive_fullscreen"))
+                    count++, found = p + 26;
+            }
+        }
+        run = runEnd;
     }
-    return nullptr;
+    return count == 1 ? found : nullptr;
+}
+
+// FindWindowModeRead with a fault guard (a page the wrapper makes inaccessible between the query
+// and the read): nothing found this time.
+BYTE* FindWindowModeReadGuarded(int& count)
+{
+    __try {
+        return FindWindowModeRead(count);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        count = 0;
+        return nullptr;
+    }
 }
 
 DWORD WINAPI WindowedPatchThread(void*)
 {
     const ULONGLONG start = GetTickCount64();
+    DWORD foundProtect = 0;  // the found code's page protection while not yet execute/read
+    int writableSeen = 0;    // polls in a row the one match stood on a writable code page
     while (GetTickCount64() - start < 120000) {
         if (g_windowSeen) {
             Log("display: windowed start: the game window was made before its code was found; the game's own mode is used");
             return 0;
         }
-        if (BYTE* at = FindWindowModeRead()) {
+        // (without the real factory's hooks no swap chain reaches FitWindow, and the forced window
+        // would never get a state: the player's own mode is better then)
+        const int hooked = RealFactoryHooked();
+        if (hooked < 0) {
+            Log("display: windowed start: the dxgi factory hooks failed; the game's own mode is used");
+            return 0;
+        }
+        int count = 0;
+        BYTE* at = hooked ? FindWindowModeReadGuarded(count) : nullptr;
+        if (count > 1) {
+            Log("display: windowed start: the window creation code matched %d places (another game version?); the game's "
+                "own mode is used", count);
+            return 0;
+        }
+        MEMORY_BASIC_INFORMATION mbi{};
+        // patched once the wrapper is done with the page (back to execute/read), so its own
+        // protection change cannot race ours; a wrapper that leaves it writable: once the one match
+        // has stood there for 3 polls (its own protection then restored as it was)
+        const bool queried = at && VirtualQuery(at, &mbi, sizeof(mbi)) && (BYTE*)mbi.BaseAddress + mbi.RegionSize >= at + 4;
+        const bool writable = queried && (mbi.Protect == PAGE_EXECUTE_READWRITE || mbi.Protect == PAGE_EXECUTE_WRITECOPY);
+        writableSeen = writable ? writableSeen + 1 : 0;
+        if (queried && (mbi.Protect == PAGE_EXECUTE_READ || writableSeen >= 3)) {
             static const BYTE nop4[4] = {0x0F, 0x1F, 0x40, 0x00};
             DWORD old;
             if (g_windowSeen || !VirtualProtect(at, 4, PAGE_EXECUTE_READWRITE, &old)) {
@@ -778,17 +857,26 @@ DWORD WINAPI WindowedPatchThread(void*)
                 return 0;
             }
             memcpy(at, nop4, 4);
-            VirtualProtect(at, 4, old, &old);
+            const bool restored = VirtualProtect(at, 4, writable ? old : PAGE_EXECUTE_READ, &old) != FALSE;
             FlushInstructionCache(GetCurrentProcess(), at, 4);
             g_windowPatched = true;
             Log("display: windowed start: the game makes its window windowed (its fullscreenMode read at +%llx ignored "
-                "there; the game's settings are kept), after %llu ms",
-                (unsigned long long)(at - (BYTE*)GetModuleHandleW(nullptr)), GetTickCount64() - start);
+                "there; the game's settings are kept), after %llu ms%s",
+                (unsigned long long)(at - (BYTE*)GetModuleHandleW(nullptr)), GetTickCount64() - start,
+                restored ? "" : " (its page protection could not be restored)");
             return 0;
         }
+        if (at) foundProtect = mbi.Protect;
         Sleep(100);
     }
-    Log("display: windowed start: the window creation code was not found (another game version?); the game's own mode is used");
+    if (foundProtect)
+        Log("display: windowed start: the window creation code stayed at page protection 0x%lx (not execute/read); "
+            "the game's own mode is used", foundProtect);
+    else
+        Log(RealFactoryHooked() == 1 ? "display: windowed start: the window creation code was not found (another game "
+                                       "version?); the game's own mode is used"
+                                     : "display: windowed start: the dxgi factory was not hooked within 120 s; the "
+                                       "game's own mode is used");
     return 0;
 }
 
@@ -796,6 +884,17 @@ DWORD WINAPI WindowedPatchThread(void*)
 
 void ForceWindowedStart()
 {
+    {
+        // a dedicated server (-server / -serverWithGui) keeps its own window
+        std::wstring cmd = L" ";
+        cmd += GetCommandLineW();
+        cmd += L" ";
+        for (wchar_t& c : cmd) c = (wchar_t)towlower(c);
+        if (cmd.find(L" -server ") != std::wstring::npos || cmd.find(L" -serverwithgui ") != std::wstring::npos) {
+            Log("display: dedicated server (command line): the game keeps its own display mode");
+            return;
+        }
+    }
     if (!g_config.fitWindow || !g_hooksInstalled) {
         // (without the fit hooks no state could be applied: the player's own mode is better then)
         Log(g_config.fitWindow ? "display: the window fit hooks are not installed: the game keeps its own display mode"
@@ -826,7 +925,9 @@ void SetVrSize(UINT w, UINT h)
     const uint64_t v = (uint64_t)w << 32 | h;
     if (g_vrSize.exchange(v) == v) return;
     Log("display: the headset's size for the game window: %ux%u", w, h);
-    if (g_want == 1 && !Post(1)) Log("display: the game window could not be reached; the VR size follows at the next switch");
+    int vr = 1;
+    if (g_want == 1 && !Post(1) && g_want.compare_exchange_strong(vr, -1))
+        Log("display: the game window could not be reached; the VR size is tried again at the next frame");  // (FlatDisplay)
 }
 
 bool UiSize(UINT& w, UINT& h)

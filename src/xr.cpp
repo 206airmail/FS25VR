@@ -372,6 +372,7 @@ struct State {
 
     UINT           bbW = 0, bbH = 0;
     UINT           recW = 0, recH = 0;   // runtime's recommended per-eye resolution
+    UINT           maxW = 0, maxH = 0;   // and its largest (0: not known)
     // The game window's VR size (window.h SetVrSize) from the recommended size and the eye's field of
     // view (the frustum the game renders, centred with symmetricFrustum, spans more than the eye's
     // own): recScale, known once a view was located (the same headset keeps it for the run).
@@ -2069,13 +2070,40 @@ void NoteFov(const XrFovf& raw)
     S.recScaleKnown = true;
 }
 
+// The HUD is shown on its own layer (two-plane frames with the HUD layer), not inside the eye images.
+// Temporary states (latency calibration) are left out: the window size would follow them. Caller
+// holds S.mtx.
+bool HudOnOwnLayer()
+{
+    // (the engine's overlay code found, not whether this frame's overlay was: that changes in play)
+    return PlanesMode() && g_config.hudLayer && HudSitesFound() && S.lag == 0;
+}
+
 // The game window's size for the headset (the runtime's recommended pixel density over the rendered
-// frusta): displayPlanes=4 both eyes side by side in one frame, else one eye per frame.
+// frusta): two-plane frames both eyes side by side in one frame, else one eye per frame. The HUD drawn
+// inside the eye images is laid out for the UI's shape (UiSize) and stretched over the image: then
+// each eye's image gets the UI's shape, its shorter side grown (the frustum widens to it, FitTangents),
+// so the HUD keeps its shape and the eye keeps at least the recommended density. Caller holds S.mtx.
 void VrTargetSize(UINT& w, UINT& h)
 {
-    w = ((UINT)(S.recW * S.recScale[0]) + 7) & ~7u;
-    h = ((UINT)(S.recH * S.recScale[1]) + 7) & ~7u;
-    if (g_config.displayPlanes == 4) w *= 2;
+    float ew = S.recW * S.recScale[0], eh = S.recH * S.recScale[1];
+    UINT uw, uh;
+    const bool planes = PlanesMode();
+    if (!HudOnOwnLayer() && UiSize(uw, uh) && ew > 0 && eh > 0) {
+        // (at most 2.4:1, e.g. an old VR size saved as the game's resolution, or a 32:9 monitor)
+        const float ui = std::clamp((float)uw / (float)uh, 0.5f, 2.4f);
+        if (ew / eh < ui) ew = eh * ui;
+        else eh = ew / ui;
+    }
+    // within the runtime's largest image and D3D12's largest texture (both sides scaled alike)
+    const float limW = (float)std::min(S.maxW ? S.maxW : 16384u, 16384u) / (planes ? 2.0f : 1.0f);
+    const float limH = (float)std::min(S.maxH ? S.maxH : 16384u, 16384u);
+    const float fit = std::min({1.0f, limW / std::max(1.0f, ew), limH / std::max(1.0f, eh)});
+    w = ((UINT)(ew * fit) + 7) & ~7u;
+    h = ((UINT)(eh * fit) + 7) & ~7u;
+    w = std::min(w, (UINT)limW & ~7u);
+    h = std::min(h, (UINT)limH & ~7u);
+    if (planes) w *= 2;
 }
 
 // The image's shape over the UI's: the menus and HUD are laid out for the game's start size
@@ -2257,6 +2285,7 @@ bool GetHeadView(uint64_t target, EyeView& out)
         rec.eyePose[e] = views[e].pose;
         rec.eyeFov[e] = views[e].fov;
     }
+    NoteFov(views[0].fov);  // (the window's VR size, UpdateVrSize)
     const XrVector3f& a = views[0].pose.position;
     const XrVector3f& b = views[1].pose.position;
     rec.pose.position = {0.5f * (a.x + b.x), 0.5f * (a.y + b.y), 0.5f * (a.z + b.z)};
@@ -2401,6 +2430,8 @@ bool QueryRecommended(UINT& w, UINT& h)
         return false;
     w = views[0].recommendedImageRectWidth;
     h = views[0].recommendedImageRectHeight;
+    S.maxW = views[0].maxImageRectWidth;
+    S.maxH = views[0].maxImageRectHeight;
     return w && h;
 }
 
@@ -2445,6 +2476,20 @@ void PrepareVrWindow()
 void UpdateVrSize()
 {
     if (!S.session || S.vrOff || S.fatal || !S.recW || !S.recH) return;
+    if (!S.recScaleKnown && S.running && S.local && S.predictedTime) {
+        // the field of view from the session's first frames (the menus locate no views), so the
+        // exact size follows the estimate at once instead of at the first VR view (a mission)
+        XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
+        li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+        li.displayTime = S.predictedTime;
+        li.space = S.local;
+        XrViewState vs{XR_TYPE_VIEW_STATE};
+        XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+        uint32_t n = 0;
+        if (XR_SUCCEEDED(xrLocateViews(S.session, &li, &vs, 2, &n, views)) && n == 2 &&
+            (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT))
+            NoteFov(views[0].fov);
+    }
     const ULONGLONG now = GetTickCount64();
     if (S.viewsChanged.exchange(false) || now - S.viewsQueryAt >= 2000) {
         S.viewsQueryAt = now;
@@ -2597,8 +2642,9 @@ void ApplyVrMode(std::unique_lock<std::recursive_mutex>& lock)
     // from a backbuffer the engine is resizing; the engine follows the window (repeats are no-ops)
     // VR on: the window at the headset's size (SetVrSize, published by TryInit before the session, which waits for it);
     // repeated every frame until the window took the request
-    if (S.vrOff && (!S.session || S.fatal)) FlatDisplay(true);
-    else if (!S.vrOff && !S.fatal) FlatDisplay(false);
+    // VR off for the run (fatal, e.g. no GPU objects): the flat state too, even before any state was given
+    if (S.fatal || (S.vrOff && !S.session)) FlatDisplay(true);
+    else if (!S.vrOff) FlatDisplay(false);
 }
 
 } // namespace
