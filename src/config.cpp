@@ -80,7 +80,7 @@ const Key kKeys[] = {
     {L"submitDepth", kBool, &C.submitDepth, 0, 1, true},
     {L"runtimeCentre", kBool, &C.runtimeCentre, 0, 1, true, kLive},
     {L"startInVr", kBool, &C.startInVr, 0, 1, true},
-    {L"flatWindow", kInt, &C.flatWindow, 0, 2, true, kLive},  // read at each VR / flat switch
+    {L"flatDisplay", kInt, &C.flatDisplay, 0, 2, true, kLive},  // read at each VR / flat switch
     {L"profile", kBool, &C.profile, 0, 1, false},
     {L"forceRender", kBool, &C.forceRender, 0, 1, false},
     {L"debugEyeCant", kFloat, &C.debugEyeCant, -30.0f, 30.0f, false},
@@ -91,7 +91,8 @@ const Key kKeys[] = {
 // Keys of older versions that are gone (no effect now): skipped without a warning. The four fixed
 // HUD panels' placements (#22) became per-part placements in hudLayout.xml (#24).
 const wchar_t* const kRetired[] = {L"hudHelpYaw", L"hudHelpPitch", L"hudMapYaw", L"hudMapPitch", L"hudVehicleYaw",
-                                   L"hudVehiclePitch", L"hudInfoYaw", L"hudInfoPitch", L"hudCentreYaw", L"hudCentrePitch"};
+                                   L"hudVehiclePitch", L"hudInfoYaw", L"hudInfoPitch", L"hudCentreYaw", L"hudCentrePitch",
+                                   L"flatWindow"};
 
 bool Retired(const std::wstring& name)
 {
@@ -167,6 +168,7 @@ std::wstring Format(const Key& k)
 }
 
 std::string g_settingsPath;                                    // SettingsPath()
+std::wstring g_profileFolder;                                  // ProfileFolder()
 std::vector<std::pair<std::string, std::string>> g_startSettings;  // StartSettings()
 
 std::string Utf8(const std::wstring& w)
@@ -391,6 +393,7 @@ void LoadConfig()
     }
 
     std::wstring profile = ProfileDir(ini);
+    g_profileFolder = profile;
     if (profile.empty()) {
         Log("config: game profile folder not found; player settings from fs25vr.ini only");
     } else {
@@ -603,6 +606,11 @@ bool WriteHudLayout(const std::vector<HudLayoutEntry>& entries)
 const std::string& SettingsPath()
 {
     return g_settingsPath;
+}
+
+const std::wstring& ProfileFolder()
+{
+    return g_profileFolder;
 }
 
 const std::vector<std::pair<std::string, std::string>>& StartSettings()
