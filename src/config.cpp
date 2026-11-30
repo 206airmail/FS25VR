@@ -392,6 +392,7 @@ void LoadConfig()
         if (buf[0] && Parse(k, buf)) NoteSizeKey(k, 1);
         else if (buf[0]) Log("config: fs25vr.ini %ls=%ls is not a valid value; kept %ls", k.name, buf, Format(k).c_str());
     }
+    bool iniFlatWindow2 = false;  // flatDisplay=2 came from fs25vr.ini's retired flatWindow=2
     {
         // the retired flatWindow's 2 (a window filling the work area) is flatDisplay's 2 (its 1, borderless,
         // is what flatDisplay=0 gives a full screen / borderless game)
@@ -400,6 +401,7 @@ void LoadConfig()
         GetPrivateProfileStringW(L"vr", L"flatWindow", L"", fw, 64, ini);
         if (!fd[0] && Trim(fw) == L"2") {
             C.flatDisplay = 2;
+            iniFlatWindow2 = true;
             Log("config: fs25vr.ini flatWindow=2 (retired) taken as flatDisplay=2");
         }
     }
@@ -416,10 +418,10 @@ void LoadConfig()
         std::vector<std::pair<std::wstring, std::wstring>> entries;
         if (ReadSettings(path, entries)) {
             int applied = 0;
-            bool flatDisplaySet = false, flatWindow2 = false;  // (the retired flatWindow=2, as above)
+            bool flatDisplaySet = false, flatWindow2 = false, flatWindowOther = false;  // (the retired flatWindow, as above)
             for (auto& [name, value] : entries) {
                 const Key* k = Find(name);
-                if (!k && _wcsicmp(name.c_str(), L"flatWindow") == 0 && Trim(value) == L"2") flatWindow2 = true;
+                if (!k && _wcsicmp(name.c_str(), L"flatWindow") == 0) (Trim(value) == L"2" ? flatWindow2 : flatWindowOther) = true;
                 if (k && k->ptr == &C.flatDisplay) flatDisplaySet = true;
                 if (!k && Retired(name)) continue;
                 if (!k || !k->player) {
@@ -442,6 +444,10 @@ void LoadConfig()
             if (flatWindow2 && !flatDisplaySet) {
                 C.flatDisplay = 2;
                 Log("config: settings.xml flatWindow=2 (retired) taken as flatDisplay=2");
+            } else if (flatWindowOther && !flatDisplaySet && iniFlatWindow2) {
+                // the player's later settings.xml flatWindow (0/1) overrides fs25vr.ini's migrated flatWindow=2
+                C.flatDisplay = 0;
+                Log("config: settings.xml flatWindow (retired, not 2) taken as flatDisplay=0");
             }
             Log("config: player settings from %ls (%d keys)", path.c_str(), applied);
         } else if (DWORD err = GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0;
