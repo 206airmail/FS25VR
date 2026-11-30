@@ -63,7 +63,10 @@ struct FlatSaved {
     double scale = 1.0;
 };
 UINT                   g_flatMsg = 0;          // registered message: wParam 1 flat, 0 VR
-std::atomic<bool>      g_flat{false};          // the flat state is applied: no fit translation, no re-fit
+// the window that has the flat state (null: none): no fit translation and no re-fit for it; a
+// window the game creates meanwhile gets the normal fit
+std::atomic<HWND>      g_flatHwnd{nullptr};
+bool                   g_restorePending = false;  // restore deferred while minimised (window thread)
 std::atomic<bool>      g_flatWant{false};      // last state requested (any thread)
 FlatSaved              g_saved;                // window thread only
 bool                   g_sizing = false;       // our own resize is in progress (window thread)
@@ -72,7 +75,8 @@ SIZE                   g_applyOuter = {0, 0};  // its outer size (WM_GETMINMAXIN
 std::atomic<UINT>      g_restoreW{0}, g_restoreH{0};
 std::atomic<ULONGLONG> g_restoreUntil{0};      // GetTickCount64 deadline, 0 = nothing pending
 
-bool Active(HWND h) { return h && h == g_hwnd && g_scale < 0.999 && !g_flat; }
+bool IsFlat(HWND h) { return h && h == g_flatHwnd.load(); }
+bool Active(HWND h) { return h && h == g_hwnd && g_scale < 0.999 && !IsFlat(h); }
 
 void ApplyFlat(HWND hwnd, bool flat);
 
@@ -90,6 +94,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         ApplyFlat(hwnd, wp != 0);
         return 0;
     }
+    if (msg == WM_SIZE && wp != SIZE_MINIMIZED && g_restorePending && g_flatMsg)
+        PostMessageW(hwnd, g_flatMsg, 0, 0);  // the deferred VR restore (ApplyFlat)
     if (msg == WM_GETMINMAXINFO && g_sizing && !Active(hwnd)) {
         // SDL holds a window it did not make resizable at its current size: let our resize through
         LRESULT r = CallWindowProcW(g_origProc, hwnd, msg, wp, lp);
@@ -205,7 +211,7 @@ HHOOK WINAPI Hook_SetWindowsHookExW(int id, HOOKPROC proc, HINSTANCE mod, DWORD 
 // The engine clamps its render size to the monitor's work area; report one that fits the full size.
 void EnlargeMonitor(LPMONITORINFO mi)
 {
-    if (!g_hwnd || g_scale >= 0.999 || g_flat || !mi) return;  // (flat: the real monitor)
+    if (!g_hwnd || g_scale >= 0.999 || IsFlat(g_hwnd) || !mi) return;  // (flat: the real monitor)
     LONG needW = (LONG)g_vw + g_frame.cx, needH = (LONG)g_vh + g_frame.cy;
     for (RECT* r : {&mi->rcWork, &mi->rcMonitor}) {
         if (r->right - r->left < needW) r->right = r->left + needW;
@@ -294,9 +300,11 @@ SIZE FrameSize(HWND h)
 
 BOOL WINAPI Hook_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags)
 {
-    if (g_flat && h == g_procHwnd && !g_sizing) {
+    if (IsFlat(h)) {
         // flat window: the engine sizing or centring its window for the VR render size (e.g. while
-        // it starts with startInVr=0) would undo it; the VR rectangle comes back with the switch to VR
+        // it starts with startInVr=0) would undo it; the VR rectangle comes back with the switch to VR.
+        // (Only the engine's calls come here, through its imports: our own resizes do not. Needs
+        // fitWindow=1, which installs this hook.)
         Log("engine SetWindowPos -> %d,%d %dx%d flags 0x%x: kept at the flat window", x, y, cx, cy, flags);
         flags |= SWP_NOSIZE | SWP_NOMOVE;
     }
@@ -467,7 +475,9 @@ BOOL ResizeTo(HWND hwnd, const RECT& r)
 void ApplyFlat(HWND hwnd, bool flat)
 {
     if (flat) {
-        if (g_flat) return;
+        g_restorePending = false;
+        if (g_flatHwnd) return;
+        g_restoreUntil = 0;  // (a restore still waited for is moot now)
         const int mode = g_config.flatWindow;
         if (mode == 0) {
             Log("flat window: flatWindow=0, the window keeps the VR render size");
@@ -511,14 +521,14 @@ void ApplyFlat(HWND hwnd, bool flat)
             target = mi.rcMonitor;
         }
         g_saved = sv;
-        g_flat = true;  // the translation stops before the engine sees the new size
+        g_flatHwnd = hwnd;  // the translation stops before the engine sees the new size
         if (newStyle != sv.style) SetWindowLongW(hwnd, GWL_STYLE, newStyle);
         if (newEx != sv.exStyle) SetWindowLongW(hwnd, GWL_EXSTYLE, newEx);
         if (!ResizeTo(hwnd, target)) {
             const DWORD err = GetLastError();
             SetWindowLongW(hwnd, GWL_STYLE, sv.style);
             SetWindowLongW(hwnd, GWL_EXSTYLE, sv.exStyle);
-            g_flat = false;
+            g_flatHwnd = nullptr;
             ResizeTo(hwnd, sv.rect);
             Log("flat window: resizing the window failed (%lu); it keeps the VR render size", err);
             return;
@@ -530,18 +540,27 @@ void ApplyFlat(HWND hwnd, bool flat)
         return;
     }
 
-    if (!g_flat) {
+    if (!g_flatHwnd) {
         g_restoreUntil = 0;  // nothing was changed: nothing to wait for
         return;
     }
     const FlatSaved sv = g_saved;
     if (sv.hwnd != hwnd) {
-        // the game made a new window meanwhile: it gets the fit as any new window does
-        g_flat = false;
+        // the game made a new window meanwhile: it got the normal fit (FitWindow) when it was made
+        g_flatHwnd = nullptr;
         g_restoreUntil = 0;
         Log("flat window: the game window changed while flat; not restored");
         return;
     }
+    if (IsIconic(hwnd)) {
+        // restored once the window is no longer minimised (WndProc, WM_SIZE); VR waits for it
+        if (!g_restorePending) Log("flat window: the game window is minimised; the VR window is restored when it is not");
+        g_restorePending = true;
+        g_restoreUntil = ~0ull;
+        return;
+    }
+    g_restorePending = false;
+    g_restoreUntil = GetTickCount64() + 3000;
     // the fit state first: every message the restore causes already sees the VR render size
     g_vw = sv.vw;
     g_vh = sv.vh;
@@ -550,7 +569,7 @@ void ApplyFlat(HWND hwnd, bool flat)
     g_scale = sv.scale;
     g_restoreW = sv.active ? sv.vw : (UINT)sv.client.cx;
     g_restoreH = sv.active ? sv.vh : (UINT)sv.client.cy;
-    g_flat = false;
+    g_flatHwnd = nullptr;
     SetWindowLongW(hwnd, GWL_STYLE, sv.style);
     SetWindowLongW(hwnd, GWL_EXSTYLE, sv.exStyle);
     if (!ResizeTo(hwnd, sv.rect)) {
@@ -584,8 +603,10 @@ void FlatDisplay(bool flat)
     }
     EnsureSubclass(h);
     if (g_procHwnd != h || !PostMessageW(h, g_flatMsg, flat ? 1 : 0, 0)) {
-        Log("flat window: the game window could not be reached (%lu); it is left as it is", GetLastError());
+        static int logs = 0;
+        if (logs < 5) logs++, Log("flat window: the game window could not be reached (%lu); tried again at the next frame", GetLastError());
         g_restoreUntil = 0;
+        g_flatWant = was;  // (called every frame: ApplyVrMode)
     }
 }
 
@@ -603,13 +624,11 @@ bool FlatDisplayBusy()
 void FitWindow(HWND hwnd, UINT renderW, UINT renderH)
 {
     if (hwnd) g_gameHwnd = hwnd;
-    if (g_restoreUntil && g_restoreW) {
-        // the first resize after the restore (normally to exactly that size)
-        g_restoreUntil = 0;
-        Log("flat window: the game resized to %ux%u (VR window %ux%u)", renderW, renderH, g_restoreW.load(),
-            g_restoreH.load());
+    if (g_restoreUntil && g_restoreW && renderW == g_restoreW && renderH == g_restoreH) {
+        g_restoreUntil = 0;  // (any other size: the timeout, FlatDisplayBusy)
+        Log("flat window: the game is back at %ux%u", renderW, renderH);
     }
-    if (g_flat) return;  // the flat state: the engine follows the window, nothing to fit
+    if (IsFlat(hwnd)) return;  // the flat state: the engine follows the window, nothing to fit
     if (!g_config.fitWindow || !g_hooksInstalled || !hwnd || renderW == 0 || renderH == 0) return;
     LONG style = GetWindowLongW(hwnd, GWL_STYLE);
     if (!(style & WS_CAPTION) && !(style & WS_THICKFRAME) && !(style & WS_BORDER)) {

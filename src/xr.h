@@ -98,7 +98,7 @@ bool IsRunning();
 bool SetVrWanted(bool on);
 bool VrWanted();
 bool GetView(EyeView& out);
-void RequestRecenter();
+void RequestRecenter(bool automatic = false);
 // The camera anchor's heading in the game world (radians): the one this frame's image is rendered
 // with, and the live one (they differ while the mod holds the anchor for the second eye). 'key'
 // identifies the camera; a new key starts a new turn history. 'context': 1 = on foot (first

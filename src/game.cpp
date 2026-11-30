@@ -139,7 +139,7 @@ int L_getSymmetric(lua_State* L)
 
 int L_recenter(lua_State* L)
 {
-    vr::RequestRecenter();
+    vr::RequestRecenter(ArgBool(L, 1));  // true: the mod's start-up recentre (skipped with runtimeCentre)
     return 0;
 }
 

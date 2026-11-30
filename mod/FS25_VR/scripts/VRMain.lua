@@ -1216,7 +1216,7 @@ function VRMod:applyEye(cam, anchorFn)
     if not self.didInitialRecenter then
         -- the bridge's start-up recentre may have happened with the headset off; do it again now
         self.didInitialRecenter = true
-        self.api.recenter()
+        self.api.recenter(true)  -- (true: automatic; the bridge skips it with runtimeCentre=1, the default)
     end
     return true
 end

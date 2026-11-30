@@ -272,6 +272,7 @@ struct State {
     // hudFollow=2 (compositor): the panel's heading around the recentred position, and whether it
     // is turning after the head (until it is nearly in front again)
     float          hudYaw = 0;
+    bool           centreLogged = false;
     bool           hudYawSet = false;
     bool           hudTurning = false;
     UINT           hudFailW = 0, hudFailH = 0, hudFailMask = 0;  // size whose HUD swapchain build failed, and which copy counts (bit 1: one, bit 2: two) failed
@@ -364,7 +365,7 @@ struct State {
     int            nextSlot = 0;
 
     XrPosef        recenter{{0, 0, 0, 1}, {0, 0, 0}};
-    bool           recenterPending = true;
+    bool           recenterPending = false;  // true: recentre to the head at the next frame (the runtime's centre is the identity)
 
     UINT           bbW = 0, bbH = 0;
     UINT           recW = 0, recH = 0;   // runtime's recommended per-eye resolution
@@ -1763,7 +1764,14 @@ void PollEvents()
                 bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
                 if (XR_SUCCEEDED(xrBeginSession(S.session, &bi))) {
                     S.running = true;
-                    S.recenterPending = true;
+                    if (g_config.runtimeCentre) {
+                        // the centre stays what it is: the runtime's at the first start, the current one after a flat switch
+                        if (!S.centreLogged) Log("recentre: using the runtime's centre (SteamVR seated position)");
+                        S.centreLogged = true;
+                    } else {
+                        Log("recentre: runtimeCentre=0, recentring to the head (old behaviour)");
+                        S.recenterPending = true;
+                    }
                     snprintf(S.status, sizeof(S.status), "running");
                 }
             } else if (e->state == XR_SESSION_STATE_STOPPING) {
@@ -1799,7 +1807,16 @@ void PollEvents()
             S.nextInitAttempt = S.presentCount + 600;
             break;
         case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING:
-            S.recenterPending = true;
+            if (((XrEventDataReferenceSpaceChangePending*)&ev)->referenceSpaceType != XR_REFERENCE_SPACE_TYPE_LOCAL) break;
+            if (g_config.runtimeCentre) {
+                // the user reset the seated position in SteamVR: that is the new centre
+                S.recenter = XrPosef{{0, 0, 0, 1}, {0, 0, 0}};
+                S.recenterPending = false;
+                S.hudYawSet = false;
+                Log("recentre: the runtime's centre changed; using it (SteamVR seated position)");
+            } else {
+                S.recenterPending = true;
+            }
             break;
         case XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED:
             ctl::OnProfileChanged(S.session);
@@ -2404,12 +2421,9 @@ void ApplyVrMode(std::unique_lock<std::recursive_mutex>& lock)
         Log("VR mode: switch to VR requested");
         if (S.fatal) {
             Log("VR mode: VR cannot start again in this run (see the earlier lines); flat screen");
-        } else {
-            FlatDisplay(false);  // the VR window and render size; the session waits for it (TryInit)
-            if (!S.session) {
-                S.nextInitAttempt = 0;
-                snprintf(S.status, sizeof(S.status), "starting");
-            }
+        } else if (!S.session) {
+            S.nextInitAttempt = 0;
+            snprintf(S.status, sizeof(S.status), "starting");
         }
         // (a session still ending: a new one once it has ended, see the EXITING event)
     }
@@ -2419,7 +2433,10 @@ void ApplyVrMode(std::unique_lock<std::recursive_mutex>& lock)
     }
     // the player's flat window (flatWindow) once the session is gone, so no VR frame is copied
     // from a backbuffer the engine is resizing; the engine follows the window (repeats are no-ops)
+    // VR on: the VR window and render size, before the session starts (TryInit waits for it);
+    // repeated every frame until the window took the request
     if (S.vrOff && (!S.session || S.fatal)) FlatDisplay(true);
+    else if (!S.vrOff && !S.fatal) FlatDisplay(false);
 }
 
 } // namespace
@@ -3196,7 +3213,17 @@ void CompositorFrame()
                 }
                 // submitDepth: each eye's depth (the scene depth at its own size, the DLSS input: its
                 // rectangle maps onto the whole eye image)
-                if (S.depthValid && S.depthChain[0].handle && S.depthChain[1].handle) {
+                // not while the session is only VISIBLE (the SteamVR dashboard is up): with depth layers
+                // the dashboard all but froze the game and itself (2026-11-29: xrEndFrame 250-320 ms, game
+                // GPU frames of seconds); the dashboard needs no positional reprojection of the scene
+                const bool depthFocused = S.sessionState == XR_SESSION_STATE_FOCUSED;
+                if (S.depthValid && !depthFocused) {
+                    static bool pausedLogged = false;
+                    if (!pausedLogged)
+                        Log("depth: not submitted while the session is not focused (SteamVR dashboard); resumes when it is");
+                    pausedLogged = true;
+                }
+                if (S.depthValid && depthFocused && S.depthChain[0].handle && S.depthChain[1].handle) {
                     for (int e = 0; e < 2; e++) {
                         XrCompositionLayerDepthInfoKHR& d = depthInfo[e];
                         d.subImage.swapchain = S.depthChain[e].handle;
@@ -4199,9 +4226,13 @@ void SetTurn(double renderYaw, double liveYaw, double key, int context)
     }
 }
 
-void RequestRecenter()
+void RequestRecenter(bool automatic)
 {
     std::lock_guard<std::recursive_mutex> lock(S.mtx);
+    // the mod's start-up recentre: not with the runtime's centre (only the user's own Left Alt + R recentres)
+    if (automatic && g_config.runtimeCentre) return;
+    if (!S.running) return;  // (Left Alt + R on the flat screen: nothing to recentre, and VR keeps its centre)
+    Log("recentre: to the head%s", automatic ? " (game start)" : "");
     S.recenterPending = true;
 }
 
