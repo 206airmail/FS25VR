@@ -1521,6 +1521,10 @@ bool InitSession()
         Log(S.async ? "spacewarp: 2: each two-plane pair is warped to every headset frame while DLSS / DLAA motion vectors "
                       "and depth come with it (\"spacewarp:\" lines follow)"
                     : "spacewarp: 2 needs asyncSubmit=1; not warping");
+        if (g_config.spacewarpIsolate == 1)
+            Log("spacewarp: spacewarpIsolate=1 (test): the field pass runs at Present, the headset gets plain copies (no warp draw)");
+        else if (g_config.spacewarpIsolate == 2)
+            Log("spacewarp: spacewarpIsolate=2 (test): no field pass, nothing warped (only the captures are taken)");
     }
     // (a failure is logged: no controllers / gaze / controller models then)
     ctl::InitSession(S.instance, S.session, S.async, eyeGaze, S.hasRenderModels);
@@ -1857,6 +1861,7 @@ bool SpacewarpField(int set, const FrameRecord& rec, const mvec::Capture mc[2], 
     auto tanOk = [](const float t[4]) { return t[1] > t[0] && t[3] > t[2]; };
     const char* why = nullptr;
     if (!S.cQueue) why = "no compositor queue";
+    else if (g_config.spacewarpIsolate == 2) why = "spacewarpIsolate=2 (test: no field pass)";
     else if (!mhave[0] || !mhave[1])
         why = "no new DLSS motion vectors for both planes (DLSS / DLAA through the displayPlanes=4 DLSS hook needed)";
     else if (!dhave[0] || !dhave[1]) why = "no new DLSS depth for both planes";
@@ -1956,6 +1961,25 @@ bool SpacewarpField(int set, const FrameRecord& rec, const mvec::Capture mc[2], 
                 S.queue->Signal(S.fence, S.allocFence[a]);
                 written = S.allocFence[a];
                 warp::TimerSubmitted(warp::kGame, slot, S.fence, written);
+                static bool fieldLogged = false;
+                if (!fieldLogged) {
+                    fieldLogged = true;
+                    // what this list touches: only our copies (rest in COPY_SOURCE, read as PIXEL_SHADER_RESOURCE
+                    // and put back) and our field textures (PIXEL_SHADER_RESOURCE -> RENDER_TARGET -> back);
+                    // no engine resource, recorded on our own list after the eye copies at Present
+                    Log("spacewarp: field pass (game queue, own list at Present after the eye copies, set %d): plane 0 reads "
+                        "vectors %p + depth %p, plane 1 vectors %p + depth %p (our copies: COPY_SOURCE -> PIXEL_SHADER_RESOURCE "
+                        "-> COPY_SOURCE), writes our field textures; waits for compositor fence %llu",
+                        set, (void*)mc[0].tex, (void*)dc[0].tex, (void*)mc[1].tex, (void*)dc[1].tex, (unsigned long long)read);
+                }
+                // guard: the four inputs are four distinct textures (a shared one would be overwritten by the other plane)
+                static bool sharedLogged = false;
+                if ((mc[0].tex == mc[1].tex || dc[0].tex == dc[1].tex || mc[0].tex == dc[0].tex || mc[1].tex == dc[1].tex ||
+                     mc[0].tex == dc[1].tex || mc[1].tex == dc[0].tex) &&
+                    !sharedLogged) {
+                    sharedLogged = true;
+                    Log("spacewarp: GUARD: the planes' vector / depth copies are not four distinct textures");
+                }
             }
         }
     }
@@ -3759,7 +3783,9 @@ void CompositorFrame()
             const bool can = warp::CanWarp(es, 0, S.chainFormat) && warp::CanWarp(es, 1, S.chainFormat);
             const double dt = std::clamp((double)(fs.predictedDisplayTime - wp.displayTime) * 1e-9, 0.0, kSwMaxExtrap);
             const float f = std::min((float)(dt / wp.dtGame), kSwMaxF);
-            if (can && (f > 0.01f || swDebug)) warpF[0] = warpF[1] = std::max(f, 0.001f), warpWait = wp.warpWritten;
+            // (spacewarpIsolate=1, a test: the field is made at Present, but the eyes are plain copies)
+            if (can && (f > 0.01f || swDebug) && g_config.spacewarpIsolate != 1)
+                warpF[0] = warpF[1] = std::max(f, 0.001f), warpWait = wp.warpWritten;
             if (!can) {
                 S.swCannot++;
                 if (rewarp) eyesOk = false;

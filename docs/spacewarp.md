@@ -249,3 +249,39 @@ cab structures still smearing on turns. Changes:
 The acquire -> release paths were audited for black flashes: every released eye image is written in
 that headset frame (a warp, or the copy it falls back to); an image that nothing is recorded into is
 held, never released, so the runtime keeps showing the previous one.
+
+### Left-eye corruption (user test of a7ca293, 2026-11-30)
+
+Symptom: with spacewarp=2, intermittent blocky tiled garbage over most of plane 0 (left eye) in the
+game's own back buffer (the desktop window too), a strip at the bottom intact, plane 1 clean.
+
+Audit (no root cause found in the code): every GPU write of the spacewarp code goes to our own
+resources. Inside the engine's lists only the two copies at the DLSS evaluate (vectors 0xc0, depth
+0xe0 -> COPY_SOURCE -> back, the tag's state) touch engine resources, and both also ran in the
+phase-1 test (spacewarp=1 with submitDepth=1, which the player settings have on), where nothing was
+seen. The DLSS evaluate never failed (`dlss: last 5 s` lines: no errors on either viewport). What
+phase 2 adds: the field pass on the game queue at Present (our copies COPY_SOURCE -> PIXEL_SHADER_RESOURCE
+-> back, our field textures, a wait for the compositor fence) and the warp draws on the compositor
+queue (staging and field read, swapchain images written). Neither names an engine resource, so the
+fault is either timing that exposes an engine-side hazard, or an engine fault that also exists
+without spacewarp. The tiled look (scene colours in 64 KB-tile-sized blocks, a straight lower edge)
+fits DLSS history reprojected with garbage vectors, or the memory of another resource.
+
+Isolation (expert, fs25vr.ini only), each a separate run, same drive:
+- `spacewarp=1`: captures only; at Present only the depth copy of submitDepth=1 (the phase-1 state).
+- `spacewarp=2` + `spacewarpIsolate=2`: captures taken, no field pass, nothing warped.
+- `spacewarp=2` + `spacewarpIsolate=1`: field pass at Present, the headset gets plain copies.
+- `spacewarp=2` (normal).
+isolate=1 pairs go to the headset plain (no depth layer, no turn correction), isolate=2 pairs as
+without spacewarp (depth, turn correction); neither touches the game's back buffer. Leave
+spacewarpDebug=0 for these runs (with isolate=1 its log lines still say the field is shown).
+Garbage only in the last one: the compositor's warp draws; from isolate=1 on: the game-queue field
+pass; from isolate=2 or spacewarp=1 on: the captures (or not spacewarp at all: then test spacewarp=0).
+
+Guards and logs: `mvec: plane N: engine motion vector resource` (the engine's resource per plane and
+our copies, logged on change, 8 at most), `mvec: GUARD` (a tag naming one of our copies, a changed
+tagged state), `spacewarp: field pass (game queue ...)` once (the four inputs and the fence it
+waits for), `spacewarp: GUARD` (the inputs not four distinct textures). With spacewarp=1 or 2 the
+vectors are sampled every second (9 rows read back) and a sample with non-finite vectors or one over
+a quarter of the extent is logged about a second later as `mvec: GUARD implausible vectors: plane N ...` (60 at most): garbage
+vectors fed to DLSS at the time of a flash show up there.

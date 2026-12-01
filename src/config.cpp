@@ -90,6 +90,7 @@ const Key kKeys[] = {
     {L"dashboardHold", kInt, &C.dashboardHold, 0, 3, false},  // experiment; read per game frame
     {L"spacewarp", kInt, &C.spacewarp, 0, 2, false},  // experiment (#17 phase 2); read at each motion vector tag and Present
     {L"spacewarpDebug", kInt, &C.spacewarpDebug, 0, 1, false},  // expert, ini only; read per headset frame
+    {L"spacewarpIsolate", kInt, &C.spacewarpIsolate, 0, 2, false},  // expert test, ini only; read per pair / headset frame
 };
 
 // Keys of older versions that are gone (no effect now): skipped without a warning. The four fixed

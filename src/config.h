@@ -71,6 +71,8 @@ struct Config {
                                     // motion vectors and logs summaries of them; 2 also warps the eye images with them
     int   spacewarpDebug  = 0;      // expert (fs25vr.ini only): with spacewarp=2, 1 shows the motion field as colour
                                     // in the eyes instead of the warped image (red / green: x / y motion; black: none)
+    int   spacewarpIsolate = 0;     // expert test (fs25vr.ini only): with spacewarp=2, 1 records the field pass but the
+                                    // headset gets plain copies (no warp draw); 2 records no field pass (nothing warped)
     float debugEyeCant    = 0;      // debug (displayPlanes=4): turn each eye outward by this many degrees, rendered and submitted
     bool  deferPatches    = false;  // debug: skip the load-time engine scan (simulates a DRM-wrapped exe)
     bool  debugLog        = false;  // verbose per-frame logging

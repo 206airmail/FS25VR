@@ -92,7 +92,7 @@ struct Plane {
     ID3D12Resource* rb = nullptr;
     uint64_t  rbSize = 0;
     bool      rbPending = false;
-    ULONGLONG rbTick = 0, nextStat = 0;
+    ULONGLONG rbTick = 0, nextStat = 0, nextLog = 0;  // nextLog: the next regular summary line (guard samples between)
     uint32_t  rbStride = 0, rbW = 0, rbH = 0;
     DXGI_FORMAT rbFormat = DXGI_FORMAT_UNKNOWN;
     Consts    rbConsts;
@@ -102,6 +102,10 @@ struct Plane {
     mvec::Capture cap;
     bool      capConstsDue = false;
     uint64_t  taken = 0;
+    // guards (render thread): the engine's vector resource and its tagged state as first copied
+    ID3D12Resource* engineRes = nullptr;
+    uint32_t  firstState = 0;
+    bool      stateSeen = false;
 };
 
 std::mutex g_mtx;
@@ -262,10 +266,18 @@ void Summarize(int plane, Plane& p)
     for (int i = 0; i < 4; i++)
         for (int j = 0; j < 4; j++) dev = std::max(dev, fabsf(c.clipToPrev[i][j] - (i == j ? 1.0f : 0.0f)));
     auto avg = [](double s, uint32_t k) { return k ? s / k : 0.0; };
-    Log("mvec: plane %d copy %llu: %u samples (%s): mean |mv| %.2f px (raw %.5f), max %.1f px, centre %.2f px (mean %+.2f %+.2f), "
+    // implausible: non-finite samples, or a vector over a quarter of the extent (driving: under ~1/8)
+    const bool implausible = bad || mx > 0.25f * (float)std::max(p.rbW, p.rbH);
+    const ULONGLONG now = GetTickCount64();
+    static int guardLogs = 0;
+    const bool due = now >= p.nextLog;
+    if (!due && !(implausible && guardLogs < 60)) return;  // a guard sample that found nothing
+    if (due) p.nextLog = now + kStatEveryMs - kStatWaitMs;
+    else guardLogs++;
+    Log("mvec: %splane %d copy %llu: %u samples (%s): mean |mv| %.2f px (raw %.5f), max %.1f px, centre %.2f px (mean %+.2f %+.2f), "
         "edge %.2f px, mean %+.2f %+.2f px, %.0f%% under 0.5 px%s%s; camera: clipToPrevClip off identity by %.5f, far centre "
         "moves %+.2f %+.2f px (row-vector form) / %+.2f %+.2f (column form); jitter %+.3f %+.3f",
-        plane, (unsigned long long)p.rbSeq, n, scaled ? "pixels by mvecScale" : "raw, no mvecScale", avg(sum, n), avg(rawSum, n), mx,
+        implausible ? "GUARD implausible vectors: " : "", plane, (unsigned long long)p.rbSeq, n, scaled ? "pixels by mvecScale" : "raw, no mvecScale", avg(sum, n), avg(rawSum, n), mx,
         avg(sumC, nC), avg(sxC, nC), avg(syC, nC), avg(sumE, nE), avg(sx, n), avg(sy, n), n ? 100.0 * still / n : 0.0,
         bad ? ", non-finite samples" : "", inval ? ", invalid-value samples" : "", dev, rx, ry, cx, cy, c.jitter[0], c.jitter[1]);
 }
@@ -353,6 +365,28 @@ void Record(int plane, const Tag& tag, void* cmdPtr)
         return;
     }
     std::lock_guard<std::mutex> lock(g_mtx);
+    // guards: never a transition of one of our own copies as if it were the engine's; the engine's
+    // resource and state as tagged (a change is logged: the barriers below use the tag's state)
+    if (tag.res == g_plane[0].tex || tag.res == g_plane[1].tex) {
+        if (Once(9)) Log("mvec: GUARD: plane %d's motion vector tag names one of our copies; not copied", plane);
+        return;
+    }
+    if (!p.stateSeen) {
+        p.stateSeen = true;
+        p.firstState = tag.state;
+    } else if (tag.state != p.firstState && Once(10 + plane)) {
+        Log("mvec: GUARD: plane %d's motion vector state changed 0x%x -> 0x%x (the copy's barriers follow the tag)", plane,
+            p.firstState, tag.state);
+    }
+    if (tag.res != p.engineRes) {
+        static int resLogs = 0;
+        if (resLogs < 8) {
+            resLogs++;
+            Log("mvec: plane %d: engine motion vector resource %p (state 0x%x); other plane's %p; copies (ours) %p / %p", plane,
+                (void*)tag.res, tag.state, (void*)g_plane[plane ^ 1].engineRes, (void*)g_plane[0].tex, (void*)g_plane[1].tex);
+        }
+        p.engineRes = tag.res;
+    }
     ID3D12Device* dev = nullptr;
     HRESULT hr = cmd->GetDevice(IID_PPV_ARGS(&dev));
     if (FAILED(hr) || !dev) return Fail("getting the device of the DLSS command list", hr);
@@ -422,7 +456,9 @@ void Record(int plane, const Tag& tag, void* cmdPtr)
     p.capConstsDue = true;  // (the constants may follow the tag: taken again at the dispatch end)
 
     if (!p.rbPending && now >= p.nextStat) {
-        p.nextStat = now + kStatEveryMs;
+        // a guard sample every second (9 rows), logged only when implausible (Summarize), besides
+        // the regular line about every kStatEveryMs
+        p.nextStat = now + kStatWaitMs;
         RecordReadback(p, cmd, dev, ext ? tag.x : 0, ext ? tag.y : 0, ext ? tag.w : (uint32_t)d.Width, ext ? tag.h : d.Height);
     }
     dev->Release();  // (the engine's device outlives its lists; p.dev is only compared)
