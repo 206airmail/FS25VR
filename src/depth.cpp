@@ -275,7 +275,7 @@ void SetWanted(bool on)
         for (Plane& p : g_plane) p.taken = p.seq;
     }
     if (g_wanted.exchange(on) != on)
-        Log("depth: copies of the DLSS depth input %s", on ? "on (submitDepth=1, the runtime takes depth)" : "off");
+        Log("depth: copies of the DLSS depth input %s", on ? "on (submitDepth=1: the runtime takes depth; spacewarp=2: the warp uses it)" : "off");
 }
 
 void ReleaseRetired()

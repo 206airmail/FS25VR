@@ -1,8 +1,10 @@
 #pragma once
+#include <d3d12.h>
 #include <cstdint>
 
-// Motion vectors for app spacewarp (#17 phase 2, fs25vr.ini spacewarp=1; see docs/spacewarp.md).
-// Phase 1: capture and validation only; nothing is submitted or warped yet.
+// Motion vectors for app spacewarp (#17 phase 2, fs25vr.ini spacewarp=1 or 2; see docs/spacewarp.md).
+// spacewarp=1: capture and validation only. spacewarp=2: the captures also feed the warp (warp.h),
+// handed to the Present path by Take like the depth captures (depth.h).
 //
 // Where they come from: the motion vectors the engine hands to DLSS (Streamline slSetTagForFrame,
 // buffer type motion vectors), per display plane, read exactly like the depth tag (depth.h, depth.cpp)
@@ -15,8 +17,23 @@
 
 namespace mvec {
 
-// Whether spacewarp=1 (the capture runs only then).
+// Whether spacewarp is 1 or 2 (the capture runs only then).
 bool Wanted();
+
+// What the newest copy of one plane's motion vectors holds, with what slSetConstants said about them
+// for that dispatch (Booleans: 0 false, 1 true, 2 invalid / unknown).
+struct Capture {
+    ID3D12Resource* tex = nullptr;  // ours, resting in COPY_SOURCE; the engine's format
+    D3D12_RESOURCE_DESC desc{};
+    uint32_t x = 0, y = 0, w = 0, h = 0;  // the region in use (the tag's extent)
+    bool  constsValid = false;
+    float scale[2] = {};            // mvecScale: raw value -> image uv
+    float invalidValue = 0;
+    char  cameraMotion = 2, mv3D = 2, reset = 2, ortho = 2, jittered = 2;
+    uint64_t seq = 0, since = 0;    // copies recorded so far / since the previous Take
+};
+// Present thread: the newest capture of 'plane' (0, 1) not taken before. False if none since.
+bool Take(int plane, Capture& out);
 // Session teardown, after the GPU went idle: frees the capture textures replaced by size changes.
 void ReleaseRetired();
 

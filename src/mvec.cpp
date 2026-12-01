@@ -98,6 +98,10 @@ struct Plane {
     Consts    rbConsts;
     bool      rbConstsDue = false;  // rbConsts are taken at the end of the dispatch that recorded it (constants may follow the tag)
     uint64_t  rbSeq = 0;
+    // the newest copy for the warp (spacewarp=2, Take; g_mtx), its constants completed at the dispatch end
+    mvec::Capture cap;
+    bool      capConstsDue = false;
+    uint64_t  taken = 0;
 };
 
 std::mutex g_mtx;
@@ -105,6 +109,14 @@ Plane g_plane[2];
 std::vector<ID3D12Resource*> g_retired;
 constexpr size_t kMaxRetired = 24;  // (a texture and a readback buffer per plane: four per size change)
 std::atomic<bool> g_failed{false};
+
+void FillConsts(mvec::Capture& c, const Consts& k)
+{
+    c.constsValid = k.valid;
+    c.scale[0] = k.scale[0], c.scale[1] = k.scale[1];
+    c.invalidValue = k.invalidValue;
+    c.cameraMotion = k.cameraMotion, c.mv3D = k.mv3D, c.reset = k.reset, c.ortho = k.ortho, c.jittered = k.jittered;
+}
 
 void Fail(const char* why, HRESULT hr = S_OK)
 {
@@ -396,10 +408,19 @@ void Record(int plane, const Tag& tag, void* cmdPtr)
     for (UINT i = 0; i < nb; i++) std::swap(b[i].Transition.StateBefore, b[i].Transition.StateAfter);
     cmd->ResourceBarrier(nb, b);
     p.seq++;
+    const bool ext = tag.w && tag.h && (uint64_t)tag.x + tag.w <= d.Width && (uint64_t)tag.y + tag.h <= d.Height;
+    p.cap.tex = p.tex;
+    p.cap.desc = p.desc;
+    p.cap.x = ext ? tag.x : 0;
+    p.cap.y = ext ? tag.y : 0;
+    p.cap.w = ext ? tag.w : (uint32_t)d.Width;
+    p.cap.h = ext ? tag.h : d.Height;
+    p.cap.seq = p.seq;
+    FillConsts(p.cap, p.consts);
+    p.capConstsDue = true;  // (the constants may follow the tag: taken again at the dispatch end)
 
     if (!p.rbPending && now >= p.nextStat) {
         p.nextStat = now + kStatEveryMs;
-        const bool ext = tag.w && tag.h && (uint64_t)tag.x + tag.w <= d.Width && (uint64_t)tag.y + tag.h <= d.Height;
         RecordReadback(p, cmd, dev, ext ? tag.x : 0, ext ? tag.y : 0, ext ? tag.w : (uint32_t)d.Width, ext ? tag.h : d.Height);
     }
     dev->Release();  // (the engine's device outlives its lists; p.dev is only compared)
@@ -439,6 +460,23 @@ void OnDispatchEnd(int plane)
     Plane& p = g_plane[plane];
     p.hasPending = false;
     if (p.rbConstsDue) p.rbConsts = p.consts, p.rbConstsDue = false;  // the constants of the frame read back
+    if (p.capConstsDue) {
+        std::lock_guard<std::mutex> lock(g_mtx);
+        FillConsts(p.cap, p.consts);
+        p.capConstsDue = false;
+    }
+}
+
+bool Take(int plane, Capture& out)
+{
+    if (plane < 0 || plane > 1 || g_failed.load()) return false;
+    std::lock_guard<std::mutex> lock(g_mtx);
+    Plane& p = g_plane[plane];
+    if (p.seq == p.taken || !p.cap.tex) return false;
+    out = p.cap;
+    out.since = p.seq - p.taken;
+    p.taken = p.seq;
+    return true;
 }
 
 void OnConstants(int plane, const void* values)

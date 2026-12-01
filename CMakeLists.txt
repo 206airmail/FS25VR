@@ -33,6 +33,7 @@ add_library(dinput8 SHARED
     src/foveation.cpp
     src/depth.cpp
     src/mvec.cpp
+    src/warp.cpp
     src/dinput8.def
 )
 

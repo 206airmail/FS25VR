@@ -88,7 +88,7 @@ const Key kKeys[] = {
     {L"deferPatches", kBool, &C.deferPatches, 0, 1, false},
     {L"debugLog", kBool, &C.debugLog, 0, 1, true, kLive},
     {L"dashboardHold", kInt, &C.dashboardHold, 0, 3, false},  // experiment; read per game frame
-    {L"spacewarp", kBool, &C.spacewarp, 0, 1, false},  // experiment (#17 phase 2); read at each motion vector tag
+    {L"spacewarp", kInt, &C.spacewarp, 0, 2, false},  // experiment (#17 phase 2); read at each motion vector tag and Present
 };
 
 // Keys of older versions that are gone (no effect now): skipped without a warning. The four fixed

@@ -1,7 +1,9 @@
 # App spacewarp (issue #17 phase 2)
 
 Status: phase 1 (capture and validation) is in the code behind the fs25vr.ini expert key
-`spacewarp=1` (src/mvec.cpp). Nothing below the "Phase 2" heading is built yet.
+`spacewarp=1` (src/mvec.cpp). Phase 2, first version (the gather warp of section 2, see "Built so
+far" at the end) is behind `spacewarp=2` (src/warp.cpp, the spacewarp parts of src/xr.cpp); the
+forward splat is not built.
 
 ## The problem
 
@@ -130,7 +132,7 @@ The pass needs the compositor thread to have a root signature / PSO / descriptor
 
 ### 4. Interactions
 
-- turnReprojection: spacewarp=1 overrides turn=2 for the eye layer (plain pose). turn=1/2 stays the
+- turnReprojection: spacewarp=2 overrides turn=2 for the eye layer (plain pose). turn=1/2 stays the
   fallback whenever the warp has no vectors (non-DLSS upscaler, missing tag, `reset` set, scene cut).
 - Frame lock and resubmits: as above; the warp makes resubmitted headset frames move instead of
   repeat, which is the point. SteamVR Motion Smoothing engages on frame timing (missed compositor
@@ -180,3 +182,37 @@ R16G16F vector copy (14 MB) and one depth copy (already there), plus two render-
 8. Phase 1 reads its diagnostic readback 1 s after recording it, without a fence (torn stats at
    worst). Phase 2's per-staging-set copies must be ordered by fences (the game fence the eye
    staging already uses), never by time.
+
+## Built so far (phase 2, first version: gather)
+
+Run-1 findings it relies on (spacewarp=1 log, 2026-11-30): R16G16_FLOAT vectors at render size,
+mvecScale = 1/size (pixels), cameraMotionIncluded 1, not jittered or dilated, depthInverted 1, the
+measured centre motion matches clipToPrevClip in the row-vector form, direction current -> previous
+(`uv_prev = uv + mv * mvecScale`), and no sign of the other eye's camera being used as "previous".
+
+- Field pass (game queue, at Present, per pair and eye, render resolution; `warp::RecordField`):
+  in a 3x3 neighbourhood the nearest texel by depth (1/distance, so either depth direction works),
+  then `field = headFlow - mv * mvecScale` (uv per game frame, previous -> current, relative to the
+  head), clamped to 0.25 uv; non-finite, invalid-value or absurd (> 0.5 uv) vectors give 0.
+  `headFlow` reprojects the texel's view position (depth + the plane's tangents) with the relative
+  eye pose current -> previous (the previous two-plane frame's `eyePose`, translation x worldScale)
+  and the previous frame's tangents. Written into a per-staging-set, per-eye R16G16_FLOAT texture,
+  ordered by the game fence (`Published::warpWritten`, also in `PairDone`).
+- Warp (compositor queue, every headset frame, per eye; `warp::RecordWarp`): a full-screen draw into
+  the swapchain image instead of the copy, `f = clamp(displayTime(headset frame) - displayTime(pair),
+  0, 60 ms) / dtGame`, three fixed-point steps `d = f * field(uv - d)`, then the image at `uv - d`
+  (bilinear). f < 0.01 is the plain copy. When no new pair is due the shown pair is warped again
+  into a fresh swapchain image (`SwRewarpSet`), so held / resubmitted frames move.
+- Warped pairs are submitted with the plain eye pose (no turnReprojection yaw) and without depth
+  (the submitted depth would be the unwarped image's). The HUD / menu layers are untouched.
+- Not warped (shown exactly as without spacewarp, reason logged on change as `spacewarp: not
+  warping: ...`): no new vectors or depth for both planes, constants unreadable, `reset`, no camera
+  motion in the vectors, 3D / orthographic vectors, no mvecScale, no previous two-plane frame (the
+  frame before must be the previous one), recentred, game frame interval outside 4..100 ms, head
+  pose jump (> 20 deg or 25 cm between frames), field pass not recordable.
+- 10 s line `  spacewarp: N pairs warped, M not (last reason), headset frames warped (re-warps of a
+  held pair), GPU field pass / warp ms` (timestamp queries on both queues).
+
+Known limits of this version: gather artefacts at depth edges (the railing's trailing edge smears
+a little instead of revealing the world behind it; the splat + fill of section 2 is the fix); a HUD
+drawn into the eye images (hudLayer off) is warped with the scene behind it; no acceleration term.
