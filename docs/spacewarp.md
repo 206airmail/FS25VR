@@ -321,3 +321,26 @@ the gather as such):
   warped (they are submitted with the plain pose and bypass TurnCorrectedPose).
 
 Memory: the field textures double (8 bytes per render-res texel, 6 textures).
+
+### White boxes at a fast reel's tines (user test of 0011290, 2026-11-30): hole fill pulled in
+
+Symptom: where a combine reel's tines (rotating fast, close to the user) cross, a small bright box
+flashed near the tine tips. Log: holes 3.4-5.5% of the sampled pixels (1-2.5% before), so the hole
+fill was busy there. (The "N sampled" count is right: 3048x2544 per eye / 256 x 2 eyes x 615 warped
+headset frames per 10 s = 37 M.)
+
+Cause (likely, from the shader; not seen in a capture): in the trailing disocclusion of a moving thin
+part (where the tine was in the source and no longer is) the candidates are p_0 = uv (the tine), p_1 =
+uv - f x the tine's motion (the background past it), p_2 = uv again. The farthest candidate is p_1, a
+whole tine displacement away (tens of pixels at the tips), and the fill fetched its pixel: whatever
+lies there, often the bright sky past the reel, as a box the size of the hole. The static-railing
+case of the previous fix does not do this: there the farthest candidate is uv itself.
+
+Fix: when uv itself is on the front layer (the part's old place), a hole is filled from the first
+point clearly behind the front layer (1/distance under 95% of the nearest candidate's) on the way from
+uv to the farthest candidate: the background right beside the part. At most 24 field reads, a texel
+apart up to 24 texels, coarser beyond (the point can then land up to a step past the part's edge).
+Holes at a background uv keep the farthest candidate (beside a static part that is uv itself, as
+before). A reel seen against open sky still fills with sky, but from right beside the tine.
+spacewarpDebug=1 shows such pulled-in fills in magenta; the search line reports them as "(X% pulled
+in beside a moving part)". The counter buffer is now 8 uints (5 in use).

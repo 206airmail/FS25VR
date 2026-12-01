@@ -79,8 +79,9 @@ struct Stats {
     uint64_t fields = 0, warps = 0;
     // the warp's backward search, over every 256th display pixel (16 x 16) of the warped eyes: sampled,
     // moved by a field texel or more, holes (no source lands there: filled from the background side),
-    // nearest-depth picks (the chosen source differs from what three plain fixed-point steps fetch)
-    uint64_t px = 0, moving = 0, holes = 0, picks = 0;
+    // nearest-depth picks (the chosen source differs from what three plain fixed-point steps fetch),
+    // holes whose fill was pulled in nearer than the farthest candidate (beside a fast thin part)
+    uint64_t px = 0, moving = 0, holes = 0, picks = 0, pulled = 0;
 };
 Stats TakeStats();
 

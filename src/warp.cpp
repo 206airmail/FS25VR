@@ -146,7 +146,7 @@ float4 warp(V i) : SV_Target
     const float2 ext = fieldUse / (2 * fieldHalf);  // the field's extent in use (texels)
     float2 p = uv;
     float2 hit = uv, back = uv, plain = uv, last = uv;
-    float hitZ = -1, backZ = 1e30, frontZ = -1;
+    float hitZ = -1, backZ = 1e30, frontZ = -1, uvZ = 0;
     bool found = false;
     [unroll] for (int k = 0; k < 5; k++) {
         float3 s = FieldAt(p);
@@ -160,18 +160,40 @@ float4 warp(V i) : SV_Target
         if (dot(e, e) <= tol * tol && (!found || s.z > hitZ * 0.95)) { hitZ = s.z; hit = p; found = true; }
         if (s.z < backZ) { backZ = s.z; back = p; }
         frontZ = max(frontZ, s.z);
+        if (k == 0) uvZ = s.z;
         last = p;
         if (k == 3) plain = p;  // what three plain fixed-point steps fetched
         p = uv - d;
     }
     const bool hole = !found && backZ < frontZ * 0.95;
     float2 src = found ? hit : hole ? back : last;
+    bool pulled = false;
+    if (hole) {
+        // The farthest candidate can lie a whole displacement of the layer in front away (the
+        // candidate after one that moved with a fast thin part, e.g. a reel's tine): its pixel is
+        // then whatever sits there (the sky past the reel: a bright box). Fill from the first point
+        // clearly behind the front layer on the way from uv to it instead: the background right
+        // beside the part. Only when uv itself is on the front layer (the part's old place); a
+        // background uv keeps the farthest candidate (beside a static railing that is uv itself).
+        const float n = uvZ >= frontZ * 0.95 ? min(ceil(length((back - uv) * ext)), 24.0) : 0;
+        [loop] for (float j = 1; j < n; j++) {
+            const float2 q = lerp(uv, back, j / n);
+            if (FieldAt(q).z < frontZ * 0.95) {
+                const float2 dq = (q - back) * ext;
+                pulled = dot(dq, dq) > 1;
+                src = q;
+                break;
+            }
+        }
+    }
     float2 disp = (uv - src) * ext;
     if (all((uint2(i.pos.xy) & 15) == 0)) {
         cnt.InterlockedAdd(0, 1);
         if (dot(disp, disp) >= 1) cnt.InterlockedAdd(4, 1);
-        if (hole) cnt.InterlockedAdd(8, 1);
-        else {
+        if (hole) {
+            cnt.InterlockedAdd(8, 1);
+            if (pulled) cnt.InterlockedAdd(16, 1);
+        } else {
             float2 dp = (src - plain) * ext;
             if (dot(dp, dp) > 1) cnt.InterlockedAdd(12, 1);
         }
@@ -179,9 +201,11 @@ float4 warp(V i) : SV_Target
     if (debugView != 0) {
         // the field itself: red = horizontal, green = vertical motion per game frame (full at 1/50 of
         // the image), blue = a hole filled from the background, over a dim grey copy of the image;
-        // black = no motion relative to the head
+        // black = no motion relative to the head; magenta = a hole filled nearer than the farthest
+        // candidate (the fill pulled in beside a fast thin part)
         float2 v = FieldAt(uv).xy;
         float g = 0.2 * dot(t0.SampleLevel(lin, uv, 0).rgb, float3(0.3, 0.6, 0.1));
+        if (pulled) return float4(1, 0, 1, 1);
         return float4(g + saturate(abs(v.x) * 50), g + saturate(abs(v.y) * 50), g + (hole ? 0.6 : 0), 1);
     }
     return float4(t0.SampleLevel(lin, saturate(src), 0).rgb, 1);
@@ -195,6 +219,8 @@ constexpr UINT kConsts = 60;      // the cbuffer, in DWORDs (root constants: 64 
 constexpr UINT kSrvSlots = 64;    // per heap, two per pass (a few lists in flight use at most ~24)
 constexpr int kSets = warp::kSets;
 constexpr UINT kTimerSlots = 8;
+constexpr UINT kCnt = 8;              // the warp's search counters (uint; 5 in use)
+constexpr UINT kCntBytes = 4 * kCnt;
 constexpr size_t kMaxRetired = 12;
 // largest displacement (uv): per game frame in the field (an absurd vector is cut down, not
 // extrapolated), in all in the warp (a held pair is never pulled a large part of the view across)
@@ -214,8 +240,8 @@ struct Timer {
     uint64_t         n = 0;
     // compositor timer only: the warp's search counters (cumulative, copied after the timestamps)
     bool             cntIn[kTimerSlots] = {};  // the slot's list copied them
-    uint32_t         cntNow[4] = {};           // newest snapshot read back
-    uint32_t         cntBase[4] = {};          // the snapshot at the previous TakeStats
+    uint32_t         cntNow[kCnt] = {};           // newest snapshot read back
+    uint32_t         cntBase[kCnt] = {};          // the snapshot at the previous TakeStats
     uint64_t         cntValue = 0;             // the fence value of cntNow
     bool             cntHave = false, cntBaseSet = false;
 };
@@ -298,7 +324,7 @@ bool MakeTimer(Timer& t, ID3D12CommandQueue* q)
     D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_READBACK};
     D3D12_RESOURCE_DESC bd = {};
     bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    bd.Width = 32 * kTimerSlots;  // timestamps, then (compositor) the search counters
+    bd.Width = 48 * kTimerSlots;  // timestamps (16 per slot), then (compositor) the search counters (32 per slot)
     bd.Height = 1;
     bd.DepthOrArraySize = 1;
     bd.MipLevels = 1;
@@ -335,10 +361,10 @@ void Poll(Timer& t)
         }
         if (t.cntIn[s]) {
             t.cntIn[s] = false;
-            const SIZE_T off = (SIZE_T)(kTimerSlots + s) * 16;
-            const D3D12_RANGE cr = {off, off + 16};
+            const SIZE_T off = (SIZE_T)kTimerSlots * 16 + (SIZE_T)s * kCntBytes;
+            const D3D12_RANGE cr = {off, off + kCntBytes};
             if (t.value[s] >= t.cntValue && SUCCEEDED(t.rb->Map(0, &cr, &data)) && data) {
-                memcpy(t.cntNow, (const BYTE*)data + off, 16);
+                memcpy(t.cntNow, (const BYTE*)data + off, kCntBytes);
                 t.rb->Unmap(0, &none);
                 t.cntValue = t.value[s];
                 t.cntHave = true;
@@ -568,7 +594,7 @@ bool Init(ID3D12Device* device, DXGI_FORMAT chainFormat, ID3D12CommandQueue* gam
         D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
         D3D12_RESOURCE_DESC bd = {};
         bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        bd.Width = 16;
+        bd.Width = kCntBytes;
         bd.Height = 1;
         bd.DepthOrArraySize = 1;
         bd.MipLevels = 1;
@@ -718,7 +744,7 @@ void TimerEnd(Queue q, ID3D12GraphicsCommandList* cl, int slot)
     t.cntIn[slot] = false;
     if (q == kComp && g_cnt) {
         // the search counters (resting in COMMON: the copy promotes them, they decay after the list)
-        cl->CopyBufferRegion(t.rb, (UINT64)(kTimerSlots + slot) * 16, g_cnt, 0, 16);
+        cl->CopyBufferRegion(t.rb, (UINT64)kTimerSlots * 16 + (UINT64)slot * kCntBytes, g_cnt, 0, kCntBytes);
         t.cntIn[slot] = true;
     }
 }
@@ -743,12 +769,13 @@ Stats TakeStats()
         t.sum = 0;
         t.n = 0;
         if (q == kComp && t.cntHave) {
-            if (!t.cntBaseSet) memcpy(t.cntBase, t.cntNow, 16), t.cntBaseSet = true;  // (first window: from here)
+            if (!t.cntBaseSet) memcpy(t.cntBase, t.cntNow, kCntBytes), t.cntBaseSet = true;  // (first window: from here)
             s.px = t.cntNow[0] - t.cntBase[0];  // (uint32 wrap)
             s.moving = t.cntNow[1] - t.cntBase[1];
             s.holes = t.cntNow[2] - t.cntBase[2];
             s.picks = t.cntNow[3] - t.cntBase[3];
-            memcpy(t.cntBase, t.cntNow, 16);
+            s.pulled = t.cntNow[4] - t.cntBase[4];
+            memcpy(t.cntBase, t.cntNow, kCntBytes);
         }
     }
     return s;
