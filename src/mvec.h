@@ -29,7 +29,8 @@ struct Capture {
     bool  constsValid = false;
     float scale[2] = {};            // mvecScale: raw value -> image uv
     float invalidValue = 0;
-    char  cameraMotion = 2, mv3D = 2, reset = 2, ortho = 2, jittered = 2;
+    char  cameraMotion = 2, mv3D = 2, reset = 2, ortho = 2, jittered = 2, depthInverted = 2;
+    float clipToPrev[4][4] = {};    // clipToPrevClip (row-major; row-vector form: clip' = clip * M)
     uint64_t seq = 0, since = 0;    // copies recorded so far / since the previous Take
 };
 // Present thread: the newest capture of 'plane' (0, 1) not taken before. False if none since.

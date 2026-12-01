@@ -116,6 +116,8 @@ void FillConsts(mvec::Capture& c, const Consts& k)
     c.scale[0] = k.scale[0], c.scale[1] = k.scale[1];
     c.invalidValue = k.invalidValue;
     c.cameraMotion = k.cameraMotion, c.mv3D = k.mv3D, c.reset = k.reset, c.ortho = k.ortho, c.jittered = k.jittered;
+    c.depthInverted = k.depthInverted;
+    memcpy(c.clipToPrev, k.clipToPrev, sizeof(c.clipToPrev));
 }
 
 void Fail(const char* why, HRESULT hr = S_OK)

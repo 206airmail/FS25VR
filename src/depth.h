@@ -30,6 +30,7 @@ struct Capture {
     // OpenXR XrCompositionLayerDepthInfoKHR semantics, in game units (xr.cpp divides by worldScale):
     // nearZ is the distance at depth value 0, farZ at 1 (nearZ > farZ: reversed-Z); may be infinite
     float nearZ = 0, farZ = 0;
+    bool  valid = false; // the projection (nearZ / farZ) was usable when the copy was recorded
     uint64_t seq = 0;    // the plane's copies recorded so far (this one included)
     uint64_t since = 0;  // copies recorded since the previous Take (1 expected: one per frame)
 };

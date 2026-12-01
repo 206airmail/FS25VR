@@ -193,15 +193,15 @@ measured centre motion matches clipToPrevClip in the row-vector form, direction 
 - Field pass (game queue, at Present, per pair and eye, render resolution; `warp::RecordField`):
   in a 3x3 neighbourhood the nearest texel by depth (1/distance, so either depth direction works),
   then `field = headFlow - mv * mvecScale` (uv per game frame, previous -> current, relative to the
-  head), clamped to 0.25 uv; non-finite, invalid-value or absurd (> 0.5 uv) vectors give 0.
+  head), clamped to 0.08 uv; non-finite, invalid-value or absurd (> 0.5 uv) vectors give 0.
   `headFlow` reprojects the texel's view position (depth + the plane's tangents) with the relative
   eye pose current -> previous (the previous two-plane frame's `eyePose`, translation x worldScale)
   and the previous frame's tangents. Written into a per-staging-set, per-eye R16G16_FLOAT texture,
   ordered by the game fence (`Published::warpWritten`, also in `PairDone`).
 - Warp (compositor queue, every headset frame, per eye; `warp::RecordWarp`): a full-screen draw into
   the swapchain image instead of the copy, `f = clamp(displayTime(headset frame) - displayTime(pair),
-  0, 60 ms) / dtGame`, three fixed-point steps `d = f * field(uv - d)`, then the image at `uv - d`
-  (bilinear). f < 0.01 is the plain copy. When no new pair is due the shown pair is warped again
+  0, 60 ms) / dtGame` (at most 3), three fixed-point steps `d = f * field(uv - d)` (|d| at most
+  0.06 uv), then the image at `uv - d` (bilinear, clamped to the image). f < 0.01 is the plain copy. When no new pair is due the shown pair is warped again
   into a fresh swapchain image (`SwRewarpSet`), so held / resubmitted frames move.
 - Warped pairs are submitted with the plain eye pose (no turnReprojection yaw) and without depth
   (the submitted depth would be the unwarped image's). The HUD / menu layers are untouched.
@@ -216,3 +216,36 @@ measured centre motion matches clipToPrevClip in the row-vector form, direction 
 Known limits of this version: gather artefacts at depth edges (the railing's trailing edge smears
 a little instead of revealing the world behind it; the splat + fill of section 2 is the fix); a HUD
 drawn into the eye images (hudLayer off) is warped with the scene behind it; no acceleration term.
+
+### Second revision (after the first user test, 2026-11-30)
+
+The test of the first version showed black and white flashes (also looking straight ahead) and thin
+cab structures still smearing on turns. Changes:
+
+- Game frame interval: measured with QPC between the two frames' camera placements (`GetHeadView`),
+  lightly smoothed (0.75 x this interval + 0.25 x a running average), instead of the difference of
+  their predicted display times. The display times step in whole headset frames (frame lock: the
+  slot difference), so after an overrun or a hitch they were 4-7 headset frames apart; the logged
+  "game frame 44-78 ms" values were all taken right after such a disruption (the state line is
+  logged only when warping resumes). The 10 s line now reports both (measured / display-time
+  spacing). Range 4..150 ms (measured).
+- Sky / cleared depth (raw depth == the far plane value): its motion is taken from `clipToPrevClip`
+  (row-vector form, the camera's motion alone) instead of the vector texture. The run-1 summaries
+  show no zero vectors while the camera moved, so the engine probably writes camera motion there
+  already; this only removes the dependence on it.
+- Bounds: field per game frame 0.08 uv, total displacement 0.06 uv, extrapolation at most 3 game
+  frames; the final fetch is clamped to the image.
+- No switching of pose / depth for single unwarped pairs: after a warped pair, the next 90 pairs
+  that are not warped for a passing reason (head jump, camera cut, odd interval, recentre) are
+  still submitted plain (plain render pose, no depth), just not extrapolated (`Published::plain`); a
+  lasting reason (no vectors, no depth, ...) ends that at once.
+- Both eyes or neither: the warp is recorded only when it can be for both eyes (`warp::CanWarp`); a
+  held pair that cannot be warped is not copied again (its images stay up).
+- Expert `spacewarpDebug=1` (fs25vr.ini only): the eyes show the field instead of the warped image:
+  red = sideways, green = up/down motion per game frame relative to the head (full at 1/50 of the
+  view), over a dim grey copy of the image; black = no motion. The cab should be black, the world
+  coloured while driving or turning, the sky coloured only while the vehicle turns.
+
+The acquire -> release paths were audited for black flashes: every released eye image is written in
+that headset frame (a warp, or the copy it falls back to); an image that nothing is recorded into is
+held, never released, so the runtime keeps showing the previous one.

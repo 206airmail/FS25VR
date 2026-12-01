@@ -19,6 +19,8 @@
 // All calls are made under the bridge's state lock (xr.cpp), which serializes the two threads.
 namespace warp {
 
+constexpr int kSets = 3;  // staging sets per eye chain (xr.cpp's kSets; static_assert there)
+
 // What the field pass of one eye reads (rectangles: x, y, w, h in texels).
 struct FieldInputs {
     ID3D12Resource* mv = nullptr;     // the plane's motion vector copy (mvec.h), resting in COPY_SOURCE
@@ -34,6 +36,11 @@ struct FieldInputs {
     float           tanCur[4] = {};   // the plane's projection tangents: left, right, bottom, top
     float           tanPrev[4] = {};  // the same plane's in the previous game frame
     float           rel[3][4] = {};   // current eye view -> previous eye view (rows, game units; OpenXR axes)
+    // the sky / cleared depth (raw depth == farRaw) moves with the camera alone: by clipToPrevClip
+    // (Streamline, row-vector form: clip' = clip * M) when camOk, not by the vector texture
+    float           farRaw = 0;
+    bool            camOk = false;
+    float           clipToPrev[4][4] = {};
 };
 
 enum Queue { kGame = 0, kComp = 1 };
@@ -47,11 +54,15 @@ void Shutdown();
 // Game thread: the field pass of eye 'eye' into staging set 'set'. False: nothing usable was
 // recorded (the pair must not be warped).
 bool RecordField(ID3D12GraphicsCommandList* cl, int set, int eye, const FieldInputs& in);
+// Compositor thread: whether RecordWarp of eye 'eye' from staging set 'set' can record (checked for
+// both eyes first: a pair is warped in both eyes or in neither).
+bool CanWarp(int set, int eye, DXGI_FORMAT srcFormat);
 // Compositor thread: the warp of eye 'eye' from 'src' (the staging image, resting in RENDER_TARGET)
 // into the swapchain image behind 'rtv' (RENDER_TARGET), w x h, with the field of 'set'. f: the
-// extrapolation in game frames. False: nothing recorded (copy instead).
+// extrapolation in game frames. debugView (spacewarpDebug=1): the field drawn as colour instead of
+// the warped image. False: nothing recorded (copy instead).
 bool RecordWarp(ID3D12GraphicsCommandList* cl, int set, int eye, ID3D12Resource* src, DXGI_FORMAT srcFormat,
-                D3D12_CPU_DESCRIPTOR_HANDLE rtv, uint32_t w, uint32_t h, float f);
+                D3D12_CPU_DESCRIPTOR_HANDLE rtv, uint32_t w, uint32_t h, float f, bool debugView);
 
 // GPU timing of the passes: Begin before the first pass of a list (-1: no slot free, not timed),
 // End after the last, Submitted once the list is executed with the fence value that marks it done.

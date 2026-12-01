@@ -233,6 +233,7 @@ void Record(int plane, const Tag& tag, void* cmdPtr)
     c.h = ext ? tag.h : d.Height;
     c.nearZ = p.map.nearZ;
     c.farZ = p.map.farZ;
+    c.valid = p.map.valid;
     p.seq++;
     c.seq = p.seq;
     g_lastList.store(cmdPtr, std::memory_order_relaxed);

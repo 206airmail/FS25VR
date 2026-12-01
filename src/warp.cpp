@@ -33,9 +33,15 @@ cbuffer C : register(b0)
     float maxShift;  // largest displacement (uv)
     float2 size;     // the target's size (pixels)
     float f;         // warp: extrapolation in game frames
-    float pad;
+    float debugView; // warp: 1 = show the field instead of the warped image (spacewarpDebug=1)
     float2 fieldUse;  // warp: the part of the field texture in use (uv)
-    float4 fieldHalf; // warp: .xy half a field texel (uv)
+    float2 fieldHalf; // warp: half a field texel (uv)
+    float farRaw;     // field pass: the raw depth value of the far plane (sky, cleared depth)
+    float camOk;      // field pass: 1 = c2p0..3 hold clipToPrevClip (row-vector form)
+    float4 c2p0;      // field pass: clipToPrevClip rows (clip' = clip * M)
+    float4 c2p1;
+    float4 c2p2;
+    float4 c2p3;
 };
 Texture2D<float4> t0 : register(t0);  // field pass: motion vectors; warp: the eye image
 Texture2D<float4> t1 : register(t1);  // field pass: depth; warp: the field
@@ -84,11 +90,22 @@ float4 field(V i) : SV_Target
             if (iz > best) { best = iz; bt = t; }
         }
     }
-    float2 raw = t0.Load(int3(bt, 0)).xy;
-    if (any(!isfinite(raw)) || (invalid != 0 && raw.x == invalid)) return float4(0, 0, 0, 0);
-    float2 m = raw * mvScale;  // current -> previous (uv)
-    if (any(abs(m) > 0.5)) return float4(0, 0, 0, 0);  // absurd (a cut, a broken frame): no motion
     float2 buv = (float2(bt) + 0.5 - mvRect.xy) / mvRect.zw;
+    float2 m;  // current -> previous (uv)
+    int2 bdt = clamp(int2(dRect.xy + buv * dRect.zw), dlo, dhi);
+    if (camOk != 0 && t1.Load(int3(bdt, 0)).r == farRaw) {
+        // sky / cleared depth: an infinitely far point moves with the camera's rotation alone; taken
+        // from clipToPrevClip, not the vector texture (whatever the engine wrote there for the sky)
+        float4 clip = float4(buv.x * 2 - 1, 1 - buv.y * 2, farRaw, 1);
+        float4 pc = clip.x * c2p0 + clip.y * c2p1 + clip.z * c2p2 + clip.w * c2p3;
+        if (!(abs(pc.w) > 1e-6)) return float4(0, 0, 0, 0);
+        m = float2(pc.x / pc.w * 0.5 + 0.5, 0.5 - pc.y / pc.w * 0.5) - buv;
+    } else {
+        float2 raw = t0.Load(int3(bt, 0)).xy;
+        if (any(!isfinite(raw)) || (invalid != 0 && raw.x == invalid)) return float4(0, 0, 0, 0);
+        m = raw * mvScale;
+    }
+    if (any(!isfinite(m)) || any(abs(m) > 0.5)) return float4(0, 0, 0, 0);  // absurd (a cut, a broken frame): no motion
     bool ok;
     float2 v = HeadFlow(buv, max(best, 0), ok) - m;  // previous -> current, minus what the head did
     if (!ok || any(!isfinite(v))) return float4(0, 0, 0, 0);
@@ -98,27 +115,45 @@ float4 field(V i) : SV_Target
 }
 
 // Warp: the eye image at the headset frame's time, f game frames after it was rendered for.
+float2 FieldAt(float2 uv)
+{
+    // (the field covers fieldUse of its texture: the extent in use)
+    float2 v = t1.SampleLevel(lin, min(saturate(uv) * fieldUse, fieldUse - fieldHalf), 0).xy;
+    return all(isfinite(v)) ? v : float2(0, 0);
+}
+
 float4 warp(V i) : SV_Target
 {
     float2 uv = i.pos.xy / size;
+    if (debugView != 0) {
+        // the field itself: red = horizontal, green = vertical motion per game frame (full at 1/50 of
+        // the image), over a dim grey copy of the image; black = no motion relative to the head
+        float2 v = FieldAt(uv);
+        float g = 0.2 * dot(t0.SampleLevel(lin, uv, 0).rgb, float3(0.3, 0.6, 0.1));
+        return float4(g + saturate(abs(v.x) * 50), g + saturate(abs(v.y) * 50), g, 1);
+    }
     float2 d = 0;
-    // (the field covers fieldUse of its texture: the extent in use)
-    [unroll] for (int k = 0; k < 3; k++) d = f * t1.SampleLevel(lin, min(saturate(uv - d) * fieldUse, fieldUse - fieldHalf.xy), 0).xy;
-    float l = length(d);
-    if (l > maxShift) d *= maxShift / l;
-    return float4(t0.SampleLevel(lin, uv - d, 0).rgb, 1);
+    [unroll] for (int k = 0; k < 3; k++) {
+        d = f * FieldAt(uv - d);
+        float l = length(d);
+        if (l > maxShift) d *= maxShift / l;
+    }
+    return float4(t0.SampleLevel(lin, saturate(uv - d), 0).rgb, 1);
 }
 )";
 
 using PFN_D3DCompile = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR,
                                         LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
 
-constexpr UINT kConsts = 44;      // the cbuffer, in DWORDs
+constexpr UINT kConsts = 60;      // the cbuffer, in DWORDs (root constants: 64 DWORDs at most with the table)
 constexpr UINT kSrvSlots = 64;    // per heap, two per pass (a few lists in flight use at most ~24)
-constexpr int kSets = 3;          // staging sets (xr.cpp kSets)
+constexpr int kSets = warp::kSets;
 constexpr UINT kTimerSlots = 8;
 constexpr size_t kMaxRetired = 12;
-constexpr float kMaxShift = 0.25f;  // largest displacement, per game frame (field) and in all (warp), uv
+// largest displacement (uv): per game frame in the field (an absurd vector is cut down, not
+// extrapolated), in all in the warp (a held pair is never pulled a large part of the view across)
+constexpr float kMaxField = 0.08f;
+constexpr float kMaxWarp = 0.06f;
 constexpr DXGI_FORMAT kFieldFormat = DXGI_FORMAT_R16G16_FLOAT;
 
 struct Timer {
@@ -494,7 +529,9 @@ void Shutdown()
 
 bool RecordField(ID3D12GraphicsCommandList* cl, int set, int eye, const FieldInputs& in)
 {
-    if (!g_fieldPso || set < 0 || set >= kSets || eye < 0 || eye > 1 || !in.mv || !in.depth) return false;
+    if (g_failed || !g_fieldPso || !g_srv[kGame] || !g_rtv || set < 0 || set >= kSets || eye < 0 || eye > 1 || !in.mv ||
+        !in.depth)
+        return false;
     const DXGI_FORMAT mf = MvReadFormat(in.mvFormat), df = DepthReadFormat(in.depthFormat);
     if (mf == DXGI_FORMAT_UNKNOWN || df == DXGI_FORMAT_UNKNOWN) {
         if (Once(5)) Log("spacewarp: motion vector format %d / depth format %d not readable; no warp", (int)in.mvFormat, (int)in.depthFormat);
@@ -518,9 +555,12 @@ bool RecordField(ID3D12GraphicsCommandList* cl, int set, int eye, const FieldInp
     c[30] = in.invZ0;
     c[31] = in.invZ1;
     c[32] = in.invalidValue;
-    c[33] = kMaxShift;
+    c[33] = kMaxField;
     c[34] = (float)w;
     c[35] = (float)h;
+    c[42] = in.farRaw;
+    c[43] = in.camOk ? 1.0f : 0.0f;
+    memcpy(c + 44, in.clipToPrev, 64);
     D3D12_RESOURCE_BARRIER b[3] = {
         Transition(in.mv, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
         Transition(in.depth, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
@@ -532,18 +572,25 @@ bool RecordField(ID3D12GraphicsCommandList* cl, int set, int eye, const FieldInp
     return true;
 }
 
-bool RecordWarp(ID3D12GraphicsCommandList* cl, int set, int eye, ID3D12Resource* src, DXGI_FORMAT srcFormat,
-                D3D12_CPU_DESCRIPTOR_HANDLE rtv, uint32_t w, uint32_t h, float f)
+bool CanWarp(int set, int eye, DXGI_FORMAT srcFormat)
 {
-    if (!g_warpPso || set < 0 || set >= kSets || eye < 0 || eye > 1 || !src || !w || !h) return false;
+    if (g_failed || !g_warpPso || !g_srv[kComp] || !g_rtv || set < 0 || set >= kSets || eye < 0 || eye > 1) return false;
     const Field& fl = g_field[set][eye];
-    if (!fl.tex || !fl.useW || !fl.useH || srcFormat != g_warpFormat) return false;
+    return fl.tex && fl.useW && fl.useH && srcFormat == g_warpFormat;
+}
+
+bool RecordWarp(ID3D12GraphicsCommandList* cl, int set, int eye, ID3D12Resource* src, DXGI_FORMAT srcFormat,
+                D3D12_CPU_DESCRIPTOR_HANDLE rtv, uint32_t w, uint32_t h, float f, bool debugView)
+{
+    if (!CanWarp(set, eye, srcFormat) || !src || !w || !h) return false;
+    const Field& fl = g_field[set][eye];
     ID3D12Resource* fieldTex = fl.tex;
     float c[kConsts] = {};
-    c[33] = kMaxShift;
+    c[33] = kMaxWarp;
     c[34] = (float)w;
     c[35] = (float)h;
     c[36] = f;
+    c[37] = debugView ? 1.0f : 0.0f;
     c[38] = (float)fl.useW / (float)fl.w;
     c[39] = (float)fl.useH / (float)fl.h;
     c[40] = 0.5f / (float)fl.w;

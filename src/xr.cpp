@@ -102,6 +102,7 @@ struct FrameRecord {
     int64_t  target = -1;        // frame lock: headset frame its display time was predicted for
     XrTime   displayTime = 0;    // two-plane frame: the display time its views were located for
     XrPosef  recenter{};         // two-plane frame: S.recenter when its camera was placed (GetHeadView)
+    LARGE_INTEGER placed{};      // two-plane frame: when its camera was placed (GetHeadView; spacewarp's frame interval)
     ID3D12Resource* hud = nullptr;  // two-plane frame: the engine's UI overlay, not composited into the eyes (CaptureHud)
     HudRects hudRects{};            // where the HUD elements are in that overlay (SetHudElementRect)
 };
@@ -126,8 +127,11 @@ struct Published {
     float    depthNear[2]{}, depthFar[2]{};  // XrCompositionLayerDepthInfoKHR nearZ / farZ (metres)
     XrRect2Di depthRect[2]{};
     // spacewarp=2 (warp.h): its motion field is in the warp's textures of this set (game-queue fence
-    // value 'warpWritten'), it was rendered for 'displayTime', 'dtGame' (s) after the previous frame
+    // value 'warpWritten'), it was rendered for 'displayTime', 'dtGame' (s) after the previous frame.
+    // plain: submitted like a warped pair (plain render pose, no depth), also when not warped itself
+    // shortly after warped ones (no switching of pose and depth for a single pair that is not)
     bool     warp = false;
+    bool     plain = false;
     XrTime   displayTime = 0;
     float    dtGame = 0;
     UINT64   warpWritten = 0;
@@ -136,6 +140,7 @@ constexpr int kMaxAge = 64;
 // Staging sets per eye chain (async mode): the compositor can hold a pair back while the game draws
 // the next two, so a pair may wait up to three game frames (a slow frame is shown late, not dropped).
 constexpr int kSets = 3;      // frame lock: largest image age tracked (headset frames)
+static_assert(warp::kSets == kSets, "warp.h keeps a motion field per staging set");
 
 // Turning by mouse, stick or vehicle (the camera anchor's heading in the game world) is invisible
 // to the OpenXR compositor, which only re-aligns images for head motion. Each eye image changes
@@ -153,6 +158,7 @@ struct SwPrev {
     float    tan[2][4]{};
     XrTime   time = 0;
     XrPosef  recenter{};
+    LARGE_INTEGER placed{};
 };
 constexpr int kTurnSamples = 16;
 
@@ -333,6 +339,7 @@ struct State {
 
     // spacewarp=2 (warp.h): whether the shown pair is warped (submitted with its plain render pose,
     // without depth) and its staging set; why the newest pair is not warped (logged when it changes)
+    // (eyeWarp: the shown pair is 'plain', Published)
     SwPrev         swPrev;
     bool           eyeWarp = false;
     int            swShownSet = -1;
@@ -340,6 +347,13 @@ struct State {
     const char*    swLastWhy = nullptr;
     int            swLogs = 0;
     uint64_t       swPairs = 0, swPairsNo = 0, swFrames = 0, swRewarps = 0;
+    // the game frame interval: smoothed (s); pairs still submitted plain after a warped one; the 10 s
+    // line's sums (measured interval, display-time spacing), unwarped plain pairs, warps not possible
+    double         swDtSmooth = 0;
+    int            swPlainLeft = 0;
+    bool           swWhyPassing = false;  // the newest pair's reason is a passing one (head jump, cut, interval)
+    double         swDtSum = 0, swDispSum = 0;
+    uint64_t       swDtN = 0, swPlainOnly = 0, swCannot = 0;
 
     // Frame lock (displayPlanes=4, see OnPostPresent): the game starts a frame just after every Nth
     // headset frame begins, and each pair is shown exactly D headset frames after its game frame
@@ -554,7 +568,7 @@ void PublishPair(int set, const XrPosef pose[2], const XrFovf fov[2], const floa
     p.slot = slot;
     p.target = target;
     p.firstDone = -1;
-    p.warp = false;  // (spacewarp=2: set by the caller)
+    p.warp = p.plain = false;  // (spacewarp=2: set by the caller)
     p.warpWritten = 0;
     for (int e = 0; e < 2; e++) {
         p.pose[e] = pose[e];
@@ -1036,6 +1050,8 @@ void DestroyChains(bool eyes, bool quad, bool drained = false, bool hud = false)
         S.eyeWarp = false;
         S.swShownSet = -1;
         S.swPrev.valid = false;
+        S.swPlainLeft = 0;
+        S.swDtSmooth = 0;
     }
     if (quad) {
         DestroyChain(S.quad, idle);
@@ -1800,6 +1816,8 @@ bool CopyDepth(int e, int set, const depth::Capture& cap, float& nearZ, float& f
 // --- spacewarp=2 (warp.h, docs/spacewarp.md) ---------------------------------------------------
 
 constexpr double kSwMaxExtrap = 0.060;  // largest extrapolation (s): a longer hold shows as a hitch
+constexpr float kSwMaxF = 3.0f;         // ... and in game frames
+constexpr int kSwPlainHold = 90;        // pairs submitted plain after the last warped one (~2-3 s)
 
 bool SameDevice(ID3D12Resource* r)
 {
@@ -1823,6 +1841,7 @@ bool SpacewarpField(int set, const FrameRecord& rec, const mvec::Capture mc[2], 
     cur.frame = rec.frame;
     cur.time = rec.displayTime;
     cur.recenter = rec.recenter;  // (the one its camera was placed with: S.recenter may have changed since)
+    cur.placed = rec.placed;
     for (int e = 0; e < 2; e++) {
         cur.pose[e] = rec.eyePose[e];
         memcpy(cur.tan[e], rec.planes.plane[e].tan, sizeof(cur.tan[e]));
@@ -1833,7 +1852,7 @@ bool SpacewarpField(int set, const FrameRecord& rec, const mvec::Capture mc[2], 
         return std::isfinite(c.scale[0]) && std::isfinite(c.scale[1]) && c.scale[0] != 0 && c.scale[1] != 0;
     };
     auto mapOk = [](const depth::Capture& c) {
-        return c.nearZ > 0 && c.farZ > 0 && std::isfinite(c.nearZ) && std::isfinite(c.farZ);
+        return c.valid && c.nearZ > 0 && c.farZ > 0 && std::isfinite(c.nearZ) && std::isfinite(c.farZ);
     };
     auto tanOk = [](const float t[4]) { return t[1] > t[0] && t[3] > t[2]; };
     const char* why = nullptr;
@@ -1853,8 +1872,21 @@ bool SpacewarpField(int set, const FrameRecord& rec, const mvec::Capture mc[2], 
     else if (memcmp(&prev.recenter, &rec.recenter, sizeof(XrPosef)) != 0) why = "recentred";
     else if (!tanOk(cur.tan[0]) || !tanOk(cur.tan[1]) || !tanOk(prev.tan[0]) || !tanOk(prev.tan[1])) why = "no plane projection";
     else {
-        dtGame = (float)((double)(rec.displayTime - prev.time) * 1e-9);
-        if (!(dtGame >= 0.004f && dtGame <= 0.1f)) why = "game frame interval outside 4..100 ms";
+        // the time the vectors span: measured between the two frames' camera placements (QPC), not
+        // from their predicted display times (headset-frame steps: off after an overrun or a hitch);
+        // lightly smoothed against scheduling jitter
+        const double raw = Seconds(prev.placed, rec.placed);
+        if (!(raw >= 0.004 && raw <= 0.15)) {
+            why = "game frame interval outside 4..150 ms";
+            S.swDtSmooth = 0;
+        } else {
+            const double sm = S.swDtSmooth > 0 ? S.swDtSmooth : raw;
+            dtGame = (float)(0.75 * raw + 0.25 * sm);
+            S.swDtSmooth = 0.8 * sm + 0.2 * raw;
+            S.swDtSum += raw;
+            S.swDispSum += (double)(rec.displayTime - prev.time) * 1e-9;
+            S.swDtN++;
+        }
     }
     warp::FieldInputs in[2];
     const float ws = g_config.worldScale > 0 ? g_config.worldScale : 1.0f;
@@ -1889,6 +1921,13 @@ bool SpacewarpField(int set, const FrameRecord& rec, const mvec::Capture mc[2], 
         f.depthRect[0] = dc[e].x, f.depthRect[1] = dc[e].y, f.depthRect[2] = dc[e].w, f.depthRect[3] = dc[e].h;
         f.invZ0 = 1.0f / dc[e].nearZ;  // (game units: depth.h's nearZ / farZ, before CopyDepth's metres)
         f.invZ1 = 1.0f / dc[e].farZ;
+        f.farRaw = dc[e].nearZ > dc[e].farZ ? 0.0f : 1.0f;  // (reversed-Z: the far plane is depth 0)
+        // (the far-plane value from the depth mapping must agree with Streamline's depthInverted)
+        bool camOk = mc[e].depthInverted == 2 || ((mc[e].depthInverted == 1) == (dc[e].nearZ > dc[e].farZ));
+        for (int i = 0; i < 4; i++)
+            for (int j = 0; j < 4; j++) camOk = camOk && std::isfinite(mc[e].clipToPrev[i][j]);
+        f.camOk = camOk;
+        memcpy(f.clipToPrev, mc[e].clipToPrev, sizeof(f.clipToPrev));
         memcpy(f.tanCur, cur.tan[e], sizeof(f.tanCur));
         memcpy(f.tanPrev, prev.tan[e], sizeof(f.tanPrev));
     }
@@ -1920,6 +1959,10 @@ bool SpacewarpField(int set, const FrameRecord& rec, const mvec::Capture mc[2], 
             }
         }
     }
+    // passing reasons keep the plain submission (kSwPlainHold); lasting ones (no vectors, no depth,
+    // ...) end it at once, so turnReprojection and depth come back
+    S.swWhyPassing = why && (strstr(why, "reset its history") || strstr(why, "head pose jumped") ||
+                             strstr(why, "frame interval") || strstr(why, "previous two-plane") || !strcmp(why, "recentred"));
     const bool same = why == S.swWhy || (why && S.swWhy && !strcmp(why, S.swWhy));
     if (!same) {
         S.swWhy = why;
@@ -1942,7 +1985,7 @@ bool SpacewarpField(int set, const FrameRecord& rec, const mvec::Capture mc[2], 
 // this headset frame (no new pair due), else -1.
 int SwRewarpSet()
 {
-    if (g_config.spacewarp != 2 || !S.eyeWarp || S.swShownSet < 0 || !S.showStereo) return -1;
+    if (g_config.spacewarp != 2 || S.swShownSet < 0 || !S.showStereo) return -1;
     const Published& p = S.pub[S.swShownSet];
     return p.valid && p.warp && p.seq == S.shownSeq ? S.swShownSet : -1;
 }
@@ -2498,6 +2541,7 @@ bool GetHeadView(uint64_t target, EyeView& out)
     rec.target = lockTarget;
     rec.displayTime = li.displayTime;
     rec.recenter = S.recenter;
+    rec.placed = Now();
     for (int e = 0; e < 2; e++) {
         rec.eyePose[e] = views[e].pose;
         rec.eyeFov[e] = views[e].fov;
@@ -3173,6 +3217,10 @@ void CopyFrame(IDXGISwapChain* swap)
                 Published& pd = S.pub[set];
                 pd.depth = dok;
                 pd.warp = sw;
+                if (!sw && !S.swWhyPassing) S.swPlainLeft = 0;
+                pd.plain = sw || (g_config.spacewarp == 2 && S.swPlainLeft > 0);
+                if (sw) S.swPlainLeft = kSwPlainHold;
+                else if (S.swPlainLeft > 0) S.swPlainLeft--, S.swPlainOnly++;
                 pd.displayTime = rec.displayTime;
                 pd.dtGame = swDt;
                 pd.warpWritten = swWritten;
@@ -3403,7 +3451,7 @@ constexpr int kChains = 6;  // compositor copies: both eyes, the menu quad, the 
 // spacewarp=2: warpF[e] > 0 draws eye e warped by that many game frames (warp.h) instead of the copy;
 // warpWait: the game-queue fence value of its motion field.
 int RecordStagingCopies(Chain* chains[kChains], const bool copy[kChains], const uint32_t idx[kChains],
-                        const int set[kChains], const float* warpF = nullptr, UINT64 warpWait = 0)
+                        const int set[kChains], const float* warpF = nullptr, UINT64 warpWait = 0, bool debugView = false)
 {
     int a = S.cIndex;
     S.cIndex = (S.cIndex + 1) % 3;
@@ -3423,7 +3471,7 @@ int RecordStagingCopies(Chain* chains[kChains], const bool copy[kChains], const 
             if (!timing) timer = warp::TimerBegin(warp::kComp, S.cList), timing = true;
             D3D12_CPU_DESCRIPTOR_HANDLE rtv = chains[i]->rtvBase;
             rtv.ptr += (SIZE_T)idx[i] * S.rtvInc;
-            if (warp::RecordWarp(S.cList, set[i], i, src, S.chainFormat, rtv, chains[i]->w, chains[i]->h, warpF[i])) {
+            if (warp::RecordWarp(S.cList, set[i], i, src, S.chainFormat, rtv, chains[i]->w, chains[i]->h, warpF[i], debugView)) {
                 written = std::max(written, warpWait);
                 warped = true;
                 n++;
@@ -3635,7 +3683,7 @@ void CompositorFrame()
         // the pair's depth, when it has some (submitDepth)
         // (not for a pair that is warped: its depth is not submitted)
         for (int i = 4; i < 6; i++)
-            copy[i] = pair && S.pub[pp].depth && !S.pub[pp].warp && chains[i]->handle && chains[i]->staging[kSets - 1];
+            copy[i] = pair && S.pub[pp].depth && !S.pub[pp].plain && chains[i]->handle && chains[i]->staging[kSets - 1];
         copy[2] = chains[2]->staged && chains[2]->handle && chains[2]->staging[0];
         copy[3] = chains[3]->handle && chains[3]->staging[1] && PickHudSet() >= 0;
     }
@@ -3692,24 +3740,41 @@ void CompositorFrame()
         ctl::BeginPanels();  // the panels submitted below, for the controllers' rays
         // the HUD texture picked again too: the game may have started drawing over it since step 1
         const int hs = PickHudSet();
-        const bool pd = ps >= 0 && S.pub[ps].depth && !S.pub[ps].warp;
+        const bool pd = ps >= 0 && S.pub[ps].depth && !S.pub[ps].plain;
         // the eye images' set: the new pair's, else (spacewarp=2) the shown pair's, warped again
         const int rw = ps < 0 ? SwRewarpSet() : -1;
         rewarp = rw >= 0;
         const int es = rewarp ? rw : ps;
         // spacewarp=2: extrapolated from the time the pair was rendered for to this headset frame's
         // (in game frames; at its own headset frame, nothing: the plain copy)
+        // Both eyes warped or neither (never one eye extrapolated and the other not); a held pair that
+        // cannot be warped is not copied again (its images stay up). spacewarpDebug=1: every headset
+        // frame of a warped pair shows its field (warp.h)
         float warpF[2] = {};
         UINT64 warpWait = 0;
+        bool eyesOk = true;
+        const bool swDebug = g_config.spacewarpDebug == 1;
         if (es >= 0 && S.pub[es].warp) {
             const Published& wp = S.pub[es];
+            const bool can = warp::CanWarp(es, 0, S.chainFormat) && warp::CanWarp(es, 1, S.chainFormat);
             const double dt = std::clamp((double)(fs.predictedDisplayTime - wp.displayTime) * 1e-9, 0.0, kSwMaxExtrap);
-            const float f = (float)(dt / wp.dtGame);
-            if (f > 0.01f) warpF[0] = warpF[1] = f, warpWait = wp.warpWritten;
+            const float f = std::min((float)(dt / wp.dtGame), kSwMaxF);
+            if (can && (f > 0.01f || swDebug)) warpF[0] = warpF[1] = std::max(f, 0.001f), warpWait = wp.warpWritten;
+            if (!can) {
+                S.swCannot++;
+                if (rewarp) eyesOk = false;
+            }
+            static bool debugLogged = false;
+            if (swDebug && !debugLogged) {
+                debugLogged = true;
+                Log("spacewarp: spacewarpDebug=1: the eyes show the motion field instead of the warped image (red = "
+                    "sideways, green = up/down motion per game frame relative to the head, full at 1/50 of the view; black = none)");
+            }
         }
-        bool record[kChains] = {copy[0] && es >= 0, copy[1] && es >= 0, copy[2], copy[3] && hs >= 0, copy[4] && pd, copy[5] && pd};
+        bool record[kChains] = {copy[0] && es >= 0 && eyesOk, copy[1] && es >= 0 && eyesOk, copy[2], copy[3] && hs >= 0,
+                                copy[4] && pd, copy[5] && pd};
         const int set[kChains] = {std::max(es, 0), std::max(es, 0), 0, std::max(hs, 0), std::max(ps, 0), std::max(ps, 0)};
-        if (canRecord) copied = RecordStagingCopies(chains, record, idx, set, warpF, warpWait);
+        if (canRecord) copied = RecordStagingCopies(chains, record, idx, set, warpF, warpWait, swDebug);
         // nothing recorded (GPU wait gave up, or no pair to show after all): the images stay
         // checked out unwritten (step 4) and the previous images and poses stay in use
         for (int i = 0; i < kChains; i++) written[i] = record[i] && copied > 0;
@@ -3737,7 +3802,7 @@ void CompositorFrame()
             if (p.slot >= 0) LockSample(p, tick);
             S.shownSeq = p.seq;
             S.swShownSet = ps;
-            S.eyeWarp = p.warp;
+            S.eyeWarp = p.plain;
         }
         LockControl(tick);
         if (written[2]) {
@@ -4219,12 +4284,16 @@ void LogStats()
                 S.turnCount ? "mod reports the camera heading" : "no heading from the mod");
         if (g_config.spacewarp == 2) {
             const warp::Stats ws = warp::TakeStats();
-            Log("  spacewarp: %llu pairs warped, %llu not (last reason: %s); %llu headset frames warped (%llu of them a held "
-                "pair again); GPU: field pass %.3f ms per pair, warp %.3f ms per headset frame (both eyes)",
+            Log("  spacewarp: %llu pairs warped, %llu not (last reason: %s; %llu of them still submitted plain); %llu headset "
+                "frames warped (%llu of them a held pair again; %llu not possible); game frame %.1f ms measured, display "
+                "times %.1f ms apart; GPU: field pass %.3f ms per pair, warp %.3f ms per headset frame (both eyes)%s",
                 (unsigned long long)S.swPairs, (unsigned long long)S.swPairsNo, S.swLastWhy ? S.swLastWhy : "-",
-                (unsigned long long)S.swFrames, (unsigned long long)S.swRewarps, ws.fields ? ws.fieldMs / ws.fields : 0.0,
-                ws.warps ? ws.warpMs / ws.warps : 0.0);
-            S.swPairs = S.swPairsNo = S.swFrames = S.swRewarps = 0;
+                (unsigned long long)S.swPlainOnly, (unsigned long long)S.swFrames, (unsigned long long)S.swRewarps,
+                (unsigned long long)S.swCannot, S.swDtN ? S.swDtSum / S.swDtN * 1000.0 : 0.0,
+                S.swDtN ? S.swDispSum / S.swDtN * 1000.0 : 0.0, ws.fields ? ws.fieldMs / ws.fields : 0.0,
+                ws.warps ? ws.warpMs / ws.warps : 0.0, g_config.spacewarpDebug == 1 ? "; DEBUG VIEW (spacewarpDebug=1)" : "");
+            S.swPairs = S.swPairsNo = S.swFrames = S.swRewarps = S.swPlainOnly = S.swCannot = S.swDtN = 0;
+            S.swDtSum = S.swDispSum = 0;
             S.swLastWhy = nullptr;
         }
         S.statPairsAligned = 0;
