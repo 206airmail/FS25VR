@@ -233,6 +233,7 @@ void Record(int plane, const Tag& tag, void* cmdPtr)
     c.h = ext ? tag.h : d.Height;
     c.nearZ = p.map.nearZ;
     c.farZ = p.map.farZ;
+    c.valid = p.map.valid;
     p.seq++;
     c.seq = p.seq;
     g_lastList.store(cmdPtr, std::memory_order_relaxed);
@@ -275,7 +276,7 @@ void SetWanted(bool on)
         for (Plane& p : g_plane) p.taken = p.seq;
     }
     if (g_wanted.exchange(on) != on)
-        Log("depth: copies of the DLSS depth input %s", on ? "on (submitDepth=1, the runtime takes depth)" : "off");
+        Log("depth: copies of the DLSS depth input %s", on ? "on (submitDepth=1: the runtime takes depth; spacewarp=2: the warp uses it)" : "off");
 }
 
 void ReleaseRetired()
