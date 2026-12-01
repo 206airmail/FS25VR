@@ -137,6 +137,17 @@ int L_getSymmetric(lua_State* L)
     return 1;
 }
 
+// vr.screenshot(): ok, message (the folder, or why not)
+int L_screenshot(lua_State* L)
+{
+    std::string msg;
+    const bool ok = vr::RequestScreenshot(msg);
+    PushBool(L, ok);
+    if (!lua_pushstring) return 1;
+    lua_pushstring(L, msg.c_str());
+    return 2;
+}
+
 int L_recenter(lua_State* L)
 {
     vr::RequestRecenter(ArgBool(L, 1));  // true: the mod's start-up recentre (skipped with runtimeCentre)
@@ -361,6 +372,7 @@ int Hook_setStereoRendering(lua_State* L)
         {"setVrEnabled", L_setVrEnabled},
         {"vrEnabled", L_vrEnabled},
         {"recenter", L_recenter},
+        {"screenshot", L_screenshot},
         {"calibrating", L_calibrating},
         {"setSymmetric", L_setSymmetric},
         {"getSymmetric", L_getSymmetric},

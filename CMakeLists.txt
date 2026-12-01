@@ -34,6 +34,7 @@ add_library(dinput8 SHARED
     src/depth.cpp
     src/mvec.cpp
     src/warp.cpp
+    src/shot.cpp
     src/dinput8.def
 )
 

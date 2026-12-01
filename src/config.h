@@ -73,6 +73,7 @@ struct Config {
                                     // in the eyes instead of the warped image (red / green: x / y motion; black: none)
     int   spacewarpIsolate = 0;     // expert test (fs25vr.ini only): with spacewarp=2, 1 records the field pass but the
                                     // headset gets plain copies (no warp draw); 2 records no field pass (nothing warped)
+    int   screenshotFrames = 4;     // expert (fs25vr.ini only): headset frames saved per screenshot key press (1..16)
     float debugEyeCant    = 0;      // debug (displayPlanes=4): turn each eye outward by this many degrees, rendered and submitted
     bool  deferPatches    = false;  // debug: skip the load-time engine scan (simulates a DRM-wrapped exe)
     bool  debugLog        = false;  // verbose per-frame logging

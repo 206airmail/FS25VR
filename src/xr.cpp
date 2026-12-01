@@ -19,6 +19,7 @@
 #include "log.h"
 #include "profile.h"
 #include "rendermodels.h"
+#include "shot.h"
 #include "window.h"
 
 #include <dxgi1_4.h>
@@ -3495,6 +3496,10 @@ int RecordStagingCopies(Chain* chains[kChains], const bool copy[kChains], const 
     UINT64 written = 0;
     bool timing = false, warped = false, ended = false;
     int timer = -1;
+    // the screenshot key: the images as submitted (left, right, HUD, menu screen) and which eyes were warped
+    ID3D12Resource* shotImg[4] = {};
+    bool shotWarped[2] = {};
+    constexpr int kShotOf[kChains] = {0, 1, 3, 2, -1, -1};
     for (int i = 0; i < kChains; i++) {
         if (!copy[i]) continue;
         written = std::max(written, chains[i]->stagingWritten[set[i]]);
@@ -3508,6 +3513,7 @@ int RecordStagingCopies(Chain* chains[kChains], const bool copy[kChains], const 
             if (warp::RecordWarp(S.cList, set[i], i, src, S.chainFormat, rtv, chains[i]->w, chains[i]->h, warpF[i], debugView)) {
                 written = std::max(written, warpWait);
                 warped = true;
+                shotImg[i] = img, shotWarped[i] = true;
                 n++;
                 if (i == 1 || !copy[1]) warp::TimerEnd(warp::kComp, S.cList, timer), timing = false, ended = true;
                 continue;
@@ -3533,15 +3539,21 @@ int RecordStagingCopies(Chain* chains[kChains], const bool copy[kChains], const 
         std::swap(b[0].Transition.StateBefore, b[0].Transition.StateAfter);
         std::swap(b[1].Transition.StateBefore, b[1].Transition.StateAfter);
         S.cList->ResourceBarrier(nb, b);
+        if (kShotOf[i] >= 0) shotImg[kShotOf[i]] = img;
         n++;
     }
     if (timing) warp::TimerEnd(warp::kComp, S.cList, timer), ended = true;  // (a warp fell back to the copy)
-    if (FAILED(S.cList->Close())) return 0;  // recording failed (device lost): nothing copied
+    if (shot::Recording()) shot::Record(S.cList, shotImg, shotWarped);
+    if (FAILED(S.cList->Close())) {  // recording failed (device lost): nothing copied
+        shot::Submitted(nullptr, 0);
+        return 0;
+    }
     if (written) S.cQueue->Wait(S.fence, written);
     ID3D12CommandList* lists[] = {S.cList};
     S.cQueue->ExecuteCommandLists(1, lists);
     S.cAllocFence[a] = ++S.cFenceValue;
     S.cQueue->Signal(S.cFence, S.cAllocFence[a]);
+    shot::Submitted(S.cFence, S.cAllocFence[a]);
     if (ended) warp::TimerSubmitted(warp::kComp, timer, S.cFence, S.cAllocFence[a]);
     if (warped) S.swFrames++;
     for (int i = 0; i < kChains; i++)
@@ -5233,6 +5245,47 @@ bool NextFrameIsSecondEye()
     if (!S.running || S.vrOff || !S.lastWasStereo || PlanesMode()) return false;  // two planes: no frozen frames
     uint64_t next = S.presentCount + (uint64_t)S.lag;
     return IsSecondOfPair(next);
+}
+
+bool RequestScreenshot(std::string& msg)
+{
+    // the images' descriptions under the state lock; shot::Start (folder, thread) without it, so the
+    // compositor never waits for the file system
+    ID3D12Device* device = nullptr;
+    shot::Target eyes[2], hud, quad;
+    bool stereo = false;
+    const char* why = nullptr;
+    {
+        std::lock_guard<std::recursive_mutex> lock(S.mtx);
+        if (!S.session || !S.running || !S.device || S.vrOff) why = "VR is not running";
+        else if (!S.async || !S.compAlive) why = "needs asyncSubmit=1 (the compositor thread)";
+        auto target = [](const Chain& c) {
+            shot::Target t;
+            if (c.handle && !c.images.empty() && c.images[0]) {
+                t.desc = c.images[0]->GetDesc();
+                t.format = S.chainFormat;
+            }
+            return t;
+        };
+        if (!why) {
+            eyes[0] = target(S.eyes[0]), eyes[1] = target(S.eyes[1]), hud = target(S.hud), quad = target(S.quad);
+            stereo = S.showStereo;
+            device = S.device;
+            device->AddRef();  // (a device change may release it meanwhile)
+        }
+    }
+    if (why) {
+        msg = why;
+        Log("screenshot: not taken: %s", why);
+        return false;
+    }
+    const bool ok = shot::Start(device, stereo, eyes, hud, quad, g_config.screenshotFrames, msg);
+    device->Release();
+    if (!ok) {
+        Log("screenshot: not taken: %s", msg.c_str());
+        return false;
+    }
+    return true;
 }
 
 bool IsCalibrating()

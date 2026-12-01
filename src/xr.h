@@ -109,6 +109,9 @@ void SetSymmetricFrustum(bool on);
 // the value changed) under the state lock, then, if it changed, resets the state that depends on it.
 enum LiveEffect { kLiveView = 2, kLiveHud = 4, kLiveLock = 8 };  // view: cached view; HUD: lazy-follow heading; lock: frame lock controller
 void ApplyLiveConfig(const std::function<bool()>& store, int effects);
+// The screenshot key (any thread): the next screenshotFrames headset frames as submitted, saved as PNG files
+// (shot.h). false (logged) when VR is not running or a screenshot is still pending; msg: the folder or why not.
+bool RequestScreenshot(std::string& msg);
 bool IsCalibrating();
 bool NextFrameIsSecondEye();  // main thread, before the frame runs  // the mod should draw the latency marker this frame
 const char* Status();
