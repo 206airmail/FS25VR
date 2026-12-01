@@ -46,6 +46,10 @@ cbuffer C : register(b0)
 Texture2D<float4> t0 : register(t0);  // field pass: motion vectors; warp: the eye image
 Texture2D<float4> t1 : register(t1);  // field pass: depth; warp: the field
 SamplerState lin : register(s0);
+// warp: search counters of every 16th pixel in x and y (cumulative, uint wrap; read back with the
+// compositor's GPU timer): sampled, moving, holes (filled from the background), nearest-depth picks
+// that differ from the plain fixed point
+RWByteAddressBuffer cnt : register(u1);
 
 struct V { float4 pos : SV_Position; };
 
@@ -72,7 +76,8 @@ float2 HeadFlow(float2 uv, float iz, out bool ok)
 }
 
 // Field pass: forward motion per game frame relative to the head (uv), of the nearest surface in
-// the 3x3 neighbourhood (edges move with the object in front).
+// the 3x3 neighbourhood (edges move with the object in front), and that surface's 1/distance (z:
+// larger = nearer; the warp orders candidates by it).
 float4 field(V i) : SV_Target
 {
     float2 uv = i.pos.xy / mvRect.zw;  // (drawn over the extent's size from the field's origin)
@@ -91,6 +96,7 @@ float4 field(V i) : SV_Target
         }
     }
     float2 buv = (float2(bt) + 0.5 - mvRect.xy) / mvRect.zw;
+    const float iz = max(best, 0);
     float2 m;  // current -> previous (uv)
     int2 bdt = clamp(int2(dRect.xy + buv * dRect.zw), dlo, dhi);
     if (camOk != 0 && t1.Load(int3(bdt, 0)).r == farRaw) {
@@ -98,54 +104,94 @@ float4 field(V i) : SV_Target
         // from clipToPrevClip, not the vector texture (whatever the engine wrote there for the sky)
         float4 clip = float4(buv.x * 2 - 1, 1 - buv.y * 2, farRaw, 1);
         float4 pc = clip.x * c2p0 + clip.y * c2p1 + clip.z * c2p2 + clip.w * c2p3;
-        if (!(abs(pc.w) > 1e-6)) return float4(0, 0, 0, 0);
+        if (!(abs(pc.w) > 1e-6)) return float4(0, 0, iz, 0);
         m = float2(pc.x / pc.w * 0.5 + 0.5, 0.5 - pc.y / pc.w * 0.5) - buv;
     } else {
         float2 raw = t0.Load(int3(bt, 0)).xy;
-        if (any(!isfinite(raw)) || (invalid != 0 && raw.x == invalid)) return float4(0, 0, 0, 0);
+        if (any(!isfinite(raw)) || (invalid != 0 && raw.x == invalid)) return float4(0, 0, iz, 0);
         m = raw * mvScale;
     }
-    if (any(!isfinite(m)) || any(abs(m) > 0.5)) return float4(0, 0, 0, 0);  // absurd (a cut, a broken frame): no motion
+    if (any(!isfinite(m)) || any(abs(m) > 0.5)) return float4(0, 0, iz, 0);  // absurd (a cut, a broken frame): no motion
     bool ok;
-    float2 v = HeadFlow(buv, max(best, 0), ok) - m;  // previous -> current, minus what the head did
-    if (!ok || any(!isfinite(v))) return float4(0, 0, 0, 0);
+    float2 v = HeadFlow(buv, iz, ok) - m;  // previous -> current, minus what the head did
+    if (!ok || any(!isfinite(v))) return float4(0, 0, iz, 0);
     float l = length(v);
     if (l > maxShift) v *= maxShift / l;
-    return float4(v, 0, 0);
+    return float4(v, iz, 0);
 }
 
 // Warp: the eye image at the headset frame's time, f game frames after it was rendered for.
-float2 FieldAt(float2 uv)
+// The field at the nearest texel (no blending of a thin part's motion with the background's):
+// xy = motion per game frame (uv), z = 1/distance (larger = nearer).
+float3 FieldAt(float2 uv)
 {
-    // (the field covers fieldUse of its texture: the extent in use)
-    float2 v = t1.SampleLevel(lin, min(saturate(uv) * fieldUse, fieldUse - fieldHalf), 0).xy;
-    return all(isfinite(v)) ? v : float2(0, 0);
+    // (the field covers fieldUse of its texture: the extent in use; fieldHalf = half a texel)
+    float2 t = min(saturate(uv) * fieldUse, fieldUse - fieldHalf);
+    float3 v = t1.Load(int3(int2(t * (0.5 / fieldHalf)), 0)).xyz;
+    return all(isfinite(v)) ? v : float3(0, 0, 0);
 }
 
+// Backward search: the source point p with p + f * field(p) = uv. Candidates are the fixed-point
+// steps p_k+1 = uv - f * field(p_k) from p_0 = uv. A candidate is a solution when it lands within
+// about a field texel of uv. Depth decides only between layers clearly apart (1/distance more than
+// 5% apart): a nearer layer's solution wins (a thin railing in front of the moving world keeps its
+// place); within one layer the later, better converged solution wins. No solution: if the
+// candidates span two layers, a disocclusion (the world revealed beside a thin part, where the plain
+// fixed point flips between the part and the background and showed the part twice), filled from
+// the background side: the farthest candidate's own source pixel, never the part in front; on one
+// surface (strong gradients, large f) the last candidate, as the plain fixed point.
 float4 warp(V i) : SV_Target
 {
     float2 uv = i.pos.xy / size;
-    if (debugView != 0) {
-        // the field itself: red = horizontal, green = vertical motion per game frame (full at 1/50 of
-        // the image), over a dim grey copy of the image; black = no motion relative to the head
-        float2 v = FieldAt(uv);
-        float g = 0.2 * dot(t0.SampleLevel(lin, uv, 0).rgb, float3(0.3, 0.6, 0.1));
-        return float4(g + saturate(abs(v.x) * 50), g + saturate(abs(v.y) * 50), g, 1);
-    }
-    float2 d = 0;
-    [unroll] for (int k = 0; k < 3; k++) {
-        d = f * FieldAt(uv - d);
+    const float2 ext = fieldUse / (2 * fieldHalf);  // the field's extent in use (texels)
+    float2 p = uv;
+    float2 hit = uv, back = uv, plain = uv, last = uv;
+    float hitZ = -1, backZ = 1e30, frontZ = -1;
+    bool found = false;
+    [unroll] for (int k = 0; k < 5; k++) {
+        float3 s = FieldAt(p);
+        float2 d = f * s.xy;
         float l = length(d);
         if (l > maxShift) d *= maxShift / l;
+        // where this candidate's pixel goes, against uv (field texels); the tolerance grows with the
+        // displacement (smooth fields converge to well under that in a few steps)
+        float2 e = (p + d - uv) * ext;
+        float tol = 0.75 + 0.15 * length(d * ext);
+        if (dot(e, e) <= tol * tol && (!found || s.z > hitZ * 0.95)) { hitZ = s.z; hit = p; found = true; }
+        if (s.z < backZ) { backZ = s.z; back = p; }
+        frontZ = max(frontZ, s.z);
+        last = p;
+        if (k == 3) plain = p;  // what three plain fixed-point steps fetched
+        p = uv - d;
     }
-    return float4(t0.SampleLevel(lin, saturate(uv - d), 0).rgb, 1);
+    const bool hole = !found && backZ < frontZ * 0.95;
+    float2 src = found ? hit : hole ? back : last;
+    float2 disp = (uv - src) * ext;
+    if (all((uint2(i.pos.xy) & 15) == 0)) {
+        cnt.InterlockedAdd(0, 1);
+        if (dot(disp, disp) >= 1) cnt.InterlockedAdd(4, 1);
+        if (hole) cnt.InterlockedAdd(8, 1);
+        else {
+            float2 dp = (src - plain) * ext;
+            if (dot(dp, dp) > 1) cnt.InterlockedAdd(12, 1);
+        }
+    }
+    if (debugView != 0) {
+        // the field itself: red = horizontal, green = vertical motion per game frame (full at 1/50 of
+        // the image), blue = a hole filled from the background, over a dim grey copy of the image;
+        // black = no motion relative to the head
+        float2 v = FieldAt(uv).xy;
+        float g = 0.2 * dot(t0.SampleLevel(lin, uv, 0).rgb, float3(0.3, 0.6, 0.1));
+        return float4(g + saturate(abs(v.x) * 50), g + saturate(abs(v.y) * 50), g + (hole ? 0.6 : 0), 1);
+    }
+    return float4(t0.SampleLevel(lin, saturate(src), 0).rgb, 1);
 }
 )";
 
 using PFN_D3DCompile = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR,
                                         LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
 
-constexpr UINT kConsts = 60;      // the cbuffer, in DWORDs (root constants: 64 DWORDs at most with the table)
+constexpr UINT kConsts = 60;      // the cbuffer, in DWORDs (root constants: 64 DWORDs at most with the table and the UAV)
 constexpr UINT kSrvSlots = 64;    // per heap, two per pass (a few lists in flight use at most ~24)
 constexpr int kSets = warp::kSets;
 constexpr UINT kTimerSlots = 8;
@@ -154,7 +200,7 @@ constexpr size_t kMaxRetired = 12;
 // extrapolated), in all in the warp (a held pair is never pulled a large part of the view across)
 constexpr float kMaxField = 0.08f;
 constexpr float kMaxWarp = 0.06f;
-constexpr DXGI_FORMAT kFieldFormat = DXGI_FORMAT_R16G16_FLOAT;
+constexpr DXGI_FORMAT kFieldFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;  // motion (uv), 1/distance, unused
 
 struct Timer {
     ID3D12QueryHeap* heap = nullptr;
@@ -166,6 +212,12 @@ struct Timer {
     uint64_t         value[kTimerSlots] = {};
     double           sum = 0;
     uint64_t         n = 0;
+    // compositor timer only: the warp's search counters (cumulative, copied after the timestamps)
+    bool             cntIn[kTimerSlots] = {};  // the slot's list copied them
+    uint32_t         cntNow[4] = {};           // newest snapshot read back
+    uint32_t         cntBase[4] = {};          // the snapshot at the previous TakeStats
+    uint64_t         cntValue = 0;             // the fence value of cntNow
+    bool             cntHave = false, cntBaseSet = false;
 };
 
 struct Field {
@@ -186,6 +238,7 @@ UINT                  g_srvInc = 0;
 ID3D12DescriptorHeap* g_rtv = nullptr;  // one per field texture
 UINT                  g_rtvInc = 0;
 Field                 g_field[kSets][2];
+ID3D12Resource*       g_cnt = nullptr;  // the warp's search counters (UAV, u1); rests in COMMON
 std::vector<ID3D12Resource*> g_retired;  // replaced field textures (freed at Shutdown, the GPU idle)
 Timer                 g_timer[2];
 
@@ -245,7 +298,7 @@ bool MakeTimer(Timer& t, ID3D12CommandQueue* q)
     D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_READBACK};
     D3D12_RESOURCE_DESC bd = {};
     bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    bd.Width = 16 * kTimerSlots;
+    bd.Width = 32 * kTimerSlots;  // timestamps, then (compositor) the search counters
     bd.Height = 1;
     bd.DepthOrArraySize = 1;
     bd.MipLevels = 1;
@@ -279,6 +332,17 @@ void Poll(Timer& t)
         if (ts[1] >= ts[0] && ts[1] - ts[0] < (uint64_t)(1000.0 / t.msPerTick)) {  // (under a second: plausible)
             t.sum += (double)(ts[1] - ts[0]) * t.msPerTick;
             t.n++;
+        }
+        if (t.cntIn[s]) {
+            t.cntIn[s] = false;
+            const SIZE_T off = (SIZE_T)(kTimerSlots + s) * 16;
+            const D3D12_RANGE cr = {off, off + 16};
+            if (t.value[s] >= t.cntValue && SUCCEEDED(t.rb->Map(0, &cr, &data)) && data) {
+                memcpy(t.cntNow, (const BYTE*)data + off, 16);
+                t.rb->Unmap(0, &none);
+                t.cntValue = t.value[s];
+                t.cntHave = true;
+            }
         }
     }
 }
@@ -333,13 +397,15 @@ D3D12_GPU_DESCRIPTOR_HANDLE Srvs(Queue q, ID3D12Resource* r0, DXGI_FORMAT f0, ID
 }
 
 void Draw(ID3D12GraphicsCommandList* cl, Queue q, ID3D12PipelineState* pso, const float* consts,
-          D3D12_GPU_DESCRIPTOR_HANDLE table, D3D12_CPU_DESCRIPTOR_HANDLE rtv, uint32_t w, uint32_t h)
+          D3D12_GPU_DESCRIPTOR_HANDLE table, D3D12_CPU_DESCRIPTOR_HANDLE rtv, uint32_t w, uint32_t h,
+          D3D12_GPU_VIRTUAL_ADDRESS uav = 0)
 {
     cl->SetGraphicsRootSignature(g_root);
     cl->SetPipelineState(pso);
     cl->SetDescriptorHeaps(1, &g_srv[q]);
     cl->SetGraphicsRoot32BitConstants(0, kConsts, consts, 0);
     cl->SetGraphicsRootDescriptorTable(1, table);
+    if (uav) cl->SetGraphicsRootUnorderedAccessView(2, uav);
     D3D12_VIEWPORT vp = {0, 0, (float)w, (float)h, 0, 1};
     D3D12_RECT sc = {0, 0, (LONG)w, (LONG)h};
     cl->RSSetViewports(1, &vp);
@@ -437,7 +503,7 @@ bool Init(ID3D12Device* device, DXGI_FORMAT chainFormat, ID3D12CommandQueue* gam
     D3D12_DESCRIPTOR_RANGE range = {};
     range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     range.NumDescriptors = 2;
-    D3D12_ROOT_PARAMETER params[2] = {};
+    D3D12_ROOT_PARAMETER params[3] = {};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants.Num32BitValues = kConsts;
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
@@ -445,13 +511,17 @@ bool Init(ID3D12Device* device, DXGI_FORMAT chainFormat, ID3D12CommandQueue* gam
     params[1].DescriptorTable.NumDescriptorRanges = 1;
     params[1].DescriptorTable.pDescriptorRanges = &range;
     params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    // the warp's counters (u1: ps_5_0 shares u0 with the render target)
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    params[2].Descriptor.ShaderRegister = 1;
+    params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     D3D12_STATIC_SAMPLER_DESC ss = {};
     ss.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
     ss.AddressU = ss.AddressV = ss.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
     ss.MaxLOD = D3D12_FLOAT32_MAX;
     ss.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     D3D12_ROOT_SIGNATURE_DESC rsd = {};
-    rsd.NumParameters = 2;
+    rsd.NumParameters = 3;
     rsd.pParameters = params;
     rsd.NumStaticSamplers = 1;
     rsd.pStaticSamplers = &ss;
@@ -494,6 +564,24 @@ bool Init(ID3D12Device* device, DXGI_FORMAT chainFormat, ID3D12CommandQueue* gam
         return false;
     }
     g_rtvInc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    {
+        D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC bd = {};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = 16;
+        bd.Height = 1;
+        bd.DepthOrArraySize = 1;
+        bd.MipLevels = 1;
+        bd.SampleDesc.Count = 1;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                   IID_PPV_ARGS(&g_cnt)))) {
+            g_cnt = nullptr;
+            Log("spacewarp: creating the counter buffer failed");
+            return false;
+        }
+    }
     // GPU timing is optional
     if (!MakeTimer(g_timer[kGame], gameQueue) || !MakeTimer(g_timer[kComp], compQueue)) Log("spacewarp: no GPU timing");
     g_warpFormat = chainFormat;
@@ -518,6 +606,7 @@ void Shutdown()
         t = Timer{};
     }
     drop(g_rtv);
+    drop(g_cnt);
     for (auto*& h : g_srv) drop(h);
     drop(g_fieldPso);
     drop(g_warpPso);
@@ -574,7 +663,7 @@ bool RecordField(ID3D12GraphicsCommandList* cl, int set, int eye, const FieldInp
 
 bool CanWarp(int set, int eye, DXGI_FORMAT srcFormat)
 {
-    if (g_failed || !g_warpPso || !g_srv[kComp] || !g_rtv || set < 0 || set >= kSets || eye < 0 || eye > 1) return false;
+    if (g_failed || !g_warpPso || !g_srv[kComp] || !g_rtv || !g_cnt || set < 0 || set >= kSets || eye < 0 || eye > 1) return false;
     const Field& fl = g_field[set][eye];
     return fl.tex && fl.useW && fl.useH && srcFormat == g_warpFormat;
 }
@@ -595,11 +684,15 @@ bool RecordWarp(ID3D12GraphicsCommandList* cl, int set, int eye, ID3D12Resource*
     c[39] = (float)fl.useH / (float)fl.h;
     c[40] = 0.5f / (float)fl.w;
     c[41] = 0.5f / (float)fl.h;
-    D3D12_RESOURCE_BARRIER b = Transition(src, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    cl->ResourceBarrier(1, &b);
-    Draw(cl, kComp, g_warpPso, c, Srvs(kComp, src, srcFormat, fieldTex, kFieldFormat), rtv, w, h);
-    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-    cl->ResourceBarrier(1, &b);
+    // (the counters rest in COMMON between draws: TimerEnd's copy promotes them implicitly)
+    D3D12_RESOURCE_BARRIER b[2] = {
+        Transition(src, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+        Transition(g_cnt, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
+    cl->ResourceBarrier(2, b);
+    Draw(cl, kComp, g_warpPso, c, Srvs(kComp, src, srcFormat, fieldTex, kFieldFormat), rtv, w, h,
+         g_cnt->GetGPUVirtualAddress());
+    for (auto& x : b) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+    cl->ResourceBarrier(2, b);
     return true;
 }
 
@@ -622,6 +715,12 @@ void TimerEnd(Queue q, ID3D12GraphicsCommandList* cl, int slot)
     if (!t.heap || slot < 0) return;
     cl->EndQuery(t.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * slot + 1);
     cl->ResolveQueryData(t.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * slot, 2, t.rb, (UINT64)slot * 16);
+    t.cntIn[slot] = false;
+    if (q == kComp && g_cnt) {
+        // the search counters (resting in COMMON: the copy promotes them, they decay after the list)
+        cl->CopyBufferRegion(t.rb, (UINT64)(kTimerSlots + slot) * 16, g_cnt, 0, 16);
+        t.cntIn[slot] = true;
+    }
 }
 
 void TimerSubmitted(Queue q, int slot, ID3D12Fence* fence, uint64_t value)
@@ -643,6 +742,14 @@ Stats TakeStats()
         (q == kGame ? s.fields : s.warps) = t.n;
         t.sum = 0;
         t.n = 0;
+        if (q == kComp && t.cntHave) {
+            if (!t.cntBaseSet) memcpy(t.cntBase, t.cntNow, 16), t.cntBaseSet = true;  // (first window: from here)
+            s.px = t.cntNow[0] - t.cntBase[0];  // (uint32 wrap)
+            s.moving = t.cntNow[1] - t.cntBase[1];
+            s.holes = t.cntNow[2] - t.cntBase[2];
+            s.picks = t.cntNow[3] - t.cntBase[3];
+            memcpy(t.cntBase, t.cntNow, 16);
+        }
     }
     return s;
 }

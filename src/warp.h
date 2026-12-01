@@ -14,8 +14,10 @@
 //    relative to the head, in image uv, of the nearest surface in each 3x3 neighbourhood (dilated),
 //    into a texture of the pair's staging set (so a held pair is warped with its own field).
 // 2. Warp (compositor thread, its queue, every headset frame, display resolution): a full-screen
-//    draw into the swapchain image that fetches the staging image at uv - d, d found by three
-//    fixed-point steps d = f * field(uv - d), f = time since the render / game frame interval.
+//    draw into the swapchain image that fetches the staging image at the source point p with
+//    p + f * field(p) = uv (f = time since the render / game frame interval), searched by fixed-point
+//    steps; of the candidates that land on uv the nearest surface wins, and where none does (a
+//    disocclusion) the farthest candidate's pixel fills it.
 // All calls are made under the bridge's state lock (xr.cpp), which serializes the two threads.
 namespace warp {
 
@@ -75,6 +77,10 @@ void TimerSubmitted(Queue q, int slot, ID3D12Fence* fence, uint64_t value);
 struct Stats {
     double fieldMs = 0, warpMs = 0;
     uint64_t fields = 0, warps = 0;
+    // the warp's backward search, over every 256th display pixel (16 x 16) of the warped eyes: sampled,
+    // moved by a field texel or more, holes (no source lands there: filled from the background side),
+    // nearest-depth picks (the chosen source differs from what three plain fixed-point steps fetch)
+    uint64_t px = 0, moving = 0, holes = 0, picks = 0;
 };
 Stats TakeStats();
 

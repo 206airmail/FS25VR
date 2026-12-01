@@ -285,3 +285,39 @@ waits for), `spacewarp: GUARD` (the inputs not four distinct textures). With spa
 vectors are sampled every second (9 rows read back) and a sample with non-finite vectors or one over
 a quarter of the extent is logged about a second later as `mvec: GUARD implausible vectors: plane N ...` (60 at most): garbage
 vectors fed to DLSS at the time of a flash show up there.
+
+### Thin parts doubled on turns (user test, 2026-11-30): depth-ordered backward search
+
+Symptom: in turns, thin vehicle parts (railings, the tines of a combine header) showed twice, side
+by side; thick cab parts were fine. Cause: not a missing dilation (the field pass already takes the
+nearest texel's vector in 3x3), but the warp's plain fixed point `d = f * field(uv - d)`. Beside a
+thin part that does not move (field ~0) in front of a world that does (D = f x its motion), the
+output pixels from D to D + width past the part are a disocclusion: the world they should show was
+behind the part. There the iteration flips between the background (d = D) and the part (d = 0), and
+after an odd number of steps it fetched the part: a second copy of it D away. A bilinear fetch of
+the field also blended the part's motion with the background's at its edges.
+
+Fix (warp pass only; the gather was kept rather than the splat of section 2 because it needs no
+atomics, no compute pass and no extra buffers per eye, and the failure is in the search, not in
+the gather as such):
+- The field texture is R16G16B16A16_FLOAT: xy the motion as before, z = 1/distance of the (dilated)
+  nearest texel. The warp reads it at the nearest texel (no blending across depth edges).
+- Backward search: candidates p_0 = uv, p_k+1 = uv - f * field(p_k), five of them. A candidate is a
+  solution when p + f * field(p) lands within 0.75 field texel + 15% of its displacement of uv.
+  Depth decides only between layers more than 5% apart in z: a nearer layer's solution wins (a part
+  in front keeps its place); within a layer the later (better converged) solution wins, so smooth
+  surfaces warp as with the plain fixed point.
+- No solution and the candidates span two layers: a disocclusion. It is filled with the source pixel
+  of the farthest candidate (the background side, never the part in front), i.e. the background
+  next to the part. No solution on one surface: the last candidate (the plain fixed point).
+- The field is read at the nearest texel, so the displacement steps at field texel edges (sub-pixel
+  at the usual turn rates; bilinear within a layer would be the next refinement).
+- spacewarpDebug=1 adds blue where a hole was filled.
+- 10 s line `  spacewarp search (every 256th display pixel, N sampled): moved X%, holes filled from the
+  background Y%, nearest-depth pick differs from the plain fixed point Z%` (counters in the warp
+  pass, read back with the compositor's GPU timer). Z > 0 while turning is the new path changing
+  pixels the old one got wrong; holes should be a small share, near thin parts only.
+- The turn line reads `turn correction: off for warped frames (N headset frames)` when pairs were
+  warped (they are submitted with the plain pose and bypass TurnCorrectedPose).
+
+Memory: the field textures double (8 bytes per render-res texel, 6 textures).

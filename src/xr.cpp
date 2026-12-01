@@ -400,6 +400,7 @@ struct State {
     uint32_t       turnGen = 1;          // bumped when the history restarts (new camera or a cut):
                                          // images from an older history are never turned
     double         statTurnMax = 0;      // largest correction applied in the stats window (radians)
+    uint64_t       statTurnWarped = 0;   // headset frames submitted with the plain pose (spacewarp) in the window
 
     // async submission: a compositor thread owns the OpenXR frame loop
     bool           async = true;
@@ -3855,6 +3856,7 @@ void CompositorFrame()
         if (S.shouldRender || g_config.forceRender) {
             if (S.showStereo && S.eyeValid[0] && S.eyeValid[1]) {
                 // the heading at this headset frame (xrWaitFrame returned at its start)
+                if (S.eyeWarp) S.statTurnWarped++;
                 for (int e = 0; e < 2; e++) {
                     // spacewarp: the warp moved the world already; the runtime corrects head motion only
                     pv[e].pose = S.eyeWarp ? S.eyePose[e] : TurnCorrectedPose(e, w1);
@@ -4305,9 +4307,15 @@ void LogStats()
         if (S.statStereo > S.statBoth)
             Log("  stereo pairs straddling a headset frame (both eyes from one head pose): %.0f%%",
                 100.0 * S.statPairsAligned / std::max(1.0, (S.statStereo - S.statBoth) / 2.0));
-        if (S.statStereo && g_config.turnReprojection)
-            Log("  turn correction: largest %.1f deg (%s)", S.statTurnMax * 57.2958,
-                S.turnCount ? "mod reports the camera heading" : "no heading from the mod");
+        if (S.statStereo && g_config.turnReprojection) {
+            if (S.statTurnWarped)  // (spacewarp: those frames bypass TurnCorrectedPose; the warp moved the world)
+                Log("  turn correction: off for warped frames (%llu headset frames); largest on the others %.1f deg",
+                    (unsigned long long)S.statTurnWarped, S.statTurnMax * 57.2958);
+            else
+                Log("  turn correction: largest %.1f deg (%s)", S.statTurnMax * 57.2958,
+                    S.turnCount ? "mod reports the camera heading" : "no heading from the mod");
+        }
+        S.statTurnWarped = 0;
         if (g_config.spacewarp == 2) {
             const warp::Stats ws = warp::TakeStats();
             Log("  spacewarp: %llu pairs warped, %llu not (last reason: %s; %llu of them still submitted plain); %llu headset "
@@ -4318,6 +4326,12 @@ void LogStats()
                 (unsigned long long)S.swCannot, S.swDtN ? S.swDtSum / S.swDtN * 1000.0 : 0.0,
                 S.swDtN ? S.swDispSum / S.swDtN * 1000.0 : 0.0, ws.fields ? ws.fieldMs / ws.fields : 0.0,
                 ws.warps ? ws.warpMs / ws.warps : 0.0, g_config.spacewarpDebug == 1 ? "; DEBUG VIEW (spacewarpDebug=1)" : "");
+            if (ws.px) {
+                const double px = (double)ws.px;
+                Log("  spacewarp search (every 256th display pixel, %llu sampled): moved %.1f%%, holes filled from the "
+                    "background %.2f%%, nearest-depth pick differs from the plain fixed point %.2f%%",
+                    (unsigned long long)ws.px, 100.0 * ws.moving / px, 100.0 * ws.holes / px, 100.0 * ws.picks / px);
+            }
             S.swPairs = S.swPairsNo = S.swFrames = S.swRewarps = S.swPlainOnly = S.swCannot = S.swDtN = 0;
             S.swDtSum = S.swDispSum = 0;
             S.swLastWhy = nullptr;
