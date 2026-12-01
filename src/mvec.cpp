@@ -113,6 +113,7 @@ Plane g_plane[2];
 std::vector<ID3D12Resource*> g_retired;
 constexpr size_t kMaxRetired = 24;  // (a texture and a readback buffer per plane: four per size change)
 std::atomic<bool> g_failed{false};
+std::atomic<bool> g_wanted{false};  // SetWanted (xr.cpp: an OpenXR session that can use the vectors)
 
 void FillConsts(mvec::Capture& c, const Consts& k)
 {
@@ -482,7 +483,12 @@ namespace mvec {
 
 bool Wanted()
 {
-    return g_config.spacewarp && !g_failed.load(std::memory_order_relaxed);
+    return g_config.spacewarp && g_wanted.load(std::memory_order_relaxed) && !g_failed.load(std::memory_order_relaxed);
+}
+
+void SetWanted(bool on)
+{
+    if (g_wanted.exchange(on) != on) Log("mvec: motion vector copies %s", on ? "on" : "off");
 }
 
 void ReleaseRetired()

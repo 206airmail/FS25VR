@@ -17,8 +17,10 @@
 
 namespace mvec {
 
-// Whether spacewarp is 1 or 2 (the capture runs only then).
+// Whether the capture runs: spacewarp 1 or 2 and SetWanted(true) (xr.cpp, at session start when the
+// vectors can be used: spacewarp=1, or 2 with asyncSubmit and the two-plane DLSS hook; off at session end).
 bool Wanted();
+void SetWanted(bool on);
 
 // What the newest copy of one plane's motion vectors holds, with what slSetConstants said about them
 // for that dispatch (Booleans: 0 false, 1 true, 2 invalid / unknown).

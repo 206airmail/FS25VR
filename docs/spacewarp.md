@@ -7,9 +7,9 @@ the captures in src/mvec.cpp and src/depth.cpp) works in the user's tests: the w
 between game frames in vehicles, the cab stays put, no smear, thin parts are not doubled and a reel's
 cut-outs stay closed. The forward splat is not built.
 
-Settings (default 0, off):
-- `spacewarp`: a player setting, on the VR settings screen as Spacewarp Off / On (restart: the
-  OpenXR session sets up the depth copies and the warp passes). 2 = on. 1 = test, not offered on the
+Settings:
+- `spacewarp`: a player setting, default 2 (on), on the VR settings screen as Spacewarp Off / On
+  (restart: the OpenXR session sets up the depth copies and the warp passes). 0 = off. 1 = test, not offered on the
   screen: set it by hand in settings.xml (fs25vr.ini only seeds a new settings.xml; the screen then
   shows "1 (test)"): the motion vectors are copied and summarized in the log every 10 s, nothing
   changes on screen.
@@ -21,8 +21,18 @@ Settings (default 0, off):
 
 Known limits:
 - Needs DLSS Super Resolution or DLAA with `displayPlanes=4` and `asyncSubmit=1` (the vectors and
-  depth are the DLSS inputs); with TAA, FSR or XeSS nothing is warped. Turn SteamVR Motion Smoothing
-  off.
+  depth are the DLSS inputs). While it warps, turn SteamVR Motion Smoothing off (it would warp the
+  warp); without DLSS / DLAA it is still useful.
+- Fallback (so the default can be on): without those the eyes go to the headset plain, as with 0.
+  The vector and depth copies and the warp shaders are set up only at an OpenXR session with
+  `asyncSubmit=1`, `displayPlanes=4` and `dlssStereo` 1 or 2 (`mvec::SetWanted`, `warp::Init` in
+  src/xr.cpp; the DLSS hook itself needs the last two, src/upscaler.cpp), so otherwise nothing is
+  copied or compiled (with `asyncSubmit=0` the session logs "spacewarp: 2 needs asyncSubmit=1; not
+  warping"), and the 10 s `spacewarp:` stats line is left out in such a session. With those set
+  but TAA, FSR or XeSS chosen in the game, the copies and shaders are set up but nothing arrives:
+  every pair without new vectors and depth for both planes or with unusable ones is not warped (`SpacewarpField`'s
+  reason in the `spacewarp:` lines) and is submitted as without spacewarp (depth layer, turn
+  correction), a lasting reason at once.
 - A thin fast part (a reel's tines) may lag slightly behind its place: a hole is never filled from
   far behind the part, it keeps the part as rendered (see "White boxes" and "Thin parts" below).
 - The trailing edge of a part moving over a far background is stretched by its disocclusion width.

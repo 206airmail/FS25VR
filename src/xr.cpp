@@ -346,6 +346,7 @@ struct State {
     const char*    swWhy = "";
     const char*    swLastWhy = nullptr;
     int            swLogs = 0;
+    bool           swCan = false;  // spacewarp=2 can warp in this session (InitSession: async, displayPlanes=4, dlssStereo 1/2)
     uint64_t       swPairs = 0, swPairsNo = 0, swFrames = 0, swRewarps = 0;
     // the game frame interval: smoothed (s); pairs still submitted plain after a warped one; the 10 s
     // line's sums (measured interval, display-time spacing), unwarped plain pairs, warps not possible
@@ -1099,6 +1100,8 @@ void DestroySession()
     S.depthFailW = S.depthFailH = 0;
     S.depthFailFormat = DXGI_FORMAT_UNKNOWN;
     depth::SetWanted(false);
+    mvec::SetWanted(false);
+    S.swCan = false;
     depth::ReleaseRetired();  // (DestroySwapchains waited for the GPU)
     mvec::ReleaseRetired();
     warp::Shutdown();  // (the GPU drained above)
@@ -1515,13 +1518,19 @@ bool InitSession()
                             : "not submitted: needs asyncSubmit=1");
         depth::SetWanted(on);
     }
+    // spacewarp=2 can warp only with async submission and the two-plane DLSS hook (upscaler.cpp's
+    // InstallUpscalerHooks; both restart-only): otherwise no captures and no shaders, the eyes go plain
+    const bool swCan = g_config.spacewarp == 2 && S.async && g_config.displayPlanes == 4 && g_config.dlssStereo > 0;
+    S.swCan = swCan;
+    mvec::SetWanted(g_config.spacewarp == 1 || swCan);
     if (g_config.spacewarp == 2) {
-        if (S.async && !S.hasDepth) depth::SetWanted(true);  // the warp needs the depth copies, submitDepth or not
+        if (swCan && !S.hasDepth) depth::SetWanted(true);  // the warp needs the depth copies, submitDepth or not
         // the shaders now, not at the first warped pair (that would hold the state lock in game play)
-        if (S.async) warp::Init(S.device, S.chainFormat, S.queue, S.cQueue);
-        Log(S.async ? "spacewarp: 2: each two-plane pair is warped to every headset frame while DLSS / DLAA motion vectors "
-                      "and depth come with it (\"spacewarp:\" lines follow)"
-                    : "spacewarp: 2 needs asyncSubmit=1; not warping");
+        if (swCan) warp::Init(S.device, S.chainFormat, S.queue, S.cQueue);
+        Log(swCan    ? "spacewarp: 2: each two-plane pair is warped to every headset frame while DLSS / DLAA motion vectors "
+                       "and depth come with it (\"spacewarp:\" lines follow)"
+            : S.async ? "spacewarp: 2 needs displayPlanes=4 with dlssStereo 1 or 2; not warping (the eyes go plain)"
+                      : "spacewarp: 2 needs asyncSubmit=1; not warping");
         if (g_config.spacewarpIsolate == 1)
             Log("spacewarp: spacewarpIsolate=1 (test): the field pass runs at Present, the headset gets plain copies (no warp draw)");
         else if (g_config.spacewarpIsolate == 2)
@@ -3149,7 +3158,7 @@ void CopyFrame(IDXGISwapChain* swap)
     const bool dhave[2] = {depth::Take(0, dcap[0]), depth::Take(1, dcap[1])};
     // spacewarp=2: the planes' motion vector copies for this frame (taken at every Present, like depth)
     mvec::Capture mcap[2];
-    const bool mhave[2] = {g_config.spacewarp == 2 && mvec::Take(0, mcap[0]), g_config.spacewarp == 2 && mvec::Take(1, mcap[1])};
+    const bool mhave[2] = {S.swCan && mvec::Take(0, mcap[0]), S.swCan && mvec::Take(1, mcap[1])};
     const bool depthOn = S.async && S.hasDepth && g_config.submitDepth;
     // pairing check (one copy texture per plane: each Present should find exactly one new copy per
     // plane in use); once, and for the first frames with debugLog
@@ -3237,13 +3246,13 @@ void CopyFrame(IDXGISwapChain* swap)
                 // spacewarp=2: the pair's motion field (warp.h)
                 float swDt = 0;
                 UINT64 swWritten = 0;
-                const bool sw = g_config.spacewarp == 2 && SpacewarpField(set, rec, mcap, mhave, dcap, dhave, swDt, swWritten);
+                const bool sw = S.swCan && SpacewarpField(set, rec, mcap, mhave, dcap, dhave, swDt, swWritten);
                 PublishPair(set, rec.eyePose, rec.eyeFov, yaw, hasYaw, gen, rec.slot, rec.target, rec.hud != nullptr);
                 Published& pd = S.pub[set];
                 pd.depth = dok;
                 pd.warp = sw;
                 if (!sw && !S.swWhyPassing) S.swPlainLeft = 0;
-                pd.plain = sw || (g_config.spacewarp == 2 && S.swPlainLeft > 0);
+                pd.plain = sw || (S.swCan && S.swPlainLeft > 0);
                 if (sw) S.swPlainLeft = kSwPlainHold;
                 else if (S.swPlainLeft > 0) S.swPlainLeft--, S.swPlainOnly++;
                 pd.displayTime = rec.displayTime;
@@ -4316,7 +4325,7 @@ void LogStats()
                     S.turnCount ? "mod reports the camera heading" : "no heading from the mod");
         }
         S.statTurnWarped = 0;
-        if (g_config.spacewarp == 2) {
+        if (S.swCan) {  // (silent in a session that cannot warp)
             const warp::Stats ws = warp::TakeStats();
             Log("  spacewarp: %llu pairs warped, %llu not (last reason: %s; %llu of them still submitted plain); %llu headset "
                 "frames warped (%llu of them a held pair again; %llu not possible); game frame %.1f ms measured, display "

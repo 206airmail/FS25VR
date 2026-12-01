@@ -103,7 +103,7 @@ int W_slEvaluateFeature(uint32_t feature, const void* frame, const void** inputs
 {
     // the scene depth for the headset runtime is copied before DLSS runs (in the state its tag gives)
     if (feature == kFeatureDLSS) depth::OnEvaluate(t_plane, inputs, n, cmd);
-    if (feature == kFeatureDLSS) mvec::OnEvaluate(t_plane, inputs, n, cmd);  // spacewarp=1 only
+    if (feature == kFeatureDLSS) mvec::OnEvaluate(t_plane, inputs, n, cmd);  // spacewarp=1 or 2
     int r = o_slEvaluateFeature(feature, frame, inputs, n, cmd);
     // the engine passes its viewport as an input; the value is ours while our dispatch runs
     if (feature == kFeatureDLSS) Record(kEval, t_viewport >= 0 ? (uint32_t)t_viewport : 2, r);
