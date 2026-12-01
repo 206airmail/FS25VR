@@ -138,8 +138,9 @@ float3 FieldAt(float2 uv)
 // place); within one layer the later, better converged solution wins. No solution: if the
 // candidates span two layers, a disocclusion (the world revealed beside a thin part, where the plain
 // fixed point flips between the part and the background and showed the part twice), filled from
-// the background side: the farthest candidate's own source pixel, never the part in front; on one
-// surface (strong gradients, large f) the last candidate, as the plain fixed point.
+// the background side: the farthest candidate's own source pixel, unless that lies far behind uv's
+// own surface (then uv's own source is kept, see 'kept'); on one surface (strong gradients, large f)
+// the last candidate, as the plain fixed point.
 float4 warp(V i) : SV_Target
 {
     float2 uv = i.pos.xy / size;
@@ -167,32 +168,21 @@ float4 warp(V i) : SV_Target
     }
     const bool hole = !found && backZ < frontZ * 0.95;
     float2 src = found ? hit : hole ? back : last;
-    bool pulled = false;
-    if (hole) {
-        // The farthest candidate can lie a whole displacement of the layer in front away (the
-        // candidate after one that moved with a fast thin part, e.g. a reel's tine): its pixel is
-        // then whatever sits there (the sky past the reel: a bright box). Fill from the first point
-        // clearly behind the front layer on the way from uv to it instead: the background right
-        // beside the part. Only when uv itself is on the front layer (the part's old place); a
-        // background uv keeps the farthest candidate (beside a static railing that is uv itself).
-        const float n = uvZ >= frontZ * 0.95 ? min(ceil(length((back - uv) * ext)), 24.0) : 0;
-        [loop] for (float j = 1; j < n; j++) {
-            const float2 q = lerp(uv, back, j / n);
-            if (FieldAt(q).z < frontZ * 0.95) {
-                const float2 dq = (q - back) * ext;
-                pulled = dot(dq, dq) > 1;
-                src = q;
-                break;
-            }
-        }
-    }
+    // A hole never fills from a surface far behind uv's own (1/distance under 70% of uv's: at least
+    // ~43% farther, so a single receding surface, e.g. grazing ground, is not caught): where it is (uv on a fast thin part, e.g. a reel's tine rising in front of the reel's
+    // tube, the farthest candidate the ground a tine displacement away), filling from it cut a
+    // see-through box into the tine and the tube. Such a pixel keeps its own source (the part as
+    // rendered: a lagging tine, or a wide moving part stretched by its disocclusion, never a hole). Beside a static railing the farthest
+    // candidate is uv itself, so nothing changes there.
+    const bool kept = hole && backZ < uvZ * 0.7;
+    if (kept) src = uv;
     float2 disp = (uv - src) * ext;
     if (all((uint2(i.pos.xy) & 15) == 0)) {
         cnt.InterlockedAdd(0, 1);
         if (dot(disp, disp) >= 1) cnt.InterlockedAdd(4, 1);
         if (hole) {
             cnt.InterlockedAdd(8, 1);
-            if (pulled) cnt.InterlockedAdd(16, 1);
+            if (kept) cnt.InterlockedAdd(16, 1);
         } else {
             float2 dp = (src - plain) * ext;
             if (dot(dp, dp) > 1) cnt.InterlockedAdd(12, 1);
@@ -201,11 +191,11 @@ float4 warp(V i) : SV_Target
     if (debugView != 0) {
         // the field itself: red = horizontal, green = vertical motion per game frame (full at 1/50 of
         // the image), blue = a hole filled from the background, over a dim grey copy of the image;
-        // black = no motion relative to the head; magenta = a hole filled nearer than the farthest
-        // candidate (the fill pulled in beside a fast thin part)
+        // black = no motion relative to the head; magenta = a hole that kept its own source (the
+        // farthest candidate was far behind uv's surface: a moving part over a far background)
         float2 v = FieldAt(uv).xy;
         float g = 0.2 * dot(t0.SampleLevel(lin, uv, 0).rgb, float3(0.3, 0.6, 0.1));
-        if (pulled) return float4(1, 0, 1, 1);
+        if (kept) return float4(1, 0, 1, 1);
         return float4(g + saturate(abs(v.x) * 50), g + saturate(abs(v.y) * 50), g + (hole ? 0.6 : 0), 1);
     }
     return float4(t0.SampleLevel(lin, saturate(src), 0).rgb, 1);
@@ -774,7 +764,7 @@ Stats TakeStats()
             s.moving = t.cntNow[1] - t.cntBase[1];
             s.holes = t.cntNow[2] - t.cntBase[2];
             s.picks = t.cntNow[3] - t.cntBase[3];
-            s.pulled = t.cntNow[4] - t.cntBase[4];
+            s.kept = t.cntNow[4] - t.cntBase[4];
             memcpy(t.cntBase, t.cntNow, kCntBytes);
         }
     }

@@ -308,11 +308,12 @@ the gather as such):
   in front keeps its place); within a layer the later (better converged) solution wins, so smooth
   surfaces warp as with the plain fixed point.
 - No solution and the candidates span two layers: a disocclusion. It is filled with the source pixel
-  of the farthest candidate (the background side, never the part in front), i.e. the background
-  next to the part. No solution on one surface: the last candidate (the plain fixed point).
+  of the farthest candidate (the background side), i.e. the background next to the part; unless
+  that lies far behind uv's own surface (see "White boxes at a fast reel's tines": uv keeps its own
+  pixel). No solution on one surface: the last candidate (the plain fixed point).
 - The field is read at the nearest texel, so the displacement steps at field texel edges (sub-pixel
   at the usual turn rates; bilinear within a layer would be the next refinement).
-- spacewarpDebug=1 adds blue where a hole was filled.
+- spacewarpDebug=1 adds blue where a hole was filled (magenta: a hole that kept its own pixel).
 - 10 s line `  spacewarp search (every 256th display pixel, N sampled): moved X%, holes filled from the
   background Y%, nearest-depth pick differs from the plain fixed point Z%` (counters in the warp
   pass, read back with the compositor's GPU timer). Z > 0 while turning is the new path changing
@@ -322,7 +323,7 @@ the gather as such):
 
 Memory: the field textures double (8 bytes per render-res texel, 6 textures).
 
-### White boxes at a fast reel's tines (user test of 0011290, 2026-11-30): hole fill pulled in
+### White boxes at a fast reel's tines (user test of 0011290, 2026-11-30): holes held at their own source
 
 Symptom: where a combine reel's tines (rotating fast, close to the user) cross, a small bright box
 flashed near the tine tips. Log: holes 3.4-5.5% of the sampled pixels (1-2.5% before), so the hole
@@ -336,11 +337,24 @@ whole tine displacement away (tens of pixels at the tips), and the fill fetched 
 lies there, often the bright sky past the reel, as a box the size of the hole. The static-railing
 case of the previous fix does not do this: there the farthest candidate is uv itself.
 
-Fix: when uv itself is on the front layer (the part's old place), a hole is filled from the first
-point clearly behind the front layer (1/distance under 95% of the nearest candidate's) on the way from
-uv to the farthest candidate: the background right beside the part. At most 24 field reads, a texel
-apart up to 24 texels, coarser beyond (the point can then land up to a step past the part's edge).
-Holes at a background uv keep the farthest candidate (beside a static part that is uv itself, as
-before). A reel seen against open sky still fills with sky, but from right beside the tine.
-spacewarpDebug=1 shows such pulled-in fills in magenta; the search line reports them as "(X% pulled
-in beside a moving part)". The counter buffer is now 8 uints (5 in use).
+A first fix (1728e7c) walked from uv toward the farthest candidate and filled from the first point
+under 95% of the front's 1/distance: no help. A frozen frame (SteamVR overlay, photographed) showed
+it: where the tines rise in front of the reel's centre tube, small rectangles showed the grass far
+behind, through both the tine and the tube (gone with spacewarp=1). The tube is within 5% of the
+tines' 1/distance, so both counted as the front layer and any fill from "behind the front" reached
+the ground: a thin part that should stay visible became a see-through hole.
+
+Fix (1728e7c's walk removed): a hole never fills from a surface far behind uv's own (the farthest
+candidate's 1/distance under 70% of uv's, i.e. at least ~43% farther; a tighter ratio would catch a
+single receding surface such as grazing ground, where a held patch tears against its warped
+neighbours): such a pixel keeps its own source, the part as rendered. A thin part lags a little
+behind its extrapolated place instead of turning into a hole; the price is that the trailing edge of
+any part moving over a far background (another vehicle, a tree trunk against far terrain on a turn)
+is stretched by its disocclusion width instead of filled with the background. Holes whose
+farthest candidate is on uv's own surface fill from it as before; beside a static railing that is uv
+itself, so the thin-static fix is unchanged. Chosen over "the nearest surface behind, by an absolute
+depth step": the field carries one depth per texel (the 3x3 nearest), so the tube under a tine is
+not reliably visible to the search, and a wrong guess is a hole; holding never shows what is not
+there. spacewarpDebug=1 shows these pixels in magenta; the search line reports them as "(of them X% not
+filled: a moving part kept its own pixel)"; near 100% of the holes while driving past things would
+mean the rule is too general. The counter buffer is now 8 uints (5 in use).
