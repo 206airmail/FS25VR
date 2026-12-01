@@ -2,7 +2,7 @@
 #include <d3d12.h>
 #include <cstdint>
 
-// App spacewarp, phase 2 (fs25vr.ini spacewarp=2; docs/spacewarp.md): every headset frame, each eye
+// App spacewarp, phase 2 (spacewarp=2; docs/spacewarp.md): every headset frame, each eye
 // image of a two-plane pair is extrapolated per pixel from the time it was rendered for to the
 // headset frame's display time, using the game's DLSS motion vectors with the head's own motion
 // taken out, and is submitted with its plain render pose: the runtime corrects head motion only, the

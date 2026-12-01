@@ -92,7 +92,7 @@ struct Plane {
     ID3D12Resource* rb = nullptr;
     uint64_t  rbSize = 0;
     bool      rbPending = false;
-    ULONGLONG rbTick = 0, nextStat = 0, nextLog = 0;  // nextLog: the next regular summary line (guard samples between)
+    ULONGLONG rbTick = 0, nextStat = 0, nextLog = 0;  // nextLog: the next regular summary line (spacewarpDebug: guard samples between)
     uint32_t  rbStride = 0, rbW = 0, rbH = 0;
     DXGI_FORMAT rbFormat = DXGI_FORMAT_UNKNOWN;
     Consts    rbConsts;
@@ -455,9 +455,9 @@ void Record(int plane, const Tag& tag, void* cmdPtr)
     FillConsts(p.cap, p.consts);
     p.capConstsDue = true;  // (the constants may follow the tag: taken again at the dispatch end)
 
-    if (!p.rbPending && now >= p.nextStat) {
-        // a guard sample every second (9 rows), logged only when implausible (Summarize), besides
-        // the regular line about every kStatEveryMs
+    // the regular line about every kStatEveryMs; with spacewarpDebug=1 also a guard sample every second
+    // (9 rows), logged only when implausible (Summarize)
+    if (!p.rbPending && now >= p.nextStat && (g_config.spacewarpDebug == 1 || now >= p.nextLog)) {
         p.nextStat = now + kStatWaitMs;
         RecordReadback(p, cmd, dev, ext ? tag.x : 0, ext ? tag.y : 0, ext ? tag.w : (uint32_t)d.Width, ext ? tag.h : d.Height);
     }

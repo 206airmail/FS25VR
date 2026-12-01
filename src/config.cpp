@@ -79,6 +79,7 @@ const Key kKeys[] = {
     {L"pointerLayer", kInt, &C.pointerLayer, 0, 1, true},
     {L"controllerModel", kBool, &C.controllerModel, 0, 1, true},
     {L"submitDepth", kBool, &C.submitDepth, 0, 1, true},
+    {L"spacewarp", kInt, &C.spacewarp, 0, 2, true},  // #17 phase 2 (restart: the session sets up the warp); 1 = test (set by hand, not offered)
     {L"runtimeCentre", kBool, &C.runtimeCentre, 0, 1, true, kLive},
     {L"startInVr", kBool, &C.startInVr, 0, 1, true},
     {L"flatDisplay", kInt, &C.flatDisplay, 0, 2, true, kLive},  // read at each VR / flat switch
@@ -88,7 +89,6 @@ const Key kKeys[] = {
     {L"deferPatches", kBool, &C.deferPatches, 0, 1, false},
     {L"debugLog", kBool, &C.debugLog, 0, 1, true, kLive},
     {L"dashboardHold", kInt, &C.dashboardHold, 0, 3, false},  // experiment; read per game frame
-    {L"spacewarp", kInt, &C.spacewarp, 0, 2, false},  // experiment (#17 phase 2); read at each motion vector tag and Present
     {L"spacewarpDebug", kInt, &C.spacewarpDebug, 0, 1, false},  // expert, ini only; read per headset frame
     {L"spacewarpIsolate", kInt, &C.spacewarpIsolate, 0, 2, false},  // expert test, ini only; read per pair / headset frame
 };

@@ -67,7 +67,7 @@ struct Config {
     int   dashboardHold   = 0;      // experiment (fs25vr.ini only): dashboard open, the game thread is held after Present (no new
                                     // game GPU work) and one game frame (two with alternating eyes) passes every this many
                                     // seconds (1..3: under Windows' 5 s hung-window limit); 0 = off. Async submission only
-    int   spacewarp       = 0;      // experiment (fs25vr.ini only, #17 phase 2; docs/spacewarp.md): 1 captures the DLSS
+    int   spacewarp       = 0;      // player setting (restart; #17 phase 2, docs/spacewarp.md): 1 (test) captures the DLSS
                                     // motion vectors and logs summaries of them; 2 also warps the eye images with them
     int   spacewarpDebug  = 0;      // expert (fs25vr.ini only): with spacewarp=2, 1 shows the motion field as colour
                                     // in the eyes instead of the warped image (red / green: x / y motion; black: none)

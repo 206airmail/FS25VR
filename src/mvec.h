@@ -2,7 +2,7 @@
 #include <d3d12.h>
 #include <cstdint>
 
-// Motion vectors for app spacewarp (#17 phase 2, fs25vr.ini spacewarp=1 or 2; see docs/spacewarp.md).
+// Motion vectors for app spacewarp (#17 phase 2, spacewarp=1 or 2; see docs/spacewarp.md).
 // spacewarp=1: capture and validation only. spacewarp=2: the captures also feed the warp (warp.h),
 // handed to the Present path by Take like the depth captures (depth.h).
 //

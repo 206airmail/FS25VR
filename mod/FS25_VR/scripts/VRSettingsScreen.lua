@@ -66,6 +66,8 @@ VRSettingsScreen.SETTINGS = {
     {key = "pointerLayer", kind = "int", def = 1, lo = 0, hi = 1, values = {1, 0}, names = {"pointer1", "pointer0"}},
     {key = "controllerModel", kind = "bool", def = 1},
     {key = "submitDepth", kind = "bool", def = 0},
+    -- 1 (motion vectors logged only) is a test value set by hand in settings.xml: not offered, shown as "1 (test)" when set
+    {key = "spacewarp", kind = "int", def = 0, lo = 0, hi = 2, values = {0, 2}, names = {"sw0", "sw2"}, offGrid = " (test)"},
     {key = "startInVr", kind = "bool", def = 1},
     {key = "flatDisplay", kind = "int", def = 0, lo = 0, hi = 2, values = {0, 1, 2}, names = {"flat0", "flat1", "flat2"}},
     {key = "debugLog", kind = "bool", def = 0},
@@ -76,7 +78,8 @@ VRSettingsScreen.OLD_KEYS = {menuwidth = true, hudwidth = true}
 -- Keys added to the screen after the first bridge with settings.xml: an older bridge lacks them
 VRSettingsScreen.NEWER_KEYS = {foveationInner = true, foveationOuter = true, foveationRate = true, foveationDepthOnly = true,
     asyncSubmit = true, controllers = true, showControllers = true, pointerLayer = true, controllerModel = true,
-    submitDepth = true, startInVr = true, flatDisplay = true, runtimeCentre = true, debugLog = true, dashboardFps = true}
+    submitDepth = true, startInVr = true, flatDisplay = true, runtimeCentre = true, debugLog = true, dashboardFps = true,
+    spacewarp = true}
 VRSettingsScreen.BY_KEY = {}
 for _, s in ipairs(VRSettingsScreen.SETTINGS) do
     VRSettingsScreen.BY_KEY[s.key] = s
@@ -115,6 +118,7 @@ VRSettingsScreen.TEXTS = {
         follow0 = "Fixed", follow1 = "On head", follow2 = "Lazy follow",
         phase0 = "Normal", phase1 = "Other frame",
         order0 = "Left eye first", order1 = "Right eye first",
+        sw0 = "Off", sw2 = "On",
         turn0 = "Off", turn1 = "On foot", turn2 = "On foot and in vehicles",
         planes0 = "Alternating eyes", planes4 = "Both eyes in one frame", planes1 = "Debug 1: probe",
         planes2 = "Debug 2: two views", planes3 = "Debug 3: two views, origin",
@@ -193,6 +197,8 @@ VRSettingsScreen.TEXTS = {
         tip_asyncSubmit = "The headset frame loop runs on its own thread, so the game never waits for it. Needed for the controllers, Both eyes in one frame, Submit depth and eye-tracked foveation. Default on.",
         label_submitDepth = "Submit depth to the headset",
         tip_submitDepth = "Send each eye's scene depth to the headset runtime for the runtime's reprojection (SteamVR Motion Smoothing and the like). Needs Display mode: Both eyes in one frame with DLSS or DLAA, and Async submit on. Default off.",
+        label_spacewarp = "Spacewarp",
+        tip_spacewarp = "The headset shows the game's frames moved to match motion in between game frames (uses the game's DLSS/DLAA motion vectors). Needs DLSS or DLAA with Display mode: Both eyes in one frame, and Async submit on. Turn SteamVR Motion Smoothing off. Default off.",
         label_startInVr = "Start in VR",
         tip_startInVr = "On (default): the game starts in VR. Off: it starts on the flat screen. Left Alt + F switches between the two while playing.",
         label_flatDisplay = "Flat screen window",
@@ -231,6 +237,7 @@ VRSettingsScreen.TEXTS = {
         follow0 = "Fest", follow1 = "Am Kopf", follow2 = "Folgt träge",
         phase0 = "Normal", phase1 = "Anderes Bild",
         order0 = "Linkes Auge zuerst", order1 = "Rechtes Auge zuerst",
+        sw0 = "Aus", sw2 = "An",
         turn0 = "Aus", turn1 = "Zu Fuß", turn2 = "Zu Fuß und in Fahrzeugen",
         planes0 = "Augen abwechselnd", planes4 = "Beide Augen in einem Bild",
         dlss0 = "Aus (Augen abwechselnd)", dlss1 = "Geteilt (nur Test)", dlss2 = "Pro Auge",
@@ -277,6 +284,8 @@ VRSettingsScreen.TEXTS = {
         label_controllerModel = "Controller-Modelle der Laufzeit",
         label_asyncSubmit = "Asynchrones Senden",
         label_submitDepth = "Tiefe an das Headset senden",
+        label_spacewarp = "Spacewarp",
+        tip_spacewarp = "Das Headset zeigt die Bilder des Spiels so verschoben, dass sie der Bewegung zwischen zwei Spielbildern folgen (nutzt die Bewegungsvektoren von DLSS/DLAA). Braucht DLSS oder DLAA mit Darstellungsmodus: Beide Augen in einem Bild, und Asynchrones Senden an. SteamVR Motion Smoothing ausschalten. Standard aus.",
         label_startInVr = "In VR starten",
         label_flatDisplay = "Fenster ohne VR",
         label_debugLog = "Ausführliches Log",

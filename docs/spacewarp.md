@@ -1,9 +1,36 @@
 # App spacewarp (issue #17 phase 2)
 
-Status: phase 1 (capture and validation) is in the code behind the fs25vr.ini expert key
-`spacewarp=1` (src/mvec.cpp). Phase 2, first version (the gather warp of section 2, see "Built so
-far" at the end) is behind `spacewarp=2` (src/warp.cpp, the spacewarp parts of src/xr.cpp); the
-forward splat is not built.
+## Status: works
+
+The gather warp (section 2, "Built so far" below; src/warp.cpp, the spacewarp parts of src/xr.cpp,
+the captures in src/mvec.cpp and src/depth.cpp) works in the user's tests: the world moves smoothly
+between game frames in vehicles, the cab stays put, no smear, thin parts are not doubled and a reel's
+cut-outs stay closed. The forward splat is not built.
+
+Settings (default 0, off):
+- `spacewarp`: a player setting, on the VR settings screen as Spacewarp Off / On (restart: the
+  OpenXR session sets up the depth copies and the warp passes). 2 = on. 1 = test, not offered on the
+  screen: set it by hand in settings.xml (fs25vr.ini only seeds a new settings.xml; the screen then
+  shows "1 (test)"): the motion vectors are copied and summarized in the log every 10 s, nothing
+  changes on screen.
+- `spacewarpDebug` (expert, fs25vr.ini only): with spacewarp=2, 1 shows the motion field as colour
+  instead of the warped image (see "Second revision"); with spacewarp=1 or 2 it also samples the
+  vectors every second for implausible ones (`mvec: GUARD implausible vectors` lines).
+- `spacewarpIsolate` (expert test, fs25vr.ini only): 1 runs the field pass but shows the eyes
+  unwarped; 2 runs no field pass (only the captures).
+
+Known limits:
+- Needs DLSS Super Resolution or DLAA with `displayPlanes=4` and `asyncSubmit=1` (the vectors and
+  depth are the DLSS inputs); with TAA, FSR or XeSS nothing is warped. Turn SteamVR Motion Smoothing
+  off.
+- A thin fast part (a reel's tines) may lag slightly behind its place: a hole is never filled from
+  far behind the part, it keeps the part as rendered (see "White boxes" and "Thin parts" below).
+- The trailing edge of a part moving over a far background is stretched by its disocclusion width.
+- The game's Volumetric Fog Quality 'High' corrupts the left eye with or without spacewarp (#57).
+
+Logs: the 10 s stats block has a `spacewarp:` line (pairs and headset frames warped, GPU cost of
+the field pass and the warp) and the search line; with `spacewarp=1` or `2` an `mvec:` summary per
+plane about every 10 s.
 
 ## The problem
 
@@ -250,7 +277,10 @@ The acquire -> release paths were audited for black flashes: every released eye 
 that headset frame (a warp, or the copy it falls back to); an image that nothing is recorded into is
 held, never released, so the runtime keeps showing the previous one.
 
-### Left-eye corruption (user test of a7ca293, 2026-11-30)
+### Left-eye corruption (user test of a7ca293, 2026-11-30): the game's fog, not spacewarp
+
+Resolved: the cause was the game's Volumetric Fog Quality 'High' (#57), which shows the same
+garbage without spacewarp. The audit and isolation steps below are kept for reference.
 
 Symptom: with spacewarp=2, intermittent blocky tiled garbage over most of plane 0 (left eye) in the
 game's own back buffer (the desktop window too), a strip at the bottom intact, plane 1 clean.
@@ -281,10 +311,11 @@ pass; from isolate=2 or spacewarp=1 on: the captures (or not spacewarp at all: t
 Guards and logs: `mvec: plane N: engine motion vector resource` (the engine's resource per plane and
 our copies, logged on change, 8 at most), `mvec: GUARD` (a tag naming one of our copies, a changed
 tagged state), `spacewarp: field pass (game queue ...)` once (the four inputs and the fence it
-waits for), `spacewarp: GUARD` (the inputs not four distinct textures). With spacewarp=1 or 2 the
-vectors are sampled every second (9 rows read back) and a sample with non-finite vectors or one over
-a quarter of the extent is logged about a second later as `mvec: GUARD implausible vectors: plane N ...` (60 at most): garbage
-vectors fed to DLSS at the time of a flash show up there.
+waits for), `spacewarp: GUARD` (the inputs not four distinct textures); these cost nothing per
+frame. With spacewarp=1 or 2 the vectors are read back (9 rows) for the summary line about every
+10 s; with spacewarpDebug=1 also every second, and a sample with non-finite vectors or one over a
+quarter of the extent is logged about a second later as `mvec: GUARD implausible vectors: plane N ...`
+(60 at most): garbage vectors fed to DLSS at the time of a flash show up there.
 
 ### Thin parts doubled on turns (user test, 2026-11-30): depth-ordered backward search
 
