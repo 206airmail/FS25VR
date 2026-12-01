@@ -4339,9 +4339,9 @@ void LogStats()
                 const double px = (double)ws.px;
                 Log("  spacewarp search (every 256th display pixel, %llu sampled): moved %.1f%%, holes filled from the "
                     "background %.2f%% (of them %.2f%% not filled: a moving part kept its own pixel), nearest-depth pick differs from the plain fixed "
-                    "point %.2f%%",
+                    "point %.2f%%, warp reduced (motion spread within a surface) %.2f%%",
                     (unsigned long long)ws.px, 100.0 * ws.moving / px, 100.0 * ws.holes / px, 100.0 * ws.kept / px,
-                    100.0 * ws.picks / px);
+                    100.0 * ws.picks / px, 100.0 * ws.reduced / px);
             }
             S.swPairs = S.swPairsNo = S.swFrames = S.swRewarps = S.swPlainOnly = S.swCannot = S.swDtN = 0;
             S.swDtSum = S.swDispSum = 0;

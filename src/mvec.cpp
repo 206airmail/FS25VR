@@ -365,6 +365,8 @@ void Record(int plane, const Tag& tag, void* cmdPtr)
                 d.SampleDesc.Count, (unsigned)d.Flags);
         return;
     }
+    // (held to the end of Record: covers the g_retired pushes below, which ReleaseRetired clears on
+    // another thread)
     std::lock_guard<std::mutex> lock(g_mtx);
     // guards: never a transition of one of our own copies as if it were the engine's; the engine's
     // resource and state as tagged (a change is logged: the barriers below use the tag's state)

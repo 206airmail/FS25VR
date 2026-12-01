@@ -35,6 +35,8 @@ Known limits:
   correction), a lasting reason at once.
 - A thin fast part (a reel's tines) may lag slightly behind its place: a hole is never filled from
   far behind the part, it keeps the part as rendered (see "White boxes" and "Thin parts" below).
+  Where the motion within one surface parts strongly (a tine against the reel tube), the warp is
+  reduced toward the plain image (see "Blocky edges on moving parts").
 - The trailing edge of a part moving over a far background is stretched by its disocclusion width.
 - The game's Volumetric Fog Quality 'High' corrupts the left eye with or without spacewarp (#57).
 
@@ -353,10 +355,12 @@ the gather as such):
   that lies far behind uv's own surface (see "White boxes at a fast reel's tines": uv keeps its own
   pixel). No solution on one surface: the last candidate (the plain fixed point).
 - The field is read at the nearest texel, so the displacement steps at field texel edges (sub-pixel
-  at the usual turn rates; bilinear within a layer would be the next refinement).
+  at the usual turn rates; bilinear within a layer would be the next refinement: done, see "Blocky
+  edges on moving parts" below).
 - spacewarpDebug=1 adds blue where a hole was filled (magenta: a hole that kept its own pixel).
 - 10 s line `  spacewarp search (every 256th display pixel, N sampled): moved X%, holes filled from the
-  background Y%, nearest-depth pick differs from the plain fixed point Z%` (counters in the warp
+  background Y%, nearest-depth pick differs from the plain fixed point Z%` (since the "Blocky edges"
+  revision also `, warp reduced (motion spread within a surface) R%`) (counters in the warp
   pass, read back with the compositor's GPU timer). Z > 0 while turning is the new path changing
   pixels the old one got wrong; holes should be a small share, near thin parts only.
 - The turn line reads `turn correction: off for warped frames (N headset frames)` when pairs were
@@ -399,3 +403,55 @@ not reliably visible to the search, and a wrong guess is a hole; holding never s
 there. spacewarpDebug=1 shows these pixels in magenta; the search line reports them as "(of them X% not
 filled: a moving part kept its own pixel)"; near 100% of the holes while driving past things would
 mean the rule is too general. The counter buffer is now 8 uints (5 in use).
+
+### Blocky edges on moving parts (user VR View shot of 3d083ab, 2026-11-30): depth-aware field reads, reduced warp where the motion parts
+
+Symptom: on warped frames the edges of moving parts (a combine reel's spider arms, the tines near the
+hub, the header frame) were stair-stepped and blocky, some tines broken into fragments; plain frames
+were clean. Causes: (1) the warp read the field at the nearest texel, and the field is at render
+resolution (2032x1696) while the eyes are 3048x2544, so the displacement stepped in blocks of ~1.5
+display pixels per field texel times f; (2) the vectors are linear, and where neighbouring texels of
+one surface move differently (a tine and the tube behind it within 3% depth, the 3x3 dilation
+mixing them; the reel's motion is also a rotation the vectors only approximate) the warp folds or tears the image at texel scale.
+
+Fix (`field`, `FieldAt` and `warp` in src/warp.cpp):
+- Depth-aware bilinear field read: of the four field texels around uv, those within 3% of the nearest
+  texel's 1/distance (its layer) are blended with bilinear weights; the others are left out. Within a
+  surface the displacement is smooth; across a depth edge the nearest texel's layer keeps its own
+  motion as before (thin parts are not blended with the background, so the doubled-thin-part fix
+  holds). z stays the nearest texel's 1/distance, so the search's layer test, the hole test and the
+  70% "kept" rule for reel cut-outs are the same rules (the candidates move a little, since xy is now
+  blended, so the hole and kept shares can shift slightly). Four loads per candidate instead of one.
+- Motion spread (field pass, the field's w, unused before): the largest difference, in field texels
+  per game frame and per texel of distance (a gradient), between the chosen (3x3-nearest) texel's raw
+  vector and those of the 3x3 texels within 3% of its 1/distance (sky, invalid and absurd vectors left
+  out; at most 64). The warp blends it like xy, so it is
+  continuous within a surface. `g = f x max(spread at uv, spread at the chosen source)` is how far
+  neighbouring texels' displacements part at this extrapolation, per texel. From g = 0.75 the
+  displacement is scaled down toward the plain image (`src = uv + (src - uv) x keep`, `keep = 1 -
+  smoothstep(0.75, 2, g)`); from 2 on (neighbours cross over: a fold) uv shows its own pixel: a slightly lagging part instead
+  of fragments. In a filled hole with a high spread the part may smear a little into its own
+  disocclusion instead of showing the background.
+- What raises the spread (expected, not yet measured): motion discontinuities within one 3% layer,
+  such as a tine against the reel tube behind it or the reel's arms against the static header frame.
+  A rigid rotation alone has a gradient of omega per game frame (~0.14 at 1 rev/s and 45 fps), a
+  turn or a plain translation far less. The ground's flow gradient looking sideways is about
+  (metres moved per game frame) / (camera height) per row: ~0.1 for a tractor at 30 km/h (cab ~3 m up) and
+  30 fps, ~0.5 for a fast car at 30 fps, which would be reduced at f > 1.5 (held pairs, low fps):
+  the case to watch.
+- spacewarpDebug=1 shows the reduced pixels in cyan (brighter: closer to the plain image), over the
+  field colours; magenta (kept) and blue (hole) as before.
+- The 10 s search line ends with `warp reduced (motion spread within a surface) X%` (sampled pixels
+  with keep < 0.99; counter 6 of the 8). The "nearest-depth pick differs" share compares the search's
+  choice before the reduction. Expected: ~0 while driving or turning with nothing animated in view,
+  a small share with a running reel in view, cyan only on the reel and header in the debug view. A
+  large share, or cyan on the ground or the world in a turn, would mean the 0.75 threshold is too low.
+
+Cost: the warp's field fetches go from 5 to 20 loads per display pixel (cache-local; the debug view
+adds 4), the field pass from 9 to 18 loads per render pixel once per pair. The previous warp
+measured ~0.23 ms per headset frame for both eyes; check the `warp ... ms` figure in the
+`spacewarp:` line.
+
+Issue #62 (g_retired pushed without g_mtx in mvec.cpp `Record`): not a race; the `lock_guard` taken
+before the guards in `Record` is held to the end of the function and covers those pushes. A comment
+there now says so.

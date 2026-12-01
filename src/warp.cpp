@@ -48,7 +48,7 @@ Texture2D<float4> t1 : register(t1);  // field pass: depth; warp: the field
 SamplerState lin : register(s0);
 // warp: search counters of every 16th pixel in x and y (cumulative, uint wrap; read back with the
 // compositor's GPU timer): sampled, moving, holes (filled from the background), nearest-depth picks
-// that differ from the plain fixed point
+// that differ from the plain fixed point, holes that kept their own pixel, warp reduced (motion spread)
 RWByteAddressBuffer cnt : register(u1);
 
 struct V { float4 pos : SV_Position; };
@@ -77,7 +77,11 @@ float2 HeadFlow(float2 uv, float iz, out bool ok)
 
 // Field pass: forward motion per game frame relative to the head (uv), of the nearest surface in
 // the 3x3 neighbourhood (edges move with the object in front), and that surface's 1/distance (z:
-// larger = nearer; the warp orders candidates by it).
+// larger = nearer; the warp orders candidates by it). w: the motion spread within that surface: the
+// largest difference (field texels per game frame) between the chosen texel's vector and those of
+// the 3x3 texels within 3% of its 1/distance, per texel of distance (a tine against the tube behind it, a part moving
+// against a static one at about one depth: where the linear vectors fold or tear the warped image).
+// From the raw vectors: the head's part differs little between neighbours.
 float4 field(V i) : SV_Target
 {
     float2 uv = i.pos.xy / mvRect.zw;  // (drawn over the extent's size from the field's origin)
@@ -86,12 +90,17 @@ float4 field(V i) : SV_Target
     int2 c = int2(mvRect.xy + uv * mvRect.zw);
     float best = -1;
     int2 bt = clamp(c, lo, hi);
+    float tz[9];   // the taps' 1/distance
+    bool tsky[9];  // the taps on the sky / cleared depth
     [unroll] for (int dy = -1; dy <= 1; dy++) {
         [unroll] for (int dx = -1; dx <= 1; dx++) {
             int2 t = clamp(c + int2(dx, dy), lo, hi);
             float2 tuv = (float2(t) + 0.5 - mvRect.xy) / mvRect.zw;
             int2 dt = clamp(int2(dRect.xy + tuv * dRect.zw), dlo, dhi);
-            float iz = invZ0 + t1.Load(int3(dt, 0)).r * (invZ1 - invZ0);  // larger: nearer (either depth direction)
+            float raw = t1.Load(int3(dt, 0)).r;
+            float iz = invZ0 + raw * (invZ1 - invZ0);  // larger: nearer (either depth direction)
+            tz[(dy + 1) * 3 + dx + 1] = iz;
+            tsky[(dy + 1) * 3 + dx + 1] = raw == farRaw;
             if (iz > best) { best = iz; bt = t; }
         }
     }
@@ -111,24 +120,73 @@ float4 field(V i) : SV_Target
         if (any(!isfinite(raw)) || (invalid != 0 && raw.x == invalid)) return float4(0, 0, iz, 0);
         m = raw * mvScale;
     }
+    float sp = 0;  // the motion spread within the surface (field texels per game frame; 0 on the sky)
+    if (!(camOk != 0 && t1.Load(int3(bdt, 0)).r == farRaw)) {
+        [unroll] for (int ny = -1; ny <= 1; ny++) {
+            [unroll] for (int nx = -1; nx <= 1; nx++) {
+                const int n = (ny + 1) * 3 + nx + 1;
+                if (tsky[n] || abs(tz[n] - iz) > 0.03 * iz) continue;
+                const int2 tn = clamp(c + int2(nx, ny), lo, hi);
+                float2 rn = t0.Load(int3(tn, 0)).xy;
+                if (any(!isfinite(rn)) || (invalid != 0 && rn.x == invalid) || any(abs(rn * mvScale) > 0.5)) continue;
+                // per texel of distance from the chosen texel (a smooth gradient reads the same from
+                // any tap; the 3x3 is centred on c, not on bt)
+                const float dist = length(float2(tn - bt));
+                if (dist < 0.5) continue;
+                float2 dm = (rn * mvScale - m) * mvRect.zw;
+                if (all(isfinite(dm))) sp = max(sp, min(length(dm) / dist, 64));
+            }
+        }
+    }
     if (any(!isfinite(m)) || any(abs(m) > 0.5)) return float4(0, 0, iz, 0);  // absurd (a cut, a broken frame): no motion
     bool ok;
     float2 v = HeadFlow(buv, iz, ok) - m;  // previous -> current, minus what the head did
     if (!ok || any(!isfinite(v))) return float4(0, 0, iz, 0);
     float l = length(v);
     if (l > maxShift) v *= maxShift / l;
-    return float4(v, iz, 0);
+    return float4(v, iz, sp);
 }
 
 // Warp: the eye image at the headset frame's time, f game frames after it was rendered for.
-// The field at the nearest texel (no blending of a thin part's motion with the background's):
-// xy = motion per game frame (uv), z = 1/distance (larger = nearer).
-float3 FieldAt(float2 uv)
+float4 FieldTexel(int2 t)
+{
+    float4 v = t1.Load(int3(t, 0));
+    return all(isfinite(v)) ? v : float4(0, 0, 0, 0);
+}
+
+// The field at uv, depth-aware bilinear: of the four texels around uv only those within 3% of the
+// nearest texel's 1/distance (its layer) are blended, so within a surface the displacement is smooth
+// (the field is at render resolution, the eyes ~1.5x larger: a nearest fetch stepped in blocks) and
+// across a depth edge a thin part keeps its own motion, as with the nearest fetch.
+// xy = motion per game frame (uv), z = the nearest texel's 1/distance (larger = nearer; the search's
+// layers), w = the field pass's motion spread within the surface, blended the same way (continuous
+// within a layer, so the warp's reduction by it makes no steps of its own).
+float4 FieldAt(float2 uv)
 {
     // (the field covers fieldUse of its texture: the extent in use; fieldHalf = half a texel)
-    float2 t = min(saturate(uv) * fieldUse, fieldUse - fieldHalf);
-    float3 v = t1.Load(int3(int2(t * (0.5 / fieldHalf)), 0)).xyz;
-    return all(isfinite(v)) ? v : float3(0, 0, 0);
+    const float2 ext = fieldUse / (2 * fieldHalf);
+    const int2 hi = max(int2(ext + 0.5) - 1, 0);
+    const float2 tc = saturate(uv) * ext - 0.5;  // texel centres at integers
+    const float2 b = floor(tc);
+    const float2 w = tc - b;
+    float4 s[4];
+    [unroll] for (int j = 0; j < 4; j++) s[j] = FieldTexel(clamp(int2(b) + int2(j & 1, j >> 1), 0, hi));
+    // the nearest texel is the corner with the larger weight on each axis (selects, not an index:
+    // keeps s in registers)
+    const float4 r0 = w.x >= 0.5 ? s[1] : s[0];
+    const float4 r1 = w.x >= 0.5 ? s[3] : s[2];
+    const float4 r = w.y >= 0.5 ? r1 : r0;
+    float3 acc = 0;
+    float wsum = 0;
+    [unroll] for (int k = 0; k < 4; k++) {
+        float wt = ((k & 1) ? w.x : 1 - w.x) * ((k >> 1) ? w.y : 1 - w.y);
+        if (abs(s[k].z - r.z) <= 0.03 * r.z) {
+            acc += wt * s[k].xyw;
+            wsum += wt;
+        }
+    }
+    const float3 a = wsum > 1e-6 ? acc / wsum : r.xyw;
+    return float4(a.xy, r.z, a.z);
 }
 
 // Backward search: the source point p with p + f * field(p) = uv. Candidates are the fixed-point
@@ -148,9 +206,10 @@ float4 warp(V i) : SV_Target
     float2 p = uv;
     float2 hit = uv, back = uv, plain = uv, last = uv;
     float hitZ = -1, backZ = 1e30, frontZ = -1, uvZ = 0;
+    float hitSp = 0, backSp = 0, lastSp = 0, uvSp = 0;  // the motion spread (FieldAt's w) there
     bool found = false;
     [unroll] for (int k = 0; k < 5; k++) {
-        float3 s = FieldAt(p);
+        float4 s = FieldAt(p);
         float2 d = f * s.xy;
         float l = length(d);
         if (l > maxShift) d *= maxShift / l;
@@ -158,11 +217,12 @@ float4 warp(V i) : SV_Target
         // displacement (smooth fields converge to well under that in a few steps)
         float2 e = (p + d - uv) * ext;
         float tol = 0.75 + 0.15 * length(d * ext);
-        if (dot(e, e) <= tol * tol && (!found || s.z > hitZ * 0.95)) { hitZ = s.z; hit = p; found = true; }
-        if (s.z < backZ) { backZ = s.z; back = p; }
+        if (dot(e, e) <= tol * tol && (!found || s.z > hitZ * 0.95)) { hitZ = s.z; hit = p; hitSp = s.w; found = true; }
+        if (s.z < backZ) { backZ = s.z; back = p; backSp = s.w; }
         frontZ = max(frontZ, s.z);
-        if (k == 0) uvZ = s.z;
+        if (k == 0) { uvZ = s.z; uvSp = s.w; }
         last = p;
+        lastSp = s.w;
         if (k == 3) plain = p;  // what three plain fixed-point steps fetched
         p = uv - d;
     }
@@ -176,15 +236,28 @@ float4 warp(V i) : SV_Target
     // candidate is uv itself, so nothing changes there.
     const bool kept = hole && backZ < uvZ * 0.7;
     if (kept) src = uv;
+    // Where the motion within one surface disagrees strongly between neighbouring texels (a tine and
+    // the tube behind it at about one depth, a reel's arms against the static header frame; a rigid
+    // rotation alone parts neighbours by only ~omega per game frame), the linear vectors fold or tear
+    // the warped image into fragments: the displacement there is reduced toward the plain image (a
+    // slightly lagging part, not broken pieces; in a filled hole the part may smear into it). g: how
+    // far neighbouring texels' displacements part at this f (field texels), at uv and at the chosen
+    // source, per texel; from 0.75 on the warp is reduced, from 2 on (neighbours cross: a fold) uv
+    // shows its own pixel.
+    const float g = f * max(uvSp, found ? hitSp : hole ? backSp : lastSp);
+    const float keep = 1 - smoothstep(0.75, 2.0, g);
+    const float2 picked = src;  // (the search's choice, for the picks counter)
+    src = uv + (src - uv) * keep;
     float2 disp = (uv - src) * ext;
     if (all((uint2(i.pos.xy) & 15) == 0)) {
         cnt.InterlockedAdd(0, 1);
         if (dot(disp, disp) >= 1) cnt.InterlockedAdd(4, 1);
+        if (keep < 0.99) cnt.InterlockedAdd(20, 1);
         if (hole) {
             cnt.InterlockedAdd(8, 1);
             if (kept) cnt.InterlockedAdd(16, 1);
         } else {
-            float2 dp = (src - plain) * ext;
+            float2 dp = (picked - plain) * ext;
             if (dot(dp, dp) > 1) cnt.InterlockedAdd(12, 1);
         }
     }
@@ -192,11 +265,13 @@ float4 warp(V i) : SV_Target
         // the field itself: red = horizontal, green = vertical motion per game frame (full at 1/50 of
         // the image), blue = a hole filled from the background, over a dim grey copy of the image;
         // black = no motion relative to the head; magenta = a hole that kept its own source (the
-        // farthest candidate was far behind uv's surface: a moving part over a far background)
+        // farthest candidate was far behind uv's surface: a moving part over a far background); cyan =
+        // warp reduced for the motion spread within a surface (brighter: closer to the plain image)
         float2 v = FieldAt(uv).xy;
-        float g = 0.2 * dot(t0.SampleLevel(lin, uv, 0).rgb, float3(0.3, 0.6, 0.1));
+        float lum = 0.2 * dot(t0.SampleLevel(lin, uv, 0).rgb, float3(0.3, 0.6, 0.1));
         if (kept) return float4(1, 0, 1, 1);
-        return float4(g + saturate(abs(v.x) * 50), g + saturate(abs(v.y) * 50), g + (hole ? 0.6 : 0), 1);
+        if (keep < 0.99) return float4(0, 1 - 0.5 * keep, 1 - 0.5 * keep, 1);
+        return float4(lum + saturate(abs(v.x) * 50), lum + saturate(abs(v.y) * 50), lum + (hole ? 0.6 : 0), 1);
     }
     return float4(t0.SampleLevel(lin, saturate(src), 0).rgb, 1);
 }
@@ -209,14 +284,14 @@ constexpr UINT kConsts = 60;      // the cbuffer, in DWORDs (root constants: 64 
 constexpr UINT kSrvSlots = 64;    // per heap, two per pass (a few lists in flight use at most ~24)
 constexpr int kSets = warp::kSets;
 constexpr UINT kTimerSlots = 8;
-constexpr UINT kCnt = 8;              // the warp's search counters (uint; 5 in use)
+constexpr UINT kCnt = 8;              // the warp's search counters (uint; 6 in use)
 constexpr UINT kCntBytes = 4 * kCnt;
 constexpr size_t kMaxRetired = 12;
 // largest displacement (uv): per game frame in the field (an absurd vector is cut down, not
 // extrapolated), in all in the warp (a held pair is never pulled a large part of the view across)
 constexpr float kMaxField = 0.08f;
 constexpr float kMaxWarp = 0.06f;
-constexpr DXGI_FORMAT kFieldFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;  // motion (uv), 1/distance, unused
+constexpr DXGI_FORMAT kFieldFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;  // motion (uv), 1/distance, motion spread
 
 struct Timer {
     ID3D12QueryHeap* heap = nullptr;
@@ -765,6 +840,7 @@ Stats TakeStats()
             s.holes = t.cntNow[2] - t.cntBase[2];
             s.picks = t.cntNow[3] - t.cntBase[3];
             s.kept = t.cntNow[4] - t.cntBase[4];
+            s.reduced = t.cntNow[5] - t.cntBase[5];
             memcpy(t.cntBase, t.cntNow, kCntBytes);
         }
     }
