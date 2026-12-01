@@ -21,6 +21,7 @@
 #include "display.h"
 #include "hooks.h"
 #include "log.h"
+#include "mvec.h"
 
 #include <windows.h>
 #include <atomic>
@@ -102,6 +103,7 @@ int W_slEvaluateFeature(uint32_t feature, const void* frame, const void** inputs
 {
     // the scene depth for the headset runtime is copied before DLSS runs (in the state its tag gives)
     if (feature == kFeatureDLSS) depth::OnEvaluate(t_plane, inputs, n, cmd);
+    if (feature == kFeatureDLSS) mvec::OnEvaluate(t_plane, inputs, n, cmd);  // spacewarp=1 only
     int r = o_slEvaluateFeature(feature, frame, inputs, n, cmd);
     // the engine passes its viewport as an input; the value is ours while our dispatch runs
     if (feature == kFeatureDLSS) Record(kEval, t_viewport >= 0 ? (uint32_t)t_viewport : 2, r);
@@ -111,6 +113,7 @@ int W_slEvaluateFeature(uint32_t feature, const void* frame, const void** inputs
 int W_slSetConstants(const void* values, const void* frame, const void* viewport)
 {
     depth::OnConstants(t_plane, values);
+    mvec::OnConstants(t_plane, values);
     int r = o_slSetConstants(values, frame, viewport);
     Record(kConst, HandleValue(viewport), r);
     return r;
@@ -119,6 +122,7 @@ int W_slSetConstants(const void* values, const void* frame, const void* viewport
 int W_slSetTagForFrame(const void* frame, const void* viewport, const void* tags, uint32_t n, void* cmd)
 {
     depth::OnTags(t_plane, tags, n, cmd);
+    mvec::OnTags(t_plane, tags, n, cmd);
     int r = o_slSetTagForFrame(frame, viewport, tags, n, cmd);
     Record(kTag, HandleValue(viewport), r);
     return r;
@@ -298,6 +302,7 @@ uintptr_t Hook_Dispatch(BYTE* mgr, void* cmd, BYTE* chain, void* color, uintptr_
     uintptr_t r = o_Dispatch(mgr, cmd, chain, color, a5, a6, a7, a8, a9, a10, a11);
     t_viewport = -1;
     depth::OnDispatchEnd(t_plane);
+    mvec::OnDispatchEnd(t_plane);
     t_plane = -1;
     *viewport = saved;
     return r;

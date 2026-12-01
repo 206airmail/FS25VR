@@ -1,0 +1,182 @@
+# App spacewarp (issue #17 phase 2)
+
+Status: phase 1 (capture and validation) is in the code behind the fs25vr.ini expert key
+`spacewarp=1` (src/mvec.cpp). Nothing below the "Phase 2" heading is built yet.
+
+## The problem
+
+With `turnReprojection=2` every eye image is submitted with its render pose turned by the vehicle's
+heading change since it was rendered (src/xr.cpp `TurnCorrectedPose`, `PredictYaw`). That is exact
+for the world outside, but the runtime turns the whole image, so the cab interior, which moves with
+the camera, is turned too: near cab parts (the railing outside the window) ghost ahead of and behind
+their real place in hard turns, and SteamVR Motion Smoothing, which warps between our submissions,
+makes it worse. A yaw per image cannot tell cab pixels from world pixels. Per-pixel motion can: the
+game already computes it for DLSS.
+
+## Phase 1: what is captured (src/mvec.cpp)
+
+- The motion vectors the engine tags for DLSS (Streamline `slSetTagForFrame`, buffer type
+  `kBufferTypeMotionVectors` = 1), per display plane (plane = eye with `displayPlanes=4`), read like
+  the depth tag in src/depth.cpp (same Streamline type GUIDs, same lifecycle handling: copied at the
+  tag when valid only then, else at the evaluate) and copied into our own texture in the engine's
+  command list. Only with DLSS / DLAA through the two-plane DLSS hook.
+- `slSetConstants` (`sl::Constants`): `mvecScale` (+360), `jitterOffset` (+352), `clipToPrevClip`
+  (+224), `motionVectorsInvalidValue` (+440) and the Booleans `cameraMotionIncluded` (+445),
+  `motionVectors3D` (+446), `reset` (+447), `orthographicProjection` (+448), `motionVectorsDilated`
+  (+449), `motionVectorsJittered` (+450). The offsets come from the Streamline SDK header layout
+  (`sl_consts.h`); the ones up to +444 are confirmed by the depth code's sane readings, the Booleans
+  are checked to hold 0..2 ("layout suspect" in the log otherwise).
+- Every 10 s per plane, 9 rows of the copy are read back (CopyTextureRegion into a readback buffer,
+  read 1 s later) and summarized in one `mvec: plane N copy K:` log line: mean / max |mv| in pixels
+  (raw value x mvecScale x extent), centre third vs outer border, the mean signed vector, the share
+  under 0.5 px, and the motion `clipToPrevClip` alone predicts for the far centre of the image
+  (computed in both matrix conventions; the one that matches the measured centre tells which is
+  right).
+
+What the user run must show (see the test in the hand-off):
+1. Format and size: the `mvec: plane N: copying` line (expected R16G16_FLOAT = format 34, the
+   engine's "Converted Motion Vector Target", sized to the max render size, tag extent = render size).
+2. Units: `mvecScale` near 1/width, 1/height means the vectors are in pixels; near 1, 1 means they are
+   already normalized.
+3. Standing still, head still: mean |mv| well under 1 px on both planes. If instead the mean signed
+   x of the two planes has opposite signs, largest where near geometry (the cab) is in view and ~0 on
+   far world pixels, the engine's previous-frame camera is the OTHER eye's (one camera history for
+   two planes): the vectors then carry stereo disparity and must be corrected with our two eye poses
+   before use. This is the biggest unknown.
+4. Turning in a vehicle with the head still: the edge / world mean grows with the turn rate, the
+   share under 0.5 px stays roughly the share of cab in view, `cameraMotionIncluded` = 1, and the
+   predicted far-centre motion matches the measured centre mean in sign (direction current ->
+   previous: turning right moves the previous position of a far point to the right of the current
+   one, i.e. a positive x).
+
+## Phase 2 design
+
+### Principle
+
+Extrapolate each finished eye image, per pixel, from the time it was rendered for to the display time
+of the headset frame being submitted, using the game's motion vectors with the head's own motion
+taken out, and submit it with its plain render pose. The runtime then corrects only head motion
+(which it measures better than we can), the cab stays put (its pixels have no motion relative to the
+head), and the world moves with the vehicle. Spacewarp replaces `turnReprojection=2`: with it on,
+`TurnCorrectedPose` returns the plain eye pose (no yaw faking), otherwise the turn is applied twice.
+
+### 1. Removing the head motion
+
+The engine's vectors (with `cameraMotionIncluded` = 1) hold everything that moved between the
+plane's previous and current camera: vehicle motion, head motion, animated objects. The runtime
+already reprojects head motion from the submitted pose, so the head part must come out:
+
+    mv_rel(p) = mv(p) - mv_head(p)
+
+`mv_head` is the flow a static scene (static relative to the tracking space, i.e. the cab) would
+have from the head moving alone: reconstruct the pixel's view-space position from our depth copy and
+the plane's projection (`cameraViewToClip`, already read by depth.cpp), move it by the relative eye
+pose prev->cur in LOCAL space (both poses are known: `FrameRecord::eyePose[2]` of this and the
+previous render of the same plane, src/xr.cpp ~78; with displayPlanes=4 that is the previous game
+frame), project with the same projection, subtract. Cheap (one depth
+fetch, a 4x4 and a divide per pixel) and exact for rotation and translation. What is left is motion
+relative to the cab: ~0 on cab pixels, the vehicle's motion on world pixels, plus animated objects.
+If the run shows the engine using the other eye's camera as the previous one (point 3 above), the
+same formula with the OTHER eye's previous pose removes that too.
+
+Velocity: `v = -mv_rel / dt_game` (pixels per second, current->previous inverted), `dt_game` = the
+time between the two game frames' predicted display times (frame lock: `FrameRecord::target`
+slots x the headset period; free-running: their own predicted times), not a constant.
+
+### 2. The warp (forward extrapolation)
+
+Displacement at the headset frame: `d(p) = v(p) * dt`, `dt = displayTime(headset frame) -
+displayTime(the frame was rendered for)`, clamped to ~0..60 ms (beyond that a hitch is better shown
+as a hitch). Forward extrapolation is a scatter problem (each source pixel goes somewhere);
+a plain gather of `v` at the destination smears edges. Proposed, all at render resolution for the
+field and display resolution only for the final fetch:
+
+1. Splat (compute, render res, one thread per source pixel): target `q = p + d(p)`; write
+   `InterlockedMax(packed(depth(p), p))` into a uint64 buffer at `q` (with depthInverted = 1, which
+   the game uses, the larger depth is nearer, so the nearest source wins: depth orders occlusion;
+   standard Z would use InterlockedMin). A uint32 cannot hold depth plus a 22-bit pixel index, so
+   this needs 64-bit typed UAV atomics (SM 6.6, check device support) or two passes (depth max,
+   then the index of the sample matching it). Optionally 2x2 splat to avoid cracks.
+2. Fill (compute, render res): empty targets are disocclusions (the world revealed behind the
+   railing on its trailing side). Fill from the neighbour (small search, e.g. 8 taps in a ring) with
+   the FARTHEST depth (background), not the nearest, so the railing is not stretched into the hole.
+   Result: a backward offset field `src(q) - q`.
+3. Resolve (pixel shader, display res, one full-screen pass per eye): sample the eye image (the DLSS
+   output in the staging texture) at `q + offset(q * renderScale) / renderScale`, bilinear. This pass
+   replaces the plain staging -> swapchain `CopyResource` for the eye chains.
+
+Cheaper fallback if the splat is too costly: gather with 2-3 fixed-point iterations
+(`q0 = q - v(q) dt`, `q1 = q - v(q0) dt`, ...) plus a depth-nearest 3x3 dilation of `v`. Fewer passes,
+no atomics, more edge artefacts. Start with the gather to prove the pipeline, then add the splat.
+
+`dt == 0` (the headset frame the image was made for) skips the field passes and is the plain copy.
+
+### 3. Where it runs
+
+On the compositor thread, every headset frame, per eye, in `RecordStagingCopies` (src/xr.cpp ~3194)
+on the compositor's own queue: the eye entries (chains 0, 1) record the warp instead of
+`CopyResource(img, staging)`; the menu quad, HUD and depth chains stay copies. Today a held pair
+(frame lock: one game frame every N headset frames) is copied once and its swapchain images are
+reused; with spacewarp every headset frame needs a fresh warp of the same staging pair with a larger
+`dt`, so the eye copies run every headset frame (the staging pair stays readable: sets are only
+reused after `kSets` game frames). The motion vector and depth copies must therefore live per
+staging set like the eye images (copied at Present next to `CopyDepth`, src/xr.cpp ~2966), so the
+warp of a held pair reads the vectors of that pair, not of the frame the game is drawing.
+
+Swapchain images are handed out as render targets, so the resolve is a full-screen draw into the
+image's RTV (like src/blit.cpp), not a UAV write; the splat/fill buffers are our own UAV textures.
+The pass needs the compositor thread to have a root signature / PSO / descriptor heap of its own
+(today it only records copies).
+
+### 4. Interactions
+
+- turnReprojection: spacewarp=1 overrides turn=2 for the eye layer (plain pose). turn=1/2 stays the
+  fallback whenever the warp has no vectors (non-DLSS upscaler, missing tag, `reset` set, scene cut).
+- Frame lock and resubmits: as above; the warp makes resubmitted headset frames move instead of
+  repeat, which is the point. SteamVR Motion Smoothing engages on frame timing (missed compositor
+  deadlines, GPU time), not on image content, and the warp adds GPU work every headset frame, so it
+  can engage more, not less; it must be off for spacewarp tests (it would warp our warp).
+- DLSS jitter: if `motionVectorsJittered` = 1 the vectors contain the jitter delta (sub-pixel);
+  subtract `jitter(cur) - jitter(prev)` (both from `slSetConstants`). Sub-pixel either way.
+- Dilated vectors (`motionVectorsDilated` = 1): fine for extrapolation (edges take the nearer
+  object's motion); the splat's depth must then be the dilated (nearest) depth too.
+- HUD: separate quad / cylinder layers (hudLayer), untouched. A HUD composited into the eye images
+  has no vectors (zero motion) and stays put: correct.
+- Depth submission (`submitDepth=1`): the submitted depth must match the warped image, else the
+  runtime's positional reprojection pulls the warped pixels back. Warp it with the same offset field
+  (nearest fetch, render res, cheap); first version may simply not submit depth with spacewarp.
+- Menu screen / cutscenes / camera switches: `reset` = 1 or a camera discontinuity (huge mean |mv|)
+  disables the warp for that frame.
+
+### 5. Cost estimate
+
+Render res ~2032x1696 = 3.4 Mpx per eye; display (DLSS output) ~3048x2544 = 7.8 Mpx per eye; at
+90 Hz, both eyes:
+- head-motion removal + velocity: folded into the splat, ~3 fetches per render pixel;
+- splat + fill: ~2 x 3.4 Mpx per eye, atomics: ~0.3-0.5 ms per eye on an RTX 4080-class GPU;
+- resolve: 7.8 Mpx per eye, one bilinear fetch + one field fetch: ~0.15 ms per eye (it replaces a
+  copy of the same size, ~0.05 ms).
+Total ~1-1.5 ms of GPU per headset frame (~10-15% of an 11.1 ms frame), on the compositor's queue,
+competing with the game. The gather fallback is about half. Memory: per staging set and eye one
+R16G16F vector copy (14 MB) and one depth copy (already there), plus two render-res field buffers.
+
+### 6. Open risks
+
+1. Previous-camera semantics per plane (point 3 of the run): if the engine keeps one camera history
+   for two planes, every vector carries the eye separation; fixable with our poses, but it must be
+   known first.
+2. Sky / far pixels and transparent geometry (glass, foliage alpha, particles, wipers, the dashboard
+   screens): no or wrong vectors; the cab glass in particular may carry the world's motion while the
+   cab frame does not.
+3. Disocclusion at the cab window edges is exactly where the user looks; fill quality decides
+   whether the railing looks better than with turn=2.
+4. Non-linear motion (turn rate changing) over dt up to ~30 ms at frame lock 3: small; acceleration
+   could be added from two vector sets.
+5. GPU time on every headset frame; when the game is GPU-bound the warp competes with it. Needs the
+   compositor queue's priority and a measured cost (profile=1).
+6. Only the DLSS / DLAA path has vectors; TAA, FSR, XeSS keep turn=2.
+7. Streamline Constants Booleans after +444 are from the SDK header layout, verified only by
+   plausibility in the log.
+8. Phase 1 reads its diagnostic readback 1 s after recording it, without a fence (torn stats at
+   worst). Phase 2's per-staging-set copies must be ordered by fences (the game fence the eye
+   staging already uses), never by time.

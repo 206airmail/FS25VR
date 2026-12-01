@@ -32,6 +32,7 @@ add_library(dinput8 SHARED
     src/profile.cpp
     src/foveation.cpp
     src/depth.cpp
+    src/mvec.cpp
     src/dinput8.def
 )
 

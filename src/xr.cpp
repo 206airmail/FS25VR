@@ -12,6 +12,7 @@
 #include "config.h"
 #include "controllers.h"
 #include "depth.h"
+#include "mvec.h"
 #include "display.h"
 #include "foveation.h"
 #include "log.h"
@@ -1046,6 +1047,7 @@ void DestroySession()
     S.depthFailFormat = DXGI_FORMAT_UNKNOWN;
     depth::SetWanted(false);
     depth::ReleaseRetired();  // (DestroySwapchains waited for the GPU)
+    mvec::ReleaseRetired();
     S.running = false;
     S.frameBegun = false;
     S.tick = -1;  // the frame lock's headset clock restarts with the next session
