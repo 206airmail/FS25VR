@@ -8,16 +8,17 @@
 // taken out, and is submitted with its plain render pose: the runtime corrects head motion only, the
 // cab (no motion relative to the head) stays put and the world moves with the vehicle.
 //
-// Two passes (this first version is the "gather" warp of the doc):
 // 1. Field (game thread, game queue, at Present, once per pair and eye, render resolution): from the
-//    plane's motion vectors and depth (mvec.h, depth.h captures), the forward motion per game frame
-//    relative to the head, in image uv, of the nearest surface in each 3x3 neighbourhood (dilated),
-//    into a texture of the pair's staging set (so a held pair is warped with its own field).
-// 2. Warp (compositor thread, its queue, every headset frame, display resolution): a full-screen
-//    draw into the swapchain image that fetches the staging image at the source point p with
-//    p + f * field(p) = uv (f = time since the render / game frame interval), searched by fixed-point
-//    steps; of the candidates that land on uv the nearest surface wins, and where none does (a
-//    disocclusion) the farthest candidate's pixel fills it.
+//    plane's motion vectors and depth (mvec.h, depth.h captures), each texel's forward motion per
+//    game frame relative to the head, in image uv, and its 1/distance, into a texture of the pair's
+//    staging set (so a held pair is warped with its own field).
+// 2. Warp (compositor thread, its queue, every headset frame):
+//    a) splat (compute, render resolution): every field texel is scattered to where it is f game
+//       frames later (f = time since the render / game frame interval), the nearest one wins; texels
+//       nothing lands on (disocclusions) get a source texel of the background beside them.
+//    b) resolve (a full-screen draw into the swapchain image, display resolution): the surfaces the
+//       splat has around the pixel are sampled from the staging image at their refined source point,
+//       nearest first, blended by how far that point belongs to them; the rest is the background.
 // All calls are made under the bridge's state lock (xr.cpp), which serializes the two threads.
 namespace warp {
 
@@ -77,12 +78,10 @@ void TimerSubmitted(Queue q, int slot, ID3D12Fence* fence, uint64_t value);
 struct Stats {
     double fieldMs = 0, warpMs = 0;
     uint64_t fields = 0, warps = 0;
-    // the warp's backward search, over every 256th display pixel (16 x 16) of the warped eyes: sampled,
-    // moved by a field texel or more, holes (no source lands there: filled from the background side),
-    // nearest-depth picks (the chosen source differs from what three plain fixed-point steps fetch),
-    // holes that kept their own source (the farthest candidate far behind uv's surface: a moving part),
-    // pixels whose warp was reduced toward the plain image (motion spread within a surface)
-    uint64_t px = 0, moving = 0, holes = 0, picks = 0, kept = 0, reduced = 0;
+    // the warp, over every 256th display pixel (16 x 16) of the warped eyes: sampled, moved by a field
+    // texel or more, holes (nothing clean lands there: filled from the background side), edges (a surface
+    // blended with another or with the fill), nothing found (the pixel's own source: should be ~0)
+    uint64_t px = 0, moving = 0, holes = 0, edges = 0, own = 0;
 };
 Stats TakeStats();
 

@@ -1976,7 +1976,7 @@ bool SpacewarpField(int set, const FrameRecord& rec, const mvec::Capture mc[2], 
                 if (!fieldLogged) {
                     fieldLogged = true;
                     // what this list touches: only our copies (rest in COPY_SOURCE, read as PIXEL_SHADER_RESOURCE
-                    // and put back) and our field textures (PIXEL_SHADER_RESOURCE -> RENDER_TARGET -> back);
+                    // and put back) and our field textures (shader read -> RENDER_TARGET -> back);
                     // no engine resource, recorded on our own list after the eye copies at Present
                     Log("spacewarp: field pass (game queue, own list at Present after the eye copies, set %d): plane 0 reads "
                         "vectors %p + depth %p, plane 1 vectors %p + depth %p (our copies: COPY_SOURCE -> PIXEL_SHADER_RESOURCE "
@@ -4349,11 +4349,10 @@ void LogStats()
                 ws.warps ? ws.warpMs / ws.warps : 0.0, g_config.spacewarpDebug == 1 ? "; DEBUG VIEW (spacewarpDebug=1)" : "");
             if (ws.px) {
                 const double px = (double)ws.px;
-                Log("  spacewarp search (every 256th display pixel, %llu sampled): moved %.1f%%, holes filled from the "
-                    "background %.2f%% (of them %.2f%% not filled: a moving part kept its own pixel), nearest-depth pick differs from the plain fixed "
-                    "point %.2f%%, warp reduced (motion spread within a surface) %.2f%%",
-                    (unsigned long long)ws.px, 100.0 * ws.moving / px, 100.0 * ws.holes / px, 100.0 * ws.kept / px,
-                    100.0 * ws.picks / px, 100.0 * ws.reduced / px);
+                Log("  spacewarp splat (every 256th display pixel, %llu sampled): moved %.1f%%, a surface blended at its "
+                    "edge %.2f%%, holes filled from the background %.2f%%, nothing found (the pixel's own source) %.3f%%",
+                    (unsigned long long)ws.px, 100.0 * ws.moving / px, 100.0 * ws.edges / px, 100.0 * ws.holes / px,
+                    100.0 * ws.own / px);
             }
             S.swPairs = S.swPairsNo = S.swFrames = S.swRewarps = S.swPlainOnly = S.swCannot = S.swDtN = 0;
             S.swDtSum = S.swDispSum = 0;

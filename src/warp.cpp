@@ -34,22 +34,24 @@ cbuffer C : register(b0)
     float2 size;     // the target's size (pixels)
     float f;         // warp: extrapolation in game frames
     float debugView; // warp: 1 = show the field instead of the warped image (spacewarpDebug=1)
-    float2 fieldUse;  // warp: the part of the field texture in use (uv)
-    float2 fieldHalf; // warp: half a field texel (uv)
-    float farRaw;     // field pass: the raw depth value of the far plane (sky, cleared depth)
-    float camOk;      // field pass: 1 = c2p0..3 hold clipToPrevClip (row-vector form)
-    float4 c2p0;      // field pass: clipToPrevClip rows (clip' = clip * M)
+    float2 ext;      // warp: the field's extent in use (texels)
+    float2 unused;
+    float farRaw;    // field pass: the raw depth value of the far plane (sky, cleared depth)
+    float camOk;     // field pass: 1 = c2p0..3 hold clipToPrevClip (row-vector form)
+    float4 c2p0;     // field pass: clipToPrevClip rows (clip' = clip * M)
     float4 c2p1;
     float4 c2p2;
     float4 c2p3;
 };
 Texture2D<float4> t0 : register(t0);  // field pass: motion vectors; warp: the eye image
-Texture2D<float4> t1 : register(t1);  // field pass: depth; warp: the field
+Texture2D<float4> t1 : register(t1);  // field pass: depth; splat, fill, warp: the field
+Texture2D<uint> t2 : register(t2);    // warp: the splat
 SamplerState lin : register(s0);
-// warp: search counters of every 16th pixel in x and y (cumulative, uint wrap; read back with the
-// compositor's GPU timer): sampled, moving, holes (filled from the background), nearest-depth picks
-// that differ from the plain fixed point, holes that kept their own pixel, warp reduced (motion spread)
+// warp: counters of every 16th pixel in x and y (cumulative, uint wrap; read back with the compositor's
+// GPU timer): sampled, moving, holes (pixels filled from the background side: nothing clean
+// landed there), edges (a surface blended with another or with the fill), own (nothing lands there and nothing to fill from: the pixel's own source)
 RWByteAddressBuffer cnt : register(u1);
+RWTexture2D<uint> splatRW : register(u2);  // splat, fill: see 'splat'
 
 struct V { float4 pos : SV_Position; };
 
@@ -75,205 +77,324 @@ float2 HeadFlow(float2 uv, float iz, out bool ok)
     return prev - uv;
 }
 
-// Field pass: forward motion per game frame relative to the head (uv), of the nearest surface in
-// the 3x3 neighbourhood (edges move with the object in front), and that surface's 1/distance (z:
-// larger = nearer; the warp orders candidates by it). w: the motion spread within that surface: the
-// largest difference (field texels per game frame) between the chosen texel's vector and those of
-// the 3x3 texels within 3% of its 1/distance, per texel of distance (a tine against the tube behind it, a part moving
-// against a static one at about one depth: where the linear vectors fold or tear the warped image).
-// From the raw vectors: the head's part differs little between neighbours.
+// The motion (uv per game frame, current -> previous) of the vector texel t, as the engine wrote it.
+float2 Raw(int2 t, out bool ok)
+{
+    const float2 mv = t0.Load(int3(t, 0)).xy;
+    const float2 m = mv * mvScale;
+    ok = all(isfinite(mv)) && !(invalid != 0 && mv.x == invalid) && all(abs(m) <= 0.5);  // (absurd: a cut, a broken frame)
+    return m;
+}
+
+// Field pass: forward motion per game frame relative to the head (uv) of each texel and its
+// 1/distance (z: larger = nearer). Not dilated: a splat moves exactly the texels of a part. w: 1 for a
+// rim texel, beside (3x3) a nearer one that moves differently: the image's antialiased edge of that
+// part reaches into it, so its colour must not stay behind when the part moves away. w: 0.5 for an
+// edge texel, beside one far behind it (its own antialiased edge): not to fill holes from.
 float4 field(V i) : SV_Target
 {
     float2 uv = i.pos.xy / mvRect.zw;  // (drawn over the extent's size from the field's origin)
-    int2 lo = int2(mvRect.xy), hi = int2(mvRect.xy + mvRect.zw) - 1;
-    int2 dlo = int2(dRect.xy), dhi = int2(dRect.xy + dRect.zw) - 1;
-    int2 c = int2(mvRect.xy + uv * mvRect.zw);
-    float best = -1;
-    int2 bt = clamp(c, lo, hi);
-    float tz[9];   // the taps' 1/distance
-    bool tsky[9];  // the taps on the sky / cleared depth
-    [unroll] for (int dy = -1; dy <= 1; dy++) {
-        [unroll] for (int dx = -1; dx <= 1; dx++) {
-            int2 t = clamp(c + int2(dx, dy), lo, hi);
-            float2 tuv = (float2(t) + 0.5 - mvRect.xy) / mvRect.zw;
-            int2 dt = clamp(int2(dRect.xy + tuv * dRect.zw), dlo, dhi);
-            float raw = t1.Load(int3(dt, 0)).r;
-            float iz = invZ0 + raw * (invZ1 - invZ0);  // larger: nearer (either depth direction)
-            tz[(dy + 1) * 3 + dx + 1] = iz;
-            tsky[(dy + 1) * 3 + dx + 1] = raw == farRaw;
-            if (iz > best) { best = iz; bt = t; }
-        }
-    }
-    float2 buv = (float2(bt) + 0.5 - mvRect.xy) / mvRect.zw;
-    const float iz = max(best, 0);
-    float2 m;  // current -> previous (uv)
-    int2 bdt = clamp(int2(dRect.xy + buv * dRect.zw), dlo, dhi);
-    if (camOk != 0 && t1.Load(int3(bdt, 0)).r == farRaw) {
+    const int2 lo = int2(mvRect.xy), hi = int2(mvRect.xy + mvRect.zw) - 1;
+    const int2 dlo = int2(dRect.xy), dhi = int2(dRect.xy + dRect.zw) - 1;
+    const int2 t = clamp(int2(mvRect.xy + uv * mvRect.zw), lo, hi);
+    const float raw = t1.Load(int3(clamp(int2(dRect.xy + uv * dRect.zw), dlo, dhi), 0)).r;
+    const float iz = max(invZ0 + raw * (invZ1 - invZ0), 0);  // larger: nearer (either depth direction)
+    const bool sky = camOk != 0 && raw == farRaw;
+    bool mok;
+    float2 m = Raw(t, mok);
+    if (sky) {
         // sky / cleared depth: an infinitely far point moves with the camera's rotation alone; taken
         // from clipToPrevClip, not the vector texture (whatever the engine wrote there for the sky)
-        float4 clip = float4(buv.x * 2 - 1, 1 - buv.y * 2, farRaw, 1);
+        float4 clip = float4(uv.x * 2 - 1, 1 - uv.y * 2, farRaw, 1);
         float4 pc = clip.x * c2p0 + clip.y * c2p1 + clip.z * c2p2 + clip.w * c2p3;
-        if (!(abs(pc.w) > 1e-6)) return float4(0, 0, iz, 0);
-        m = float2(pc.x / pc.w * 0.5 + 0.5, 0.5 - pc.y / pc.w * 0.5) - buv;
-    } else {
-        float2 raw = t0.Load(int3(bt, 0)).xy;
-        if (any(!isfinite(raw)) || (invalid != 0 && raw.x == invalid)) return float4(0, 0, iz, 0);
-        m = raw * mvScale;
+        m = float2(pc.x / pc.w * 0.5 + 0.5, 0.5 - pc.y / pc.w * 0.5) - uv;
+        mok = abs(pc.w) > 1e-6 && all(isfinite(m)) && all(abs(m) <= 0.5);
     }
-    float sp = 0;  // the motion spread within the surface (field texels per game frame; 0 on the sky)
-    if (!(camOk != 0 && t1.Load(int3(bdt, 0)).r == farRaw)) {
-        [unroll] for (int ny = -1; ny <= 1; ny++) {
-            [unroll] for (int nx = -1; nx <= 1; nx++) {
-                const int n = (ny + 1) * 3 + nx + 1;
-                if (tsky[n] || abs(tz[n] - iz) > 0.03 * iz) continue;
-                const int2 tn = clamp(c + int2(nx, ny), lo, hi);
-                float2 rn = t0.Load(int3(tn, 0)).xy;
-                if (any(!isfinite(rn)) || (invalid != 0 && rn.x == invalid) || any(abs(rn * mvScale) > 0.5)) continue;
-                // per texel of distance from the chosen texel (a smooth gradient reads the same from
-                // any tap; the 3x3 is centred on c, not on bt)
-                const float dist = length(float2(tn - bt));
-                if (dist < 0.5) continue;
-                float2 dm = (rn * mvScale - m) * mvRect.zw;
-                if (all(isfinite(dm))) sp = max(sp, min(length(dm) / dist, 64));
-            }
-        }
+    if (!mok) m = 0;
+    float rim = 0, edge = 0;
+    [unroll] for (int k = 0; k < 9; k++) {
+        if (k == 4) continue;
+        const int2 o = int2(k % 3, k / 3) - 1;
+        const float2 ouv = uv + o / mvRect.zw;
+        const float oz = invZ0 + t1.Load(int3(clamp(int2(dRect.xy + ouv * dRect.zw), dlo, dhi), 0)).r * (invZ1 - invZ0);
+        if (oz < iz * 0.9) edge = 0.5;
+        if (oz <= iz * 1.002) continue;
+        bool ook;
+        const float2 dm = (Raw(clamp(t + o, lo, hi), ook) - m) * mvRect.zw;
+        if (ook && dot(dm, dm) > 0.75 * 0.75) rim = 1;
     }
-    if (any(!isfinite(m)) || any(abs(m) > 0.5)) return float4(0, 0, iz, 0);  // absurd (a cut, a broken frame): no motion
+    rim = max(rim, edge);
+    if (!mok) return float4(0, 0, iz, rim);
     bool ok;
-    float2 v = HeadFlow(buv, iz, ok) - m;  // previous -> current, minus what the head did
-    if (!ok || any(!isfinite(v))) return float4(0, 0, iz, 0);
+    float2 v = HeadFlow(uv, iz, ok) - m;  // previous -> current, minus what the head did
+    if (!ok || any(!isfinite(v))) return float4(0, 0, iz, rim);
     float l = length(v);
     if (l > maxShift) v *= maxShift / l;
-    return float4(v, iz, sp);
+    return float4(v, iz, rim);
 }
 
-// Warp: the eye image at the headset frame's time, f game frames after it was rendered for.
-float4 FieldTexel(int2 t)
+// ---- splat and warp: positions are field texels, texel centres at integers
+
+// A field texel: its displacement at f (texels), its 1/distance, and the field's w.
+float4 Field(int2 t)
 {
-    float4 v = t1.Load(int3(t, 0));
-    return all(isfinite(v)) ? v : float4(0, 0, 0, 0);
+    float4 v = t1.Load(int3(clamp(t, 0, int2(ext) - 1), 0));
+    if (!all(isfinite(v))) return 0;
+    float2 d = f * v.xy;
+    float l = length(d);
+    if (l > maxShift) d *= maxShift / l;
+    return float4(d * ext, v.z, v.w);
 }
 
-// The field at uv, depth-aware bilinear: of the four texels around uv only those within 3% of the
-// nearest texel's 1/distance (its layer) are blended, so within a surface the displacement is smooth
-// (the field is at render resolution, the eyes ~1.5x larger: a nearest fetch stepped in blocks) and
-// across a depth edge a thin part keeps its own motion, as with the nearest fetch.
-// xy = motion per game frame (uv), z = the nearest texel's 1/distance (larger = nearer; the search's
-// layers), w = the field pass's motion spread within the surface, blended the same way (continuous
-// within a layer, so the warp's reduction by it makes no steps of its own).
-float4 FieldAt(float2 uv)
+// Whether b moves with a: the same displacement within a texel, or on one surface (1/distance within
+// 3%) within a few (a strong motion gradient: ground close by, a rotation).
+bool Same(float4 a, float4 b)
 {
-    // (the field covers fieldUse of its texture: the extent in use; fieldHalf = half a texel)
-    const float2 ext = fieldUse / (2 * fieldHalf);
-    const int2 hi = max(int2(ext + 0.5) - 1, 0);
-    const float2 tc = saturate(uv) * ext - 0.5;  // texel centres at integers
-    const float2 b = floor(tc);
-    const float2 w = tc - b;
-    float4 s[4];
-    [unroll] for (int j = 0; j < 4; j++) s[j] = FieldTexel(clamp(int2(b) + int2(j & 1, j >> 1), 0, hi));
-    // the nearest texel is the corner with the larger weight on each axis (selects, not an index:
-    // keeps s in registers)
-    const float4 r0 = w.x >= 0.5 ? s[1] : s[0];
-    const float4 r1 = w.x >= 0.5 ? s[3] : s[2];
-    const float4 r = w.y >= 0.5 ? r1 : r0;
-    float3 acc = 0;
-    float wsum = 0;
-    [unroll] for (int k = 0; k < 4; k++) {
-        float wt = ((k & 1) ? w.x : 1 - w.x) * ((k >> 1) ? w.y : 1 - w.y);
-        if (abs(s[k].z - r.z) <= 0.03 * r.z) {
-            acc += wt * s[k].xyw;
-            wsum += wt;
+    float2 d = a.xy - b.xy;
+    float q = dot(d, d);
+    return q < 0.75 * 0.75 || (q < 2 * 2 && abs(a.z - b.z) <= 0.03 * a.z);
+}
+
+// Whether b is a part of a's surface (for filling: what moves alike may still be something else).
+bool Surface(float4 a, float4 b) { return Same(a, b) && abs(a.z - b.z) <= 0.1 * a.z; }
+
+// The splat: per target texel (field resolution) the nearest field texel that lands on it at f.
+// 14 bits nearness (0: nothing landed, a filled hole) | the source texel minus the target, 9 bits each,
+// + 256 (enough for a field ~4250 texels wide at the 0.06 uv limit; a longer offset is dropped).
+// Nearness: log2(1/distance), 0.14% steps over 2^-10..2^6, then 1 for a clean texel, 0 for a rim.
+uint Pack(uint near, int2 off) { return near << 18 | uint(off.x + 256) << 9 | uint(off.y + 256); }
+int2 Off(uint s) { return int2(s >> 9 & 511, s & 511) - 256; }
+bool Solid(uint s) { return (s >> 18 & 1) != 0; }  // a clean texel landed
+bool Fits(int2 off) { return all(off > -256) && all(off < 256); }
+
+[numthreads(8, 8, 1)]
+void clear(uint3 id : SV_DispatchThreadID)
+{
+    splatRW[id.xy] = 0;
+}
+
+// Each field texel goes to the (up to) four texels around its landing point, so a stretched surface
+// (up to 1.8 times) has no cracks; the warp checks the exact coverage.
+[numthreads(8, 8, 1)]
+void splat(uint3 id : SV_DispatchThreadID)
+{
+    const int2 s = id.xy, n = int2(ext);
+    if (any(s >= n)) return;
+    const float4 a = Field(s);
+    const float2 l = s + a.xy;
+    const int2 b = floor(l);
+    const float2 w = l - b;
+    const uint near = 2 + uint(clamp((log2(max(a.z, 1e-6)) + 10) / 16, 0, 1) * 8190) * 2 + (a.w < 1);
+    const int2 lo = int2(w > 0.9), hi = int2(w >= 0.1);
+    [loop] for (int y = lo.y; y <= hi.y; y++) {
+        [loop] for (int x = lo.x; x <= hi.x; x++) {
+            const int2 t = b + int2(x, y), off = s - t;
+            if (all(t >= 0) && all(t < n) && Fits(off)) InterlockedMax(splatRW[t], Pack(near, off));
         }
     }
-    const float3 a = wsum > 1e-6 ? acc / wsum : r.xyw;
-    return float4(a.xy, r.z, a.z);
 }
 
-// Backward search: the source point p with p + f * field(p) = uv. Candidates are the fixed-point
-// steps p_k+1 = uv - f * field(p_k) from p_0 = uv. A candidate is a solution when it lands within
-// about a field texel of uv. Depth decides only between layers clearly apart (1/distance more than
-// 5% apart): a nearer layer's solution wins (a thin railing in front of the moving world keeps its
-// place); within one layer the later, better converged solution wins. No solution: if the
-// candidates span two layers, a disocclusion (the world revealed beside a thin part, where the plain
-// fixed point flips between the part and the background and showed the part twice), filled from
-// the background side: the farthest candidate's own source pixel, unless that lies far behind uv's
-// own surface (then uv's own source is kept, see 'kept'); on one surface (strong gradients, large f)
-// the last candidate, as the plain fixed point.
+static const int2 kDir[8] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {-1, 1}, {1, -1}, {-1, -1}};
+static const int kStep[14] = {1, 2, 3, 4, 5, 6, 8, 10, 13, 17, 22, 29, 38, 50};
+static const float kLen[8] = {1, 1, 1, 1, 1.4, 1.4, 1.4, 1.4};
+
+// The closest unmixed texel of a's surface around t, in eight directions, at most 'steps' steps
+// away: its source minus t. The target is searched past other surfaces (the part in front).
+bool Clean(int2 t, float4 a, int steps, out int2 off)
+{
+    const int2 n = int2(ext);
+    float best = 1e9;
+    off = 0;
+    [loop] for (int k = 0; k < 8; k++) {
+        [loop] for (int i = 0; i < steps; i++) {
+            const int2 c = t + kDir[k] * kStep[i];
+            if (kStep[i] * kLen[k] >= best || any(c < 0) || any(c >= n)) break;
+            const uint v = splatRW[c];
+            const int2 o = c + Off(v) - t;
+            if (!Solid(v) || !Fits(o)) continue;
+            const float4 b = Field(t + o);
+            if (b.w != 0 || !Surface(a, b)) continue;
+            best = kStep[i] * kLen[k];
+            off = o;
+            break;
+        }
+    }
+    return best < 1e9;
+}
+
+// Where only a rim texel landed: its own surface's clean texel from close by, else it stays.
+[numthreads(8, 8, 1)]
+void rims(uint3 id : SV_DispatchThreadID)
+{
+    const int2 t = id.xy;
+    if (any(t >= int2(ext))) return;
+    const uint v = splatRW[t];
+    if (!(v >> 18) || Solid(v)) return;  // (fxc does not short-circuit a condition)
+    int2 off;
+    [branch] if (Clean(t, Field(t + Off(v)), 5, off)) splatRW[t] = Pack(v >> 18, off);
+}
+
+// Holes of the splat (disocclusions): the source texel at the boundary to fill from. In eight
+// directions the first texel something landed on is a candidate. One whose surface goes on under the
+// hole, hidden in the source behind something nearer (the part that moved away), is the background;
+// one whose surface ends there (the part itself) is not. The closest of the former, else the closest;
+// a surface far behind what hid it (1/distance under 70%) counts as 1.5 times as far away, so a part
+// leaving a tube does not uncover the ground behind the tube. A mixed texel tells the
+// surface, not the colour: that comes from the surface's unmixed texels, if there are any.
+[numthreads(8, 8, 1)]
+void fill(uint3 id : SV_DispatchThreadID)
+{
+    const int2 t = id.xy, n = int2(ext);
+    if (any(t >= n) || splatRW[t] >> 18) return;
+    float best = 1e9;
+    int2 src = 0;
+    [loop] for (int k = 0; k < 8; k++) {
+        [loop] for (int i = 0; i < 14; i++) {
+            const int2 c = t + kDir[k] * kStep[i];
+            if (any(c < 0) || any(c >= n)) break;
+            const uint v = splatRW[c];
+            if (!(v >> 18)) continue;
+            const int2 s = c + Off(v);
+            const float4 a = Field(s);
+            float score = kStep[i] * kLen[k];
+            const float4 o = Field(int2(round(t - a.xy)));  // what the source shows where it would come from
+            if (!Surface(a, o)) score = o.z > a.z * 1.001 ? score * (a.z < o.z * 0.7 ? 1.5 : 1) : score + 1000;
+            if (score < best && Fits(s - t)) { best = score; src = s - t; }
+            break;
+        }
+    }
+    if (best >= 1e9) return;
+    const float4 sa = Field(t + src);
+    int2 off;
+    [branch] if (sa.w != 0) {
+        if (Clean(t, sa, 14, off)) src = off;
+    }
+    splatRW[t] = Pack(0, src);
+}
+
+// How much of source point p belongs to a's surface (bilinear coverage by the texels that move with
+// it, 0..1), and their displacement there.
+float Cover(float2 p, float4 a, out float2 d)
+{
+    const float2 b = floor(p), w = p - b;
+    float sum = 0;
+    d = 0;
+    [unroll] for (int k = 0; k < 4; k++) {
+        const int2 o = int2(k & 1, k >> 1);
+        const float4 s = Field(int2(b) + o);
+        const float wt = ((k & 1) ? w.x : 1 - w.x) * ((k >> 1) ? w.y : 1 - w.y);
+        if ((s.w == 1) == (a.w == 1) && Same(a, s)) { sum += wt; d += wt * s.xy; }
+    }
+    d = sum > 1e-4 ? d / sum : a.xy;
+    return sum;
+}
+
+float3 Image(float2 p) { return t0.SampleLevel(lin, saturate((p + 0.5) / ext), 0).rgb; }
+
+// The colour of the background at x in a hole, from source texel s of it at the hole's boundary
+// (t: the hole's texel): where the surface is seen it is sampled where it comes from, else its
+// boundary is stretched over the hole.
+float3 FillColour(float2 x, int2 t, int2 s)
+{
+    const float4 a = Field(s);
+    float2 d;
+    if (Cover(x - a.xy, a, d) > 0.75) return Image(x - d);
+    const float2 l = s + a.xy;
+    float2 n = l - t;
+    n = dot(n, n) > 1e-4 ? normalize(n) : 0;
+    const float2 e = x - l;
+    const float2 q = s + e - n * dot(e, n);  // on the boundary
+    return Image(q);
+}
+
+// Warp: the eye image at the headset frame's time, f game frames after it was rendered for. The
+// surfaces that may show at uv are those the splat has in the four texels around it; each one's
+// source point is refined at display resolution (p = uv - its displacement there) and counts by
+// how far that point belongs to the surface, nearest first. What is left uncovered is background:
+// a surface one texel further out, or the hole fill.
 float4 warp(V i) : SV_Target
 {
-    float2 uv = i.pos.xy / size;
-    const float2 ext = fieldUse / (2 * fieldHalf);  // the field's extent in use (texels)
-    float2 p = uv;
-    float2 hit = uv, back = uv, plain = uv, last = uv;
-    float hitZ = -1, backZ = 1e30, frontZ = -1, uvZ = 0;
-    float hitSp = 0, backSp = 0, lastSp = 0, uvSp = 0;  // the motion spread (FieldAt's w) there
-    bool found = false;
-    [unroll] for (int k = 0; k < 5; k++) {
-        float4 s = FieldAt(p);
-        float2 d = f * s.xy;
-        float l = length(d);
-        if (l > maxShift) d *= maxShift / l;
-        // where this candidate's pixel goes, against uv (field texels); the tolerance grows with the
-        // displacement (smooth fields converge to well under that in a few steps)
-        float2 e = (p + d - uv) * ext;
-        float tol = 0.75 + 0.15 * length(d * ext);
-        if (dot(e, e) <= tol * tol && (!found || s.z > hitZ * 0.95)) { hitZ = s.z; hit = p; hitSp = s.w; found = true; }
-        if (s.z < backZ) { backZ = s.z; back = p; backSp = s.w; }
-        frontZ = max(frontZ, s.z);
-        if (k == 0) { uvZ = s.z; uvSp = s.w; }
-        last = p;
-        lastSp = s.w;
-        if (k == 3) plain = p;  // what three plain fixed-point steps fetched
-        p = uv - d;
+    const float2 uv = i.pos.xy / size;
+    const float2 x = uv * ext - 0.5;
+    const int2 n = int2(ext);
+    const int2 b = floor(x);
+    int2 t[4];
+    uint g[4];
+    [unroll] for (int k = 0; k < 4; k++) {
+        t[k] = clamp(b + int2(k & 1, k >> 1), 0, n - 1);
+        g[k] = t2.Load(int3(t[k], 0));
     }
-    const bool hole = !found && backZ < frontZ * 0.95;
-    float2 src = found ? hit : hole ? back : last;
-    // A hole never fills from a surface far behind uv's own (1/distance under 70% of uv's: at least
-    // ~43% farther, so a single receding surface, e.g. grazing ground, is not caught): where it is (uv on a fast thin part, e.g. a reel's tine rising in front of the reel's
-    // tube, the farthest candidate the ground a tine displacement away), filling from it cut a
-    // see-through box into the tine and the tube. Such a pixel keeps its own source (the part as
-    // rendered: a lagging tine, or a wide moving part stretched by its disocclusion, never a hole). Beside a static railing the farthest
-    // candidate is uv itself, so nothing changes there.
-    const bool kept = hole && backZ < uvZ * 0.7;
-    if (kept) src = uv;
-    // Where the motion within one surface disagrees strongly between neighbouring texels (a tine and
-    // the tube behind it at about one depth, a reel's arms against the static header frame; a rigid
-    // rotation alone parts neighbours by only ~omega per game frame), the linear vectors fold or tear
-    // the warped image into fragments: the displacement there is reduced toward the plain image (a
-    // slightly lagging part, not broken pieces; in a filled hole the part may smear into it). g: how
-    // far neighbouring texels' displacements part at this f (field texels), at uv and at the chosen
-    // source, per texel; from 0.75 on the warp is reduced, from 2 on (neighbours cross: a fold) uv
-    // shows its own pixel.
-    const float g = f * max(uvSp, found ? hitSp : hole ? backSp : lastSp);
-    const float keep = 1 - smoothstep(0.75, 2.0, g);
-    const float2 picked = src;  // (the search's choice, for the picks counter)
-    src = uv + (src - uv) * keep;
-    float2 disp = (uv - src) * ext;
+    float3 col = 0;
+    float4 last = 0;
+    float left = 1;      // what is not covered yet
+    int layers = 0;
+    float2 disp = 0;     // the first surface's displacement
+    bool hole = false, own = false;
+    [loop] for (int it = 0; it < 4 && left > 0.02; it++) {
+        uint m = 0;
+        int mk = 0;
+        [unroll] for (int j = 0; j < 4; j++)
+            if (Solid(g[j]) && g[j] >> 18 > m) { m = g[j] >> 18; mk = j; }
+        if (!m) break;
+        const float4 a = Field(t[mk] + Off(g[mk]));
+        g[mk] &= 0x3ffff;
+        if (layers > 0 && Same(last, a)) continue;
+        float2 d;
+        const float c = Cover(x - a.xy, a, d);
+        const float alpha = smoothstep(0.02, 0.3, c);
+        if (alpha <= 0.02) continue;
+        col += left * alpha * Image(x - d);
+        left *= 1 - alpha;
+        if (layers == 0) disp = d;
+        last = a;
+        layers++;
+    }
+    if (left > 0.02) {
+        // the background: the fill of a hole texel around uv, else the closest other surface in the
+        // ring around the four texels
+        float bd = 1e9;
+        int2 bt = 0, bs = 0;
+        bool found = false, isHole = false;
+        [loop] for (int r = 0; r < 16; r++) {
+            const int2 tt = clamp(b + int2(r & 3, r >> 2) - 1, 0, n - 1);
+            const uint v = t2.Load(int3(tt, 0));
+            if (!v) continue;
+            const float2 e = x - tt;
+            const float4 a = Field(tt + Off(v));
+            float dist = dot(e, e);
+            if (Solid(v)) {
+                if (layers > 0 && Same(last, a)) continue;
+                if (layers > 0 && a.z > last.z) continue;
+            }
+            if (dist < bd) { bd = dist; bt = tt; bs = tt + Off(v); found = true; isHole = !Solid(v); }
+        }
+        if (found) {
+            col += left * FillColour(x, bt, bs);
+            hole = isHole;
+        } else if (left < 0.9) {
+            col /= 1 - left;
+        } else {
+            col = Image(x);
+            own = true;
+        }
+    }
     if (all((uint2(i.pos.xy) & 15) == 0)) {
         cnt.InterlockedAdd(0, 1);
         if (dot(disp, disp) >= 1) cnt.InterlockedAdd(4, 1);
-        if (keep < 0.99) cnt.InterlockedAdd(20, 1);
-        if (hole) {
-            cnt.InterlockedAdd(8, 1);
-            if (kept) cnt.InterlockedAdd(16, 1);
-        } else {
-            float2 dp = (picked - plain) * ext;
-            if (dot(dp, dp) > 1) cnt.InterlockedAdd(12, 1);
-        }
+        if (hole) cnt.InterlockedAdd(8, 1);
+        if (layers > 1 || (layers == 1 && left > 0.02)) cnt.InterlockedAdd(12, 1);
+        if (own) cnt.InterlockedAdd(16, 1);
     }
     if (debugView != 0) {
         // the field itself: red = horizontal, green = vertical motion per game frame (full at 1/50 of
         // the image), blue = a hole filled from the background, over a dim grey copy of the image;
-        // black = no motion relative to the head; magenta = a hole that kept its own source (the
-        // farthest candidate was far behind uv's surface: a moving part over a far background); cyan =
-        // warp reduced for the motion spread within a surface (brighter: closer to the plain image)
-        float2 v = FieldAt(uv).xy;
-        float lum = 0.2 * dot(t0.SampleLevel(lin, uv, 0).rgb, float3(0.3, 0.6, 0.1));
-        if (kept) return float4(1, 0, 1, 1);
-        if (keep < 0.99) return float4(0, 1 - 0.5 * keep, 1 - 0.5 * keep, 1);
-        return float4(lum + saturate(abs(v.x) * 50), lum + saturate(abs(v.y) * 50), lum + (hole ? 0.6 : 0), 1);
+        // black = no motion relative to the head; magenta = nothing found (the pixel's own source)
+        if (own) return float4(1, 0, 1, 1);
+        const float2 v = abs(t1.Load(int3(clamp(int2(round(x)), 0, n - 1), 0)).xy);
+        const float lum = 0.2 * dot(Image(x), float3(0.3, 0.6, 0.1));
+        return float4(lum + saturate(v * 50), lum + (hole ? 0.6 : 0), 1);
     }
-    return float4(t0.SampleLevel(lin, saturate(src), 0).rgb, 1);
+    return float4(col, 1);
 }
 )";
 
@@ -281,17 +402,21 @@ using PFN_D3DCompile = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADE
                                         LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
 
 constexpr UINT kConsts = 60;      // the cbuffer, in DWORDs (root constants: 64 DWORDs at most with the table and the UAV)
-constexpr UINT kSrvSlots = 64;    // per heap, two per pass (a few lists in flight use at most ~24)
+constexpr UINT kTable = 4;        // descriptors per pass: t0, t1, t2, u2
+constexpr UINT kSrvSlots = 128;   // per heap (a few lists in flight use at most ~48)
 constexpr int kSets = warp::kSets;
 constexpr UINT kTimerSlots = 8;
-constexpr UINT kCnt = 8;              // the warp's search counters (uint; 6 in use)
+constexpr UINT kCnt = 8;              // the warp's counters (uint; 5 in use)
 constexpr UINT kCntBytes = 4 * kCnt;
-constexpr size_t kMaxRetired = 12;
+constexpr size_t kMaxRetired = 18;
 // largest displacement (uv): per game frame in the field (an absurd vector is cut down, not
 // extrapolated), in all in the warp (a held pair is never pulled a large part of the view across)
 constexpr float kMaxField = 0.08f;
 constexpr float kMaxWarp = 0.06f;
-constexpr DXGI_FORMAT kFieldFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;  // motion (uv), 1/distance, motion spread
+constexpr DXGI_FORMAT kFieldFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;  // motion (uv), 1/distance, rim / edge flag
+constexpr DXGI_FORMAT kSplatFormat = DXGI_FORMAT_R32_UINT;
+// the field is read by the splat's compute passes and the warp's pixel shader
+constexpr D3D12_RESOURCE_STATES kRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
 struct Timer {
     ID3D12QueryHeap* heap = nullptr;
@@ -303,7 +428,7 @@ struct Timer {
     uint64_t         value[kTimerSlots] = {};
     double           sum = 0;
     uint64_t         n = 0;
-    // compositor timer only: the warp's search counters (cumulative, copied after the timestamps)
+    // compositor timer only: the warp's counters (cumulative, copied after the timestamps)
     bool             cntIn[kTimerSlots] = {};  // the slot's list copied them
     uint32_t         cntNow[kCnt] = {};           // newest snapshot read back
     uint32_t         cntBase[kCnt] = {};          // the snapshot at the previous TakeStats
@@ -312,7 +437,7 @@ struct Timer {
 };
 
 struct Field {
-    ID3D12Resource* tex = nullptr;  // rests in PIXEL_SHADER_RESOURCE; the motion vector texture's size
+    ID3D12Resource* tex = nullptr;  // rests in kRead; the motion vector texture's size
     uint32_t w = 0, h = 0;          // its size
     uint32_t useW = 0, useH = 0;    // the part the newest field pass wrote (the extent's size)
 };
@@ -322,6 +447,10 @@ bool                  g_failed = false;  // Init failed for this device: not ret
 ID3D12RootSignature*  g_root = nullptr;
 ID3D12PipelineState*  g_fieldPso = nullptr;
 ID3D12PipelineState*  g_warpPso = nullptr;
+ID3D12PipelineState*  g_clearPso = nullptr;  // the splat's compute passes
+ID3D12PipelineState*  g_splatPso = nullptr;
+ID3D12PipelineState*  g_rimsPso = nullptr;
+ID3D12PipelineState*  g_fillPso = nullptr;
 DXGI_FORMAT           g_warpFormat = DXGI_FORMAT_UNKNOWN;
 ID3D12DescriptorHeap* g_srv[2] = {};  // per queue (each thread's own ring)
 UINT                  g_srvNext[2] = {};
@@ -329,8 +458,11 @@ UINT                  g_srvInc = 0;
 ID3D12DescriptorHeap* g_rtv = nullptr;  // one per field texture
 UINT                  g_rtvInc = 0;
 Field                 g_field[kSets][2];
-ID3D12Resource*       g_cnt = nullptr;  // the warp's search counters (UAV, u1); rests in COMMON
-std::vector<ID3D12Resource*> g_retired;  // replaced field textures (freed at Shutdown, the GPU idle)
+// per eye, the size of the field: only used within one warp's list (written, then read; the
+// compositor's lists run one after another), so one for all staging sets; rests in kRead
+ID3D12Resource*       g_splat[2] = {};
+ID3D12Resource*       g_cnt = nullptr;  // the warp's counters (UAV, u1); rests in COMMON
+std::vector<ID3D12Resource*> g_retired;  // replaced field and splat textures (freed at Shutdown, the GPU idle)
 Timer                 g_timer[2];
 
 bool g_onceBits[16] = {};
@@ -380,6 +512,20 @@ ID3D12PipelineState* MakePso(ID3DBlob* vs, ID3DBlob* ps, DXGI_FORMAT rt)
     return pso;
 }
 
+ID3D12PipelineState* MakeCompute(ID3DBlob* cs)
+{
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+    pd.pRootSignature = g_root;
+    pd.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
+    ID3D12PipelineState* pso = nullptr;
+    HRESULT hr = g_dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso));
+    if (FAILED(hr)) {
+        Log("spacewarp: CreateComputePipelineState failed 0x%08lx", (unsigned long)hr);
+        return nullptr;
+    }
+    return pso;
+}
+
 bool MakeTimer(Timer& t, ID3D12CommandQueue* q)
 {
     UINT64 freq = 0;
@@ -389,7 +535,7 @@ bool MakeTimer(Timer& t, ID3D12CommandQueue* q)
     D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_READBACK};
     D3D12_RESOURCE_DESC bd = {};
     bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    bd.Width = 48 * kTimerSlots;  // timestamps (16 per slot), then (compositor) the search counters (32 per slot)
+    bd.Width = 48 * kTimerSlots;  // timestamps (16 per slot), then (compositor) the counters (32 per slot)
     bd.Height = 1;
     bd.DepthOrArraySize = 1;
     bd.MipLevels = 1;
@@ -464,26 +610,31 @@ DXGI_FORMAT DepthReadFormat(DXGI_FORMAT family)
     }
 }
 
-// Two SRVs (t0, t1) in the next slots of queue q's ring; returns the table's GPU handle.
-D3D12_GPU_DESCRIPTOR_HANDLE Srvs(Queue q, ID3D12Resource* r0, DXGI_FORMAT f0, ID3D12Resource* r1, DXGI_FORMAT f1)
+// The descriptor table (t0, t1, t2, u2) in the next slots of queue q's ring; returns its GPU handle.
+// 'splat' null: t2 and u2 are null descriptors (the field pass).
+D3D12_GPU_DESCRIPTOR_HANDLE Srvs(Queue q, ID3D12Resource* r0, DXGI_FORMAT f0, ID3D12Resource* r1, DXGI_FORMAT f1,
+                                 ID3D12Resource* splat = nullptr)
 {
-    const UINT slot = (g_srvNext[q] += 2, g_srvNext[q] - 2) % kSrvSlots;  // (kSrvSlots even: never wraps mid-pair)
+    const UINT slot = (g_srvNext[q] += kTable, g_srvNext[q] - kTable) % kSrvSlots;  // (a multiple of kTable: never wraps inside a table)
     D3D12_CPU_DESCRIPTOR_HANDLE cpu = g_srv[q]->GetCPUDescriptorHandleForHeapStart();
     D3D12_GPU_DESCRIPTOR_HANDLE gpu = g_srv[q]->GetGPUDescriptorHandleForHeapStart();
     cpu.ptr += (SIZE_T)slot * g_srvInc;
     gpu.ptr += (UINT64)slot * g_srvInc;
-    ID3D12Resource* r[2] = {r0, r1};
-    const DXGI_FORMAT f[2] = {f0, f1};
-    for (int i = 0; i < 2; i++) {
+    ID3D12Resource* r[3] = {r0, r1, splat};
+    const DXGI_FORMAT f[3] = {f0, f1, kSplatFormat};
+    for (int i = 0; i < 3; i++) {
         D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
         sd.Format = f[i];
         sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         sd.Texture2D.MipLevels = 1;
-        D3D12_CPU_DESCRIPTOR_HANDLE h = cpu;
-        h.ptr += (SIZE_T)i * g_srvInc;
-        g_dev->CreateShaderResourceView(r[i], &sd, h);
+        g_dev->CreateShaderResourceView(r[i], &sd, cpu);
+        cpu.ptr += g_srvInc;
     }
+    D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
+    ud.Format = kSplatFormat;
+    ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    g_dev->CreateUnorderedAccessView(splat, nullptr, &ud, cpu);
     return gpu;
 }
 
@@ -517,6 +668,14 @@ D3D12_RESOURCE_BARRIER Transition(ID3D12Resource* r, D3D12_RESOURCE_STATES from,
     return b;
 }
 
+D3D12_RESOURCE_BARRIER UavBarrier(ID3D12Resource* r)
+{
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    b.UAV.pResource = r;
+    return b;
+}
+
 D3D12_CPU_DESCRIPTOR_HANDLE FieldRtv(int set, int eye)
 {
     D3D12_CPU_DESCRIPTOR_HANDLE h = g_rtv->GetCPUDescriptorHandleForHeapStart();
@@ -524,34 +683,49 @@ D3D12_CPU_DESCRIPTOR_HANDLE FieldRtv(int set, int eye)
     return h;
 }
 
-// The field texture of set/eye at w x h (made or replaced as needed).
-bool EnsureField(int set, int eye, uint32_t w, uint32_t h)
+ID3D12Resource* MakeTexture(uint32_t w, uint32_t h, DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags)
 {
-    Field& fl = g_field[set][eye];
-    if (fl.tex && fl.w == w && fl.h == h) return true;
-    fl.useW = fl.useH = 0;
-    if (fl.tex && g_retired.size() >= kMaxRetired) {
-        if (Once(3)) Log("spacewarp: the motion vector size changed too often; no warp until the next session");
-        return false;
-    }
     D3D12_RESOURCE_DESC td = {};
     td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     td.Width = w;
     td.Height = h;
     td.DepthOrArraySize = 1;
     td.MipLevels = 1;
-    td.Format = kFieldFormat;
+    td.Format = format;
     td.SampleDesc.Count = 1;
-    td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    td.Flags = flags;
     D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
     ID3D12Resource* t = nullptr;
-    HRESULT hr = g_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                                                nullptr, IID_PPV_ARGS(&t));
+    HRESULT hr = g_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, kRead, nullptr, IID_PPV_ARGS(&t));
     if (FAILED(hr) || !t) {
-        if (Once(4)) Log("spacewarp: creating the field texture %ux%u failed (0x%08lx)", w, h, (unsigned long)hr);
+        if (Once(4)) Log("spacewarp: creating a %ux%u texture (format %d) failed (0x%08lx)", w, h, (int)format, (unsigned long)hr);
+        return nullptr;
+    }
+    return t;
+}
+
+// The field texture of set/eye and the eye's splat texture at w x h (made or replaced as needed).
+bool EnsureField(int set, int eye, uint32_t w, uint32_t h)
+{
+    Field& fl = g_field[set][eye];
+    ID3D12Resource*& sp = g_splat[eye];
+    const bool splatOk = sp && sp->GetDesc().Width == w && sp->GetDesc().Height == h;
+    if (fl.tex && fl.w == w && fl.h == h && splatOk) return true;
+    fl.useW = fl.useH = 0;
+    if (g_retired.size() + 2 > kMaxRetired && (fl.tex || sp)) {
+        if (Once(3)) Log("spacewarp: the motion vector size changed too often; no warp until the next session");
         return false;
     }
-    // (the compositor may still have a warp with the old one queued: kept until the GPU is idle)
+    // (the compositor may still have a warp with the old ones queued: kept until the GPU is idle)
+    if (!splatOk) {
+        ID3D12Resource* t = MakeTexture(w, h, kSplatFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        if (!t) return false;
+        if (sp) g_retired.push_back(sp);
+        sp = t;
+    }
+    if (fl.tex && fl.w == w && fl.h == h) return true;
+    ID3D12Resource* t = MakeTexture(w, h, kFieldFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    if (!t) return false;
     if (fl.tex) g_retired.push_back(fl.tex);
     fl.tex = t;
     fl.w = w;
@@ -560,7 +734,7 @@ bool EnsureField(int set, int eye, uint32_t w, uint32_t h)
     rd.Format = kFieldFormat;
     rd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
     g_dev->CreateRenderTargetView(t, &rd, FieldRtv(set, eye));
-    if (set == 0 && eye == 0) Log("spacewarp: field textures %ux%u (format %d)", w, h, (int)kFieldFormat);
+    if (set == 0 && eye == 0) Log("spacewarp: field and splat textures %ux%u", w, h);
     return true;
 }
 
@@ -584,24 +758,31 @@ bool Init(ID3D12Device* device, DXGI_FORMAT chainFormat, ID3D12CommandQueue* gam
     ID3DBlob* vs = Compile(compile, "vs", "vs_5_0");
     ID3DBlob* fps = Compile(compile, "field", "ps_5_0");
     ID3DBlob* wps = Compile(compile, "warp", "ps_5_0");
+    ID3DBlob* ccs = Compile(compile, "clear", "cs_5_0");
+    ID3DBlob* scs = Compile(compile, "splat", "cs_5_0");
+    ID3DBlob* rcs = Compile(compile, "rims", "cs_5_0");
+    ID3DBlob* lcs = Compile(compile, "fill", "cs_5_0");
     auto drop = [&] {
-        if (vs) vs->Release();
-        if (fps) fps->Release();
-        if (wps) wps->Release();
+        for (ID3DBlob* b : {vs, fps, wps, ccs, scs, rcs, lcs})
+            if (b) b->Release();
     };
-    if (!vs || !fps || !wps) return drop(), false;
+    if (!vs || !fps || !wps || !ccs || !scs || !rcs || !lcs) return drop(), false;
 
-    D3D12_DESCRIPTOR_RANGE range = {};
-    range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    range.NumDescriptors = 2;
+    D3D12_DESCRIPTOR_RANGE range[2] = {};
+    range[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;  // t0..t2
+    range[0].NumDescriptors = 3;
+    range[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;  // u2
+    range[1].NumDescriptors = 1;
+    range[1].BaseShaderRegister = 2;
+    range[1].OffsetInDescriptorsFromTableStart = 3;
     D3D12_ROOT_PARAMETER params[3] = {};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants.Num32BitValues = kConsts;
-    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;  // (the pixel and the compute passes)
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    params[1].DescriptorTable.NumDescriptorRanges = 1;
-    params[1].DescriptorTable.pDescriptorRanges = &range;
-    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    params[1].DescriptorTable.NumDescriptorRanges = 2;
+    params[1].DescriptorTable.pDescriptorRanges = range;
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     // the warp's counters (u1: ps_5_0 shares u0 with the render target)
     params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
     params[2].Descriptor.ShaderRegister = 1;
@@ -632,8 +813,12 @@ bool Init(ID3D12Device* device, DXGI_FORMAT chainFormat, ID3D12CommandQueue* gam
     }
     g_fieldPso = MakePso(vs, fps, kFieldFormat);
     g_warpPso = MakePso(vs, wps, chainFormat);
+    g_clearPso = MakeCompute(ccs);
+    g_splatPso = MakeCompute(scs);
+    g_rimsPso = MakeCompute(rcs);
+    g_fillPso = MakeCompute(lcs);
     drop();
-    if (!g_fieldPso || !g_warpPso) return false;
+    if (!g_fieldPso || !g_warpPso || !g_clearPso || !g_splatPso || !g_rimsPso || !g_fillPso) return false;
 
     D3D12_DESCRIPTOR_HEAP_DESC hd = {};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -696,11 +881,16 @@ void Shutdown()
         drop(t.rb);
         t = Timer{};
     }
+    for (ID3D12Resource*& t : g_splat) drop(t);
     drop(g_rtv);
     drop(g_cnt);
     for (auto*& h : g_srv) drop(h);
     drop(g_fieldPso);
     drop(g_warpPso);
+    drop(g_clearPso);
+    drop(g_splatPso);
+    drop(g_rimsPso);
+    drop(g_fillPso);
     drop(g_root);
     g_warpFormat = DXGI_FORMAT_UNKNOWN;
     g_dev = nullptr;
@@ -744,7 +934,7 @@ bool RecordField(ID3D12GraphicsCommandList* cl, int set, int eye, const FieldInp
     D3D12_RESOURCE_BARRIER b[3] = {
         Transition(in.mv, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
         Transition(in.depth, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-        Transition(fieldTex, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)};
+        Transition(fieldTex, kRead, D3D12_RESOURCE_STATE_RENDER_TARGET)};
     cl->ResourceBarrier(3, b);
     Draw(cl, kGame, g_fieldPso, c, Srvs(kGame, in.mv, mf, in.depth, df), FieldRtv(set, eye), w, h);
     for (auto& x : b) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
@@ -756,7 +946,9 @@ bool CanWarp(int set, int eye, DXGI_FORMAT srcFormat)
 {
     if (g_failed || !g_warpPso || !g_srv[kComp] || !g_rtv || !g_cnt || set < 0 || set >= kSets || eye < 0 || eye > 1) return false;
     const Field& fl = g_field[set][eye];
-    return fl.tex && fl.useW && fl.useH && srcFormat == g_warpFormat;
+    if (!fl.tex || !fl.useW || !fl.useH || !g_splat[eye] || srcFormat != g_warpFormat) return false;
+    const D3D12_RESOURCE_DESC sd = g_splat[eye]->GetDesc();  // (another size: replaced for a newer set)
+    return sd.Width >= fl.useW && sd.Height >= fl.useH;
 }
 
 bool RecordWarp(ID3D12GraphicsCommandList* cl, int set, int eye, ID3D12Resource* src, DXGI_FORMAT srcFormat,
@@ -764,24 +956,37 @@ bool RecordWarp(ID3D12GraphicsCommandList* cl, int set, int eye, ID3D12Resource*
 {
     if (!CanWarp(set, eye, srcFormat) || !src || !w || !h) return false;
     const Field& fl = g_field[set][eye];
-    ID3D12Resource* fieldTex = fl.tex;
     float c[kConsts] = {};
     c[33] = kMaxWarp;
     c[34] = (float)w;
     c[35] = (float)h;
     c[36] = f;
     c[37] = debugView ? 1.0f : 0.0f;
-    c[38] = (float)fl.useW / (float)fl.w;
-    c[39] = (float)fl.useH / (float)fl.h;
-    c[40] = 0.5f / (float)fl.w;
-    c[41] = 0.5f / (float)fl.h;
+    c[38] = (float)fl.useW;
+    c[39] = (float)fl.useH;
+    ID3D12Resource* splat = g_splat[eye];
+    const D3D12_GPU_DESCRIPTOR_HANDLE table = Srvs(kComp, src, srcFormat, fl.tex, kFieldFormat, splat);
+    // the splat: cleared, written by the field's texels, its holes filled (the list is a direct one
+    // on both queues: compute is legal between the draws)
+    D3D12_RESOURCE_BARRIER u = Transition(splat, kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    cl->ResourceBarrier(1, &u);
+    cl->SetComputeRootSignature(g_root);
+    cl->SetDescriptorHeaps(1, &g_srv[kComp]);
+    cl->SetComputeRoot32BitConstants(0, kConsts, c, 0);
+    cl->SetComputeRootDescriptorTable(1, table);
+    const D3D12_RESOURCE_BARRIER ub = UavBarrier(splat);
+    for (ID3D12PipelineState* pso : {g_clearPso, g_splatPso, g_rimsPso, g_fillPso}) {
+        cl->SetPipelineState(pso);
+        cl->Dispatch((fl.useW + 7) / 8, (fl.useH + 7) / 8, 1);
+        if (pso != g_fillPso) cl->ResourceBarrier(1, &ub);
+    }
     // (the counters rest in COMMON between draws: TimerEnd's copy promotes them implicitly)
-    D3D12_RESOURCE_BARRIER b[2] = {
+    D3D12_RESOURCE_BARRIER b[3] = {
         Transition(src, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-        Transition(g_cnt, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
-    cl->ResourceBarrier(2, b);
-    Draw(cl, kComp, g_warpPso, c, Srvs(kComp, src, srcFormat, fieldTex, kFieldFormat), rtv, w, h,
-         g_cnt->GetGPUVirtualAddress());
+        Transition(g_cnt, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        Transition(splat, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead)};
+    cl->ResourceBarrier(3, b);
+    Draw(cl, kComp, g_warpPso, c, table, rtv, w, h, g_cnt->GetGPUVirtualAddress());
     for (auto& x : b) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
     cl->ResourceBarrier(2, b);
     return true;
@@ -808,7 +1013,7 @@ void TimerEnd(Queue q, ID3D12GraphicsCommandList* cl, int slot)
     cl->ResolveQueryData(t.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * slot, 2, t.rb, (UINT64)slot * 16);
     t.cntIn[slot] = false;
     if (q == kComp && g_cnt) {
-        // the search counters (resting in COMMON: the copy promotes them, they decay after the list)
+        // the counters (resting in COMMON: the copy promotes them, they decay after the list)
         cl->CopyBufferRegion(t.rb, (UINT64)kTimerSlots * 16 + (UINT64)slot * kCntBytes, g_cnt, 0, kCntBytes);
         t.cntIn[slot] = true;
     }
@@ -838,9 +1043,8 @@ Stats TakeStats()
             s.px = t.cntNow[0] - t.cntBase[0];  // (uint32 wrap)
             s.moving = t.cntNow[1] - t.cntBase[1];
             s.holes = t.cntNow[2] - t.cntBase[2];
-            s.picks = t.cntNow[3] - t.cntBase[3];
-            s.kept = t.cntNow[4] - t.cntBase[4];
-            s.reduced = t.cntNow[5] - t.cntBase[5];
+            s.edges = t.cntNow[3] - t.cntBase[3];
+            s.own = t.cntNow[4] - t.cntBase[4];
             memcpy(t.cntBase, t.cntNow, kCntBytes);
         }
     }
