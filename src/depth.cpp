@@ -72,6 +72,9 @@ struct Plane {
     ID3D12Resource* tex = nullptr;
     const void*     dev = nullptr;  // the device it was made on (compared only)
     D3D12_RESOURCE_DESC desc{};
+    ID3D12Resource* spare = nullptr;  // the previous copy texture, taken back when its size returns
+    const void*     spareDev = nullptr;
+    D3D12_RESOURCE_DESC spareDesc{};
     depth::Capture cap;        // the newest recorded copy
     uint64_t seq = 0, taken = 0;
 };
@@ -79,7 +82,7 @@ struct Plane {
 std::mutex g_mtx;
 Plane g_plane[2];
 std::vector<ID3D12Resource*> g_retired;  // replaced textures (queued GPU work may still use them): kept
-constexpr size_t kMaxRetired = 16;  // (two per size change: eight DLSS size or quality changes a run)
+constexpr size_t kMaxRetired = 16;  // (sizes beyond the two each plane alternates between)
 std::atomic<bool> g_wanted{false};
 std::atomic<void*> g_lastList{nullptr};  // the engine list the newest copy went into (compared only)
 std::atomic<bool> g_failed{false};
@@ -171,10 +174,6 @@ void Record(int plane, const Tag& tag, void* cmdPtr)
     if (FAILED(hr) || !dev) return Fail("getting the device of the DLSS command list", hr);
     // (a new device, e.g. after a device loss: a texture of its own)
     if (!p.tex || p.dev != dev || p.desc.Width != d.Width || p.desc.Height != d.Height || p.desc.Format != fam) {
-        if (p.tex && g_retired.size() >= kMaxRetired) {
-            dev->Release();
-            return Fail("the depth size changed too often");
-        }
         D3D12_RESOURCE_DESC td = {};
         td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         td.Width = d.Width;
@@ -186,13 +185,28 @@ void Record(int plane, const Tag& tag, void* cmdPtr)
         td.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
         ID3D12Resource* t = nullptr;
-        hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr,
-                                          IID_PPV_ARGS(&t));
-        if (FAILED(hr) || !t) {
-            dev->Release();
-            return Fail("creating the depth copy texture", hr);
+        // (the size goes back and forth between the flat view and VR: the previous copy is taken back; it is
+        // only used in game queue order, like the current one)
+        if (p.spare && p.spareDev == dev && p.spareDesc.Width == td.Width && p.spareDesc.Height == td.Height &&
+            p.spareDesc.Format == td.Format) {
+            t = p.spare;
+            p.spare = nullptr;
+        } else {
+            if (p.spare && g_retired.size() >= kMaxRetired) {
+                dev->Release();
+                return Fail("the depth size changed too often");
+            }
+            hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr,
+                                              IID_PPV_ARGS(&t));
+            if (FAILED(hr) || !t) {
+                dev->Release();
+                return Fail("creating the depth copy texture", hr);
+            }
         }
-        if (p.tex) g_retired.push_back(p.tex);
+        if (p.spare) g_retired.push_back(p.spare);
+        p.spare = p.tex;
+        p.spareDev = p.dev;
+        p.spareDesc = p.desc;
         p.tex = t;
         p.dev = dev;
         p.desc = td;
@@ -284,6 +298,8 @@ void ReleaseRetired()
     std::lock_guard<std::mutex> lock(g_mtx);
     for (ID3D12Resource* t : g_retired) t->Release();
     g_retired.clear();
+    for (Plane& p : g_plane)
+        if (p.spare) p.spare->Release(), p.spare = nullptr;
 }
 
 void OnExecute(bool swapQueue, uint32_t n, ID3D12CommandList* const* lists)

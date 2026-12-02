@@ -87,6 +87,9 @@ struct Plane {
     ID3D12Resource* tex = nullptr;
     const void*     dev = nullptr;
     D3D12_RESOURCE_DESC desc{};
+    ID3D12Resource* spare = nullptr;  // the previous copy texture, taken back when its size returns
+    const void*     spareDev = nullptr;
+    D3D12_RESOURCE_DESC spareDesc{};
     uint64_t seq = 0;
     // the readback (render thread)
     ID3D12Resource* rb = nullptr;
@@ -111,7 +114,7 @@ struct Plane {
 std::mutex g_mtx;
 Plane g_plane[2];
 std::vector<ID3D12Resource*> g_retired;
-constexpr size_t kMaxRetired = 24;  // (a texture and a readback buffer per plane: four per size change)
+constexpr size_t kMaxRetired = 24;  // (sizes beyond the two each plane alternates between)
 std::atomic<bool> g_failed{false};
 std::atomic<bool> g_wanted{false};  // SetWanted (xr.cpp: an OpenXR session that can use the vectors)
 
@@ -299,8 +302,8 @@ void RecordReadback(Plane& p, ID3D12GraphicsCommandList* cmd, ID3D12Device* dev,
     const uint32_t stride = (pitch + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1);
     const uint64_t size = (uint64_t)stride * kRows;
     if (!p.rb || p.rbSize < size) {
-        // (not pending: its last copy was read, so the GPU is done with it; a texture change retires it instead)
-        if (p.rb) p.rb->Release(), p.rb = nullptr;
+        // (retired: the GPU may still write it)
+        if (p.rb) g_retired.push_back(p.rb), p.rb = nullptr;
         D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_READBACK};
         D3D12_RESOURCE_DESC bd = {};
         bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -394,10 +397,6 @@ void Record(int plane, const Tag& tag, void* cmdPtr)
     HRESULT hr = cmd->GetDevice(IID_PPV_ARGS(&dev));
     if (FAILED(hr) || !dev) return Fail("getting the device of the DLSS command list", hr);
     if (!p.tex || p.dev != dev || p.desc.Width != d.Width || p.desc.Height != d.Height || p.desc.Format != d.Format) {
-        if (p.tex && g_retired.size() >= kMaxRetired) {
-            dev->Release();
-            return Fail("the motion vector size changed too often");
-        }
         D3D12_RESOURCE_DESC td = {};
         td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         td.Width = d.Width;
@@ -408,19 +407,33 @@ void Record(int plane, const Tag& tag, void* cmdPtr)
         td.SampleDesc.Count = 1;
         D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
         ID3D12Resource* t = nullptr;
-        hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr,
-                                          IID_PPV_ARGS(&t));
-        if (FAILED(hr) || !t) {
-            dev->Release();
-            return Fail("creating the motion vector copy texture", hr);
+        // (the size goes back and forth between the flat view and VR: the previous copy is taken back; it is
+        // only used in game queue order, like the current one)
+        if (p.spare && p.spareDev == dev && p.spareDesc.Width == td.Width && p.spareDesc.Height == td.Height &&
+            p.spareDesc.Format == td.Format) {
+            t = p.spare;
+            p.spare = nullptr;
+        } else {
+            if (p.spare && g_retired.size() >= kMaxRetired) {
+                dev->Release();
+                return Fail("the motion vector size changed too often");
+            }
+            hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr,
+                                              IID_PPV_ARGS(&t));
+            if (FAILED(hr) || !t) {
+                dev->Release();
+                return Fail("creating the motion vector copy texture", hr);
+            }
         }
-        if (p.tex) g_retired.push_back(p.tex);
-        // the readback buffer too (another device, or a copy of it may still be in flight)
-        if (p.rb) g_retired.push_back(p.rb), p.rb = nullptr, p.rbSize = 0;
+        if (p.spare) g_retired.push_back(p.spare);
+        p.spare = p.tex;
+        p.spareDev = p.dev;
+        p.spareDesc = p.desc;
+        // the readback buffer stays (its pending copy keeps its own layout); not on another device
+        if (p.rb && p.dev != dev) g_retired.push_back(p.rb), p.rb = nullptr, p.rbSize = 0, p.rbPending = false;
         p.tex = t;
         p.dev = dev;
         p.desc = td;
-        p.rbPending = false;  // (its buffer was retired above)
         Log("mvec: plane %d: copying the DLSS motion vectors %llux%u (format %d, flags 0x%x, state 0x%x, %s), tag extent %u,%u %ux%u",
             plane, (unsigned long long)d.Width, d.Height, (int)d.Format, (unsigned)d.Flags, tag.state,
             tag.lifecycle == kOnlyValidNow ? "at the tag" : "at the evaluate", tag.x, tag.y, tag.w, tag.h);
@@ -498,6 +511,8 @@ void ReleaseRetired()
     std::lock_guard<std::mutex> lock(g_mtx);
     for (ID3D12Resource* t : g_retired) t->Release();
     g_retired.clear();
+    for (Plane& p : g_plane)
+        if (p.spare) p.spare->Release(), p.spare = nullptr;
 }
 
 void OnDispatchEnd(int plane)
