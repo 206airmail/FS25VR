@@ -992,6 +992,18 @@ bool RecordWarp(ID3D12GraphicsCommandList* cl, int set, int eye, ID3D12Resource*
     return true;
 }
 
+bool GetField(int set, int eye, FieldView& v)
+{
+    if (g_failed || set < 0 || set >= kSets || eye < 0 || eye > 1) return false;
+    const Field& fl = g_field[set][eye];
+    if (!fl.tex || !fl.useW || !fl.useH) return false;
+    v.tex = fl.tex;
+    v.w = fl.w, v.h = fl.h;
+    v.useW = fl.useW, v.useH = fl.useH;
+    v.maxWarp = kMaxWarp;
+    return true;
+}
+
 int TimerBegin(Queue q, ID3D12GraphicsCommandList* cl)
 {
     Timer& t = g_timer[q];

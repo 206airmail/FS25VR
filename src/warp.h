@@ -67,6 +67,16 @@ bool CanWarp(int set, int eye, DXGI_FORMAT srcFormat);
 bool RecordWarp(ID3D12GraphicsCommandList* cl, int set, int eye, ID3D12Resource* src, DXGI_FORMAT srcFormat,
                 D3D12_CPU_DESCRIPTOR_HANDLE rtv, uint32_t w, uint32_t h, float f, bool debugView);
 
+// For the warp dump (shot.h): the field of 'set' as RecordWarp reads it. tex rests in PIXEL |
+// NON_PIXEL_SHADER_RESOURCE (R16G16B16A16_FLOAT, w x h, the pass wrote useW x useH of it); maxWarp:
+// the warp's largest displacement (uv). False: no field.
+struct FieldView {
+    ID3D12Resource* tex = nullptr;
+    uint32_t        w = 0, h = 0, useW = 0, useH = 0;
+    float           maxWarp = 0;
+};
+bool GetField(int set, int eye, FieldView& v);
+
 // GPU timing of the passes: Begin before the first pass of a list (-1: no slot free, not timed),
 // End after the last, Submitted once the list is executed with the fence value that marks it done.
 int  TimerBegin(Queue q, ID3D12GraphicsCommandList* cl);

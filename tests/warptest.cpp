@@ -8,10 +8,16 @@
 //   warptest <out dir> -debug       the debug view instead of the warped image
 //   warptest <out dir> -d3ddebug    with the D3D12 debug layer (its messages are printed)
 //   warptest <out dir> -time        GPU time of both eyes at 2032x1696 -> 3048x2544
+//   warptest <out dir> -dumptest    the screenshot key's warp dump, written by src/shot.cpp from synthetic
+//                                   frames, replayed: must be bit-equal
+//   warptest -replay <dir> [-out <dir>] [-crop x y w h] [-f x] [-debug] [-d3ddebug]
+//                                   the real passes on the warp dump in a screenshot folder (docs/spacewarp.md)
 //
 // -DWARPTEST_SRC=<file> (CMake) builds the same test around another version of warp.cpp.
 #include "warp.h"
+#include "config.h"
 #include "log.h"
+#include "shot.h"
 
 #include <windows.h>
 #include <d3d12sdklayers.h>
@@ -36,6 +42,10 @@ void Log(const char* fmt, ...)
     va_end(a);
     printf("\n");
 }
+
+std::wstring g_shotDir;  // where the screenshot code under test puts its folder
+const std::wstring& ProfileFolder() { return g_shotDir; }
+const std::wstring& ModuleDir() { return g_shotDir; }
 
 namespace {
 
@@ -506,10 +516,10 @@ struct Inputs {
     std::vector<float>    depth;
 };
 
-Inputs MakeInputs(const Scene& s, int w, int h, int fw, int fh, int seed)
+Inputs MakeInputs(const Scene& s, int w, int h, int fw, int fh, int seed, float t = 0)
 {
     Inputs in{w, h, fw, fh};
-    in.image = Render(s, w, h, 0);
+    in.image = Render(s, w, h, t);
     in.mv.resize((size_t)fw * fh * 2);
     in.depth.resize((size_t)fw * fh);
     // the depth and vectors are rasterised with the frame's jitter (the image, DLSS's output, is not)
@@ -517,9 +527,9 @@ Inputs MakeInputs(const Scene& s, int w, int h, int fw, int fh, int seed)
     ParallelRows(fh, [&](int y) {
         for (int x = 0; x < fw; x++) {
             const V2 p = V2{(x + 0.5f + jx) * w / fw, (y + 0.5f + jy) * h / fh} - kOrigin;
-            const Hit hit = Trace(s, p, 0);
+            const Hit hit = Trace(s, p, t);
             V2 d{};
-            if (hit.layer >= 0) d = s.layers[hit.layer].ToScreen(hit.local, -1) - p;  // current -> previous
+            if (hit.layer >= 0) d = s.layers[hit.layer].ToScreen(hit.local, t - 1) - p;  // current -> previous
             in.depth[(size_t)y * fw + x] = std::max(hit.iz, 0.0f);
             in.mv[2 * ((size_t)y * fw + x)] = Half(d.x * fw / w);
             in.mv[2 * ((size_t)y * fw + x) + 1] = Half(d.y * fh / h);
@@ -533,17 +543,18 @@ struct Textures {
     D3D12_CPU_DESCRIPTOR_HANDLE rtv;
 };
 
-Textures MakeTextures(const Inputs& in)
+Textures MakeTextures(const Inputs& in, DXGI_FORMAT format = kColour, int slot = 0)
 {
     Textures t;
-    t.image = MakeTex(in.w, in.h, kColour, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
-    t.out = MakeTex(in.w, in.h, kColour, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    t.image = MakeTex(in.w, in.h, format, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    t.out = MakeTex(in.w, in.h, format, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
     t.mv = MakeTex(in.fw, in.fh, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_STATE_COPY_DEST);
     t.depth = MakeTex(in.fw, in.fh, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_STATE_COPY_DEST);
     Upload(t.image, in.image.data(), in.w, in.h, 4, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
     Upload(t.mv, in.mv.data(), in.fw, in.fh, 4, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
     Upload(t.depth, in.depth.data(), in.fw, in.fh, 4, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
     t.rtv = g_rtv->GetCPUDescriptorHandleForHeapStart();
+    t.rtv.ptr += (SIZE_T)slot * g_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     g_dev->CreateRenderTargetView(t.out, nullptr, t.rtv);
     return t;
 }
@@ -655,25 +666,471 @@ int Time(const std::string& only)
     return 0;
 }
 
+// ---------------------------------------------------------------- the replay of a warp dump
+
+std::wstring Wide(const std::string& s, UINT page = CP_ACP)
+{
+    std::wstring w(MultiByteToWideChar(page, 0, s.c_str(), (int)s.size(), nullptr, 0), L'\0');
+    MultiByteToWideChar(page, 0, s.c_str(), (int)s.size(), &w[0], (int)w.size());
+    return w;
+}
+
+// 24-bit BGR, sRGB-encoded. mask (empty: all): 0 where there is no picture.
+struct Img {
+    uint32_t             w = 0, h = 0, stride = 0;
+    std::vector<uint8_t> px, mask;
+};
+
+bool LoadPng(const std::wstring& path, Img& i)
+{
+    return SUCCEEDED(warpdump::ReadPng(g_wic, path, i.w, i.h, i.stride, i.px));
+}
+
+Img Show(const std::vector<uint32_t>& px, uint32_t w, uint32_t h, DXGI_FORMAT format)
+{
+    Img i;
+    i.w = w, i.h = h;
+    warpdump::ToBgr24((const uint8_t*)px.data(), (size_t)w * 4, w, h, warpdump::IsBgra(format), !warpdump::IsSrgb(format), i.px, i.stride);
+    return i;
+}
+
+struct Quat { float x, y, z, w; };
+
+Quat Mul(Quat a, Quat b)
+{
+    return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+}
+
+// 'img' (seen from pose/tangents 'from') as seen from 'to's orientation and frustum: the head rotation
+// between the two taken out (its translation is not: near surfaces keep that parallax).
+Img Reproject(const Img& img, const warpdump::Eye& from, const warpdump::Eye& to)
+{
+    if (!memcmp(from.pose, to.pose, 16) && !memcmp(from.tan, to.tan, 16)) return img;
+    const float *a = to.pose, *b = from.pose;
+    const Quat q = Mul({-b[0], -b[1], -b[2], b[3]}, {a[0], a[1], a[2], a[3]});  // view 'to' -> view 'from'
+    const Quat qi{-q.x, -q.y, -q.z, q.w};
+    Img o;
+    o.w = img.w, o.h = img.h, o.stride = img.stride;
+    o.px.assign(img.px.size(), 0);
+    o.mask.assign((size_t)o.w * o.h, 0);
+    const float *t = to.tan, *f = from.tan;
+    ParallelRows((int)o.h, [&](int y) {
+        for (uint32_t x = 0; x < o.w; x++) {
+            const Quat d{t[0] + (x + 0.5f) / o.w * (t[1] - t[0]), t[3] - (y + 0.5f) / o.h * (t[3] - t[2]), -1, 0};
+            const Quat v = Mul(Mul(q, d), qi);
+            if (v.z > -1e-4f) continue;
+            const float sx = (v.x / -v.z - f[0]) / (f[1] - f[0]) * o.w - 0.5f, sy = (f[3] - v.y / -v.z) / (f[3] - f[2]) * o.h - 0.5f;
+            if (!(sx >= 0 && sy >= 0 && sx <= o.w - 1.0f && sy <= o.h - 1.0f)) continue;
+            const uint32_t x0 = std::min((uint32_t)sx, o.w - 2), y0 = std::min((uint32_t)sy, o.h - 2);
+            const float wx = sx - x0, wy = sy - y0;
+            const uint8_t* s = img.px.data() + (size_t)y0 * img.stride + x0 * 3;
+            for (int k = 0; k < 3; k++)
+                o.px[(size_t)y * o.stride + x * 3 + k] =
+                    (uint8_t)((s[k] * (1 - wx) + s[k + 3] * wx) * (1 - wy) + (s[k + img.stride] * (1 - wx) + s[k + img.stride + 3] * wx) * wy + 0.5f);
+            o.mask[(size_t)y * o.w + x] = 1;
+        }
+    });
+    return o;
+}
+
+struct ReplayOpts {
+    std::string dir, out;
+    uint32_t    crop[4] = {};  // x y w h (w 0: all)
+    float       f = -1;        // >= 0: instead of the captured one
+    bool        debug = false;
+};
+
+struct Box { uint32_t x, y, w, h; };
+
+Box CropBox(const ReplayOpts& o, uint32_t w, uint32_t h)
+{
+    if (!o.crop[2] || !o.crop[3] || o.crop[0] >= w || o.crop[1] >= h) return {0, 0, w, h};
+    return {o.crop[0], o.crop[1], std::min(o.crop[2], w - o.crop[0]), std::min(o.crop[3], h - o.crop[1])};
+}
+
+// Within the crop (and b's mask): mean absolute difference (0..255), share (%) of pixels more than 30
+// off on average, the largest difference of a channel.
+struct Err { double mean = 0, bad = 0; int max = 0; };
+
+Err Diff(const Img& a, const Img& b, const ReplayOpts& o)
+{
+    Err e;
+    if (a.w != b.w || a.h != b.h) return {255, 100, 255};
+    const Box c = CropBox(o, a.w, a.h);
+    size_t n = 0;
+    for (uint32_t y = c.y; y < c.y + c.h; y++)
+        for (uint32_t x = c.x; x < c.x + c.w; x++) {
+            if (!b.mask.empty() && !b.mask[(size_t)y * b.w + x]) continue;
+            int d = 0;
+            for (int k = 0; k < 3; k++) {
+                const int v = abs((int)a.px[(size_t)y * a.stride + x * 3 + k] - (int)b.px[(size_t)y * b.stride + x * 3 + k]);
+                d += v;
+                e.max = std::max(e.max, v);
+            }
+            e.mean += d / 3.0;
+            if (d > 90) e.bad++;
+            n++;
+        }
+    if (n) e.mean /= n, e.bad *= 100.0 / n;
+    return e;
+}
+
+// The images' crops side by side.
+void SaveSideBySide(const std::string& path, const std::vector<const Img*>& v, const ReplayOpts& o)
+{
+    const uint32_t gap = 8;
+    const Box c = CropBox(o, v[0]->w, v[0]->h);
+    const uint32_t w = (uint32_t)v.size() * (c.w + gap) - gap, stride = (w * 3 + 3) & ~3u;
+    std::vector<uint8_t> px((size_t)stride * c.h, 255);
+    for (size_t i = 0; i < v.size(); i++)
+        if (v[i]->w == v[0]->w && v[i]->h == v[0]->h)
+            for (uint32_t y = 0; y < c.h; y++)
+                memcpy(px.data() + (size_t)y * stride + i * (c.w + gap) * 3, v[i]->px.data() + (size_t)(c.y + y) * v[i]->stride + c.x * 3, (size_t)c.w * 3);
+    CHECK(warpdump::WritePng(g_wic, Wide(path), w, c.h, stride, px));
+}
+
+// One dumped pair and eye on the GPU (set 0).
+struct Replayed {
+    ID3D12Resource *src = nullptr, *out = nullptr;
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv;
+    std::vector<uint32_t> image;
+};
+
+bool LoadSource(const std::wstring& dir, const warpdump::Pair& p, int e, DXGI_FORMAT format, std::vector<uint32_t>& px)
+{
+    const warpdump::Eye& y = p.eye[e];
+    Img i;
+    if (!LoadPng(dir + warpdump::SrcName(p.index, e), i) || i.w != y.w || i.h != y.h) return false;
+    px.resize((size_t)i.w * i.h);
+    const bool bgra = warpdump::IsBgra(format);
+    for (uint32_t r = 0; r < i.h; r++)
+        for (uint32_t x = 0; x < i.w; x++) {
+            const uint8_t* s = i.px.data() + (size_t)r * i.stride + x * 3;
+            px[(size_t)r * i.w + x] = 0xff000000u | s[bgra ? 2 : 0] << 16 | s[1] << 8 | s[bgra ? 0 : 2];
+        }
+    return true;
+}
+
+bool LoadPair(const std::wstring& dir, const warpdump::Pair& p, int e, DXGI_FORMAT format, Replayed& r)
+{
+    const warpdump::Eye& y = p.eye[e];
+    std::vector<uint8_t> field;
+    if (!LoadSource(dir, p, e, format, r.image)) return printf("pair %d eye %d: no source image\n", p.index, e), false;
+    if (!warpdump::ReadField(dir + warpdump::FieldName(p.index, e), y.useW, y.useH, field)) return printf("pair %d eye %d: no field\n", p.index, e), false;
+    r.src = MakeTex(y.w, y.h, format, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    r.out = MakeTex(y.w, y.h, format, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    Upload(r.src, r.image.data(), y.w, y.h, 4, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    r.rtv = g_rtv->GetCPUDescriptorHandleForHeapStart();
+    g_dev->CreateRenderTargetView(r.out, nullptr, r.rtv);
+    // the field pass on dummies makes the field texture; then the dumped field goes into it
+    Inputs in{};
+    in.fw = y.texW, in.fh = y.texH;
+    Textures t{};
+    t.mv = MakeTex(in.fw, in.fh, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    t.depth = MakeTex(in.fw, in.fh, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    warp::FieldInputs fi = FieldIn(in, t);
+    fi.mvRect[2] = fi.depthRect[2] = y.useW, fi.mvRect[3] = fi.depthRect[3] = y.useH;
+    const bool ok = warp::RecordField(g_cl, 0, e, fi);
+    Submit();
+    t.mv->Release(), t.depth->Release();
+    warp::FieldView v;
+    if (!ok || !warp::GetField(0, e, v) || v.w != y.texW || v.h != y.texH) return printf("pair %d eye %d: no field texture\n", p.index, e), false;
+    std::vector<uint8_t> all((size_t)v.w * v.h * 8);
+    for (uint32_t k = 0; k < y.useH; k++) memcpy(all.data() + (size_t)k * v.w * 8, field.data() + (size_t)k * y.useW * 8, (size_t)y.useW * 8);
+    const D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    Upload(v.tex, all.data(), v.w, v.h, 8, rest, rest);
+    return true;
+}
+
+// Every captured frame and pair of the dump. worst: the largest difference between a captured image and
+// its replay (-1: a frame could not be replayed). Returns main's exit code.
+int Replay(const ReplayOpts& o, int* worst)
+{
+    const std::wstring dir = Wide(o.dir) + L"\\";
+    warpdump::Dump d;
+    *worst = 0;
+    int compared = 0, wanted = 0;  // captured eye images
+    if (!warpdump::ReadHeader(dir, d)) return printf("no readable warp.txt in %s\n", o.dir.c_str()), 2;
+    if (!warp::Init(g_dev, d.format, g_q, g_q)) return 2;
+    CreateDirectoryA(o.out.c_str(), nullptr);
+    printf("%d pairs, %d frames, format %d\n", (int)d.pairs.size(), (int)d.frames.size(), (int)d.format);
+    printf("errors: mean (0..255), %% of pixels more than 30 off, largest\n");
+    auto pr = [](const char* what, const Err& e) { printf("    %-34s %8.3f %7.3f%% %4d\n", what, e.mean, e.bad, e.max); };
+    for (const warpdump::Frame& fr : d.frames) {
+        wanted += 2;
+        if (fr.pair < 0) printf("frame %d: its pair is not in the dump, not replayed\n", fr.number);
+    }
+    for (const warpdump::Pair& p : d.pairs) {
+        const warpdump::Pair* next = nullptr;
+        for (const warpdump::Pair& n : d.pairs)
+            if (n.frame == p.frame + 1) next = &n;
+        printf("pair %d: game frame %llu, interval %.2f ms (measured %.2f)", p.index, (unsigned long long)p.frame, p.dtGame * 1000, p.dtRaw * 1000);
+        if (next && p.dtRaw > 0) printf(", the next frame's measured %.2f ms: f = %.3f of this field", next->dtRaw * 1000, next->dtRaw / p.dtRaw);
+        printf(next ? "\n" : ", no next pair\n");
+        for (int e = 0; e < 2; e++) {
+            const char* eye = e ? "right" : "left";
+            const warpdump::Eye& y = p.eye[e];
+            Replayed r;
+            if (!LoadPair(dir, p, e, d.format, r)) {
+                if (r.src) r.src->Release();
+                if (r.out) r.out->Release();
+                *worst = -1;
+                continue;
+            }
+            auto run = [&](float f, bool debug) {
+                if (!warp::RecordWarp(g_cl, 0, e, r.src, d.format, r.rtv, y.w, y.h, f, debug)) printf("RecordWarp failed\n"), exit(2);
+                Submit();
+                return Show(Download(r.out, y.w, y.h), y.w, y.h, d.format);
+            };
+            const Img src = Show(r.image, y.w, y.h, d.format);
+            Img truth;
+            std::vector<uint32_t> npx;
+            if (next && next->eye[e].w == y.w && next->eye[e].h == y.h && LoadSource(dir, *next, e, d.format, npx)) {
+                const warpdump::Eye& ny = next->eye[e];
+                float dot = 0, mm = 0;
+                for (int k = 0; k < 4; k++) dot += y.pose[k] * ny.pose[k];
+                for (int k = 4; k < 7; k++) mm += (y.pose[k] - ny.pose[k]) * (y.pose[k] - ny.pose[k]);
+                printf("  %s: head to the next pair %.3f deg (taken out of the truth), %.1f mm (not)\n", eye,
+                       2 * acosf(std::min(1.0f, fabsf(dot))) * 57.29578f, sqrtf(mm) * 1000);
+                truth = Reproject(Show(npx, y.w, y.h, d.format), ny, y);
+            } else {
+                printf("  %s:\n", eye);
+            }
+            // f = 0 against the pair's own image; f = 1 (or -f) against the next pair's
+            pr("f = 0 / its own image", Diff(run(0, false), src, o));
+            const float tf = o.f >= 0 ? o.f : 1.0f;
+            const Img w = run(tf, o.debug);
+            std::vector<const Img*> panels = {&src, &w};
+            if (truth.w) {
+                char t[64];
+                snprintf(t, sizeof(t), "f = %.3f / the next pair's image", tf);
+                if (!o.debug) pr(t, Diff(w, truth, o));
+                pr("  (not warped / the next pair's)", Diff(src, truth, o));
+                panels.push_back(&truth);
+            }
+            SaveSideBySide(o.out + "\\pair" + std::to_string(p.index) + "_" + eye + "_source_warped_truth.png", panels, o);
+            for (const warpdump::Frame& fr : d.frames) {
+                if (fr.pair != p.index) continue;
+                Img game;
+                if (!LoadPng(dir + warpdump::FrameName(fr.number, e, fr.warped[e]), game)) {
+                    printf("    frame %d: no captured image\n", fr.number);
+                    *worst = -1;
+                    continue;
+                }
+                const bool same = o.f < 0 && (!o.debug || fr.debug);  // the captured frame itself
+                const float f = o.f >= 0 ? o.f : fr.f[e];
+                const Img re = fr.warped[e] || o.f >= 0 ? run(f, o.debug || fr.debug) : src;
+                const Err g = Diff(re, game, o);
+                char t[64];
+                snprintf(t, sizeof(t), "frame %d (%s, f = %.3f) / in game", fr.number, fr.warped[e] ? "warped" : "plain", f);
+                pr(t, g);
+                if (same) compared++;
+                if (same && *worst >= 0) *worst = std::max(*worst, g.max);
+                panels = {&src, &game, &re};
+                if (truth.w) {
+                    panels.push_back(&truth);
+                    if (!o.debug && !fr.debug) pr("  / the next pair's image", Diff(re, truth, o));
+                }
+                SaveSideBySide(o.out + "\\frame" + std::to_string(fr.number) + "_" + eye + "_source_game_replay" + (truth.w ? "_truth" : "") + ".png", panels, o);
+            }
+            r.src->Release(), r.out->Release();
+        }
+    }
+    if (o.f < 0 && !o.debug) {
+        printf("%d of %d captured eye images compared: ", compared, wanted);
+        if (*worst < 0) printf("parts of the dump are missing\n");
+        else if (!compared) printf("nothing to reproduce\n");
+        else if (*worst == 0) printf("reproduced exactly\n");
+        else printf("reproduced up to %d / 255\n", *worst);
+    }
+    return *worst < 0 ? 2 : 0;
+}
+
+// Head rotation in Reproject: turned left by 10 degrees, what is straight ahead is at tan 10 deg right.
+bool ReprojectTest()
+{
+    Img i;
+    i.w = 400, i.h = 300, i.stride = 1200;
+    i.px.resize((size_t)i.stride * i.h);
+    for (uint32_t y = 0; y < i.h; y++)
+        for (uint32_t x = 0; x < i.w; x++) i.px[(size_t)y * i.stride + x * 3] = (uint8_t)(x / 2), i.px[(size_t)y * i.stride + x * 3 + 1] = (uint8_t)(y / 2);
+    warpdump::Eye a, b;
+    const float tan[4] = {-1, 1, -0.75f, 0.75f}, ang = 10 / 57.29578f;
+    memcpy(a.tan, tan, 16);
+    memcpy(b.tan, tan, 16);
+    a.pose[3] = 1;
+    b.pose[1] = sinf(ang / 2), b.pose[3] = cosf(ang / 2);
+    const Img r = Reproject(i, b, a);
+    const size_t c = (size_t)150 * r.stride + 200 * 3;
+    const float want = (tanf(ang) + 1) / 2 * 400 / 2;
+    // pitched up: what is straight ahead is below the middle
+    b.pose[0] = sinf(ang / 2), b.pose[1] = 0;
+    const Img u = Reproject(i, b, a);
+    const float wantY = (0.75f + tanf(ang)) / 1.5f * 300 / 2;
+    return fabsf(r.px[c] - want) < 2 && fabsf(r.px[c + 1] - 75.0f) < 2 && fabsf(u.px[c] - 100.0f) < 2 && fabsf(u.px[c + 1] - wantY) < 2;
+}
+
+// The dump as src/shot.cpp writes it, from synthetic frames (3 game pairs, 5 headset frames, lists that
+// are not submitted), then its replay: bit-equal.
+int DumpTest(const std::string& dir)
+{
+    if (!ReprojectTest()) return printf("FAILED: the reprojection of the truth\n"), 1;
+    g_shotDir = Wide(dir) + L"\\";
+    int bad = 0;
+    for (DXGI_FORMAT format : {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB}) {
+        printf("--- format %d\n", (int)format);
+        if (!warp::Init(g_dev, format, g_q, g_q)) return 2;
+        Textures t[3][2];
+        ID3D12Resource* out[2];
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv[2];
+        const std::vector<Scene> scenes = Scenes();
+        for (int p = 0; p < 3; p++)
+            for (int e = 0; e < 2; e++) {
+                const Inputs in = MakeInputs(scenes[e ? 2 : 0], kW, kH, kW * 2 / 3, kH * 2 / 3, 1 + p, (float)p);
+                t[p][e] = MakeTextures(in, format, e);
+                warp::FieldInputs fi = FieldIn(in, t[p][e]);
+                fi.mvTexW += 37, fi.mvTexH += 11;  // (an extent smaller than the texture)
+                if (!warp::RecordField(g_cl, p, e, fi)) return printf("RecordField failed\n"), 2;
+            }
+        Submit();
+        shot::Target eyes[2], none;
+        shot::WarpTargets wt;
+        wt.format = format;
+        wt.fieldW = kW * 2 / 3, wt.fieldH = kH * 2 / 3;
+        for (int e = 0; e < 2; e++) {
+            out[e] = t[0][e].out;
+            rtv[e] = g_rtv->GetCPUDescriptorHandleForHeapStart();
+            rtv[e].ptr += (SIZE_T)e * g_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+            g_dev->CreateRenderTargetView(out[e], nullptr, rtv[e]);
+            eyes[e].desc = out[e]->GetDesc();
+            eyes[e].format = format;
+            warp::FieldView v;
+            if (!warp::GetField(0, e, v)) return 2;
+            wt.src[e] = t[0][e].image->GetDesc();
+            wt.field[e] = v.tex->GetDesc();
+            wt.maxWarp = v.maxWarp;
+        }
+        std::string where;
+        if (!shot::Start(g_dev, true, eyes, none, none, 4, &wt, where)) return printf("shot::Start: %s\n", where.c_str()), 2;
+        for (int i = 0; i < 1000 && !shot::Recording(); i++) Sleep(10);
+        std::vector<shot::WarpFrame> given;
+        for (int h = 0; h < 5; h++) {
+            const int p = h / 2;
+            const float f = h & 1 ? (h == 1 ? 0.4567f : 1.0f) : 0;
+            const bool warped[2] = {f > 0, f > 0};
+            for (int attempt = h == 1 || h == 4 ? 0 : 1; attempt < 2; attempt++) {
+                shot::WarpFrame w;
+                w.pair.frame = 1000 + p, w.pair.seq = 5 + p, w.pair.displayTime = 123456789012345 + p * 22222222ll;
+                w.pair.dtGame = 0.0222f, w.pair.dtRaw = 0.0221234567;
+                w.displayTime = 123456789012345 + h * 11111111ll;
+                for (int e = 0; e < 2; e++) {
+                    warp::FieldView v;
+                    if (!warp::GetField(p, e, v)) return 2;
+                    w.f[e] = f;
+                    w.src[e] = t[p][e].image;
+                    w.field[e] = v.tex;
+                    warpdump::Eye& y = w.pair.eye[e];
+                    y.useW = v.useW, y.useH = v.useH, y.texW = v.w, y.texH = v.h;
+                    y.pose[3] = 1, y.pose[4] = 0.0321f;
+                    const float tan[4] = {-1.1f, 0.9f, -1, 0.8f};
+                    memcpy(y.tan, tan, 16);
+                    if (f > 0) {
+                        if (!warp::RecordWarp(g_cl, p, e, w.src[e], format, rtv[e], kW, kH, f, false)) return printf("RecordWarp failed\n"), 2;
+                    } else {
+                        Barrier(w.src[e], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        Barrier(out[e], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
+                        g_cl->CopyResource(out[e], w.src[e]);
+                        Barrier(w.src[e], D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                        Barrier(out[e], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    }
+                }
+                ID3D12Resource* const img[4] = {out[0], out[1], nullptr, nullptr};
+                shot::Record(g_cl, img, warped, &w);
+                if (attempt == 0) {  // not submitted: taken again
+                    CHECK(g_cl->Close());
+                    CHECK(g_alloc->Reset());
+                    CHECK(g_cl->Reset(g_alloc, nullptr));
+                    shot::Submitted(nullptr, 0);
+                } else {
+                    Submit();
+                    shot::Submitted(g_fence, g_val);
+                    given.push_back(w);
+                }
+            }
+        }
+        for (int i = 0; i < 6000 && shot::Busy(); i++) Sleep(10);
+        if (shot::Busy()) return printf("FAILED: the burst does not end\n"), 1;
+        Sleep(200);  // (the worker's last steps)
+        while (!where.empty() && where.back() == '\\') where.pop_back();
+        {  // (UTF-8; the replay's paths are in the code page, as from the command line)
+            const std::wstring w = Wide(where, CP_UTF8);
+            where.assign(WideCharToMultiByte(CP_ACP, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr), '\0');
+            WideCharToMultiByte(CP_ACP, 0, w.c_str(), (int)w.size(), &where[0], (int)where.size(), nullptr, nullptr);
+        }
+        ReplayOpts o;
+        o.dir = where;
+        o.out = where + "\\replay";
+        int worst = -1;
+        if (Replay(o, &worst) || worst != 0) printf("FAILED: the replay is not bit-equal (%d)\n", worst), bad++;
+        warpdump::Dump d;
+        warpdump::ReadHeader(Wide(where) + L"\\", d);
+        bool same = d.pairs.size() == 3 && d.frames.size() == 4 && d.format == format && d.maxWarp == wt.maxWarp;
+        for (size_t i = 0; same && i < 3; i++) {
+            const warpdump::Pair &a = d.pairs[i], &b = given[2 * i].pair;
+            same = a.index == (int)i && a.frame == b.frame && a.seq == b.seq && a.displayTime == b.displayTime &&
+                   fabs(a.dtGame - b.dtGame) < 1e-9 && fabs(a.dtRaw - b.dtRaw) < 1e-9;
+            for (int e = 0; same && e < 2; e++)
+                same = !memcmp(a.eye[e].pose, b.eye[e].pose, 28) && !memcmp(a.eye[e].tan, b.eye[e].tan, 16) && a.eye[e].useW == b.eye[e].useW &&
+                       a.eye[e].useH == b.eye[e].useH && a.eye[e].texW == b.eye[e].texW && a.eye[e].texH == b.eye[e].texH && a.eye[e].w == kW && a.eye[e].h == kH;
+        }
+        for (size_t i = 0; same && i < 4; i++)
+            same = d.frames[i].number == (int)i + 1 && d.frames[i].pair == (int)i / 2 && d.frames[i].displayTime == given[i].displayTime &&
+                   d.frames[i].warped[0] == (given[i].f[0] > 0) && d.frames[i].f[0] == given[i].f[0] && d.frames[i].f[1] == given[i].f[1];
+        if (!same) printf("FAILED: the header differs from what was recorded\n"), bad++;
+        for (auto& x : t)
+            for (Textures& y : x) Free(y);
+    }
+    printf(bad ? "dump test: FAILED\n" : "dump test: OK (bit-equal in every format)\n");
+    return bad ? 1 : 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
 {
-    if (argc < 2) return printf("warptest <out dir> [-only <text>] [-debug] [-d3ddebug] [-time]\n"), 1;
-    const std::string dir = argv[1];
+    if (argc < 2) return printf("warptest <out dir> [-only <text>] [-debug] [-d3ddebug] [-time | -dumptest]\nwarptest -replay <dir> [-out <dir>] [-crop x y w h] [-f x] [-debug] [-d3ddebug]\n"), 1;
+    const bool replay = !strcmp(argv[1], "-replay");
+    if (replay && argc < 3) return printf("-replay <dir>\n"), 1;
+    const std::string dir = argv[replay ? 2 : 1];
+    ReplayOpts ro;
+    ro.dir = dir;
+    ro.out = dir + "\\replay";
     std::string only;
-    bool debugView = false, d3dDebug = false, time = false;
-    for (int i = 2; i < argc; i++) {
+    bool debugView = false, d3dDebug = false, time = false, dumpTest = false;
+    for (int i = replay ? 3 : 2; i < argc; i++) {
         const std::string a = argv[i];
         if (a == "-only" && i + 1 < argc) only = argv[++i];
         else if (a == "-debug") debugView = true;
         else if (a == "-d3ddebug") d3dDebug = true;
         else if (a == "-time") time = true;
+        else if (a == "-dumptest") dumpTest = true;
+        else if (a == "-out" && i + 1 < argc) ro.out = argv[++i];
+        else if (a == "-f" && i + 1 < argc) ro.f = (float)atof(argv[++i]);
+        else if (a == "-crop" && i + 4 < argc) {
+            for (uint32_t& c : ro.crop) c = (uint32_t)atoi(argv[++i]);
+        }
     }
-    CreateDirectoryA(dir.c_str(), nullptr);
+    if (!replay) CreateDirectoryA(dir.c_str(), nullptr);
     CHECK(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
     CHECK(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&g_wic)));
     InitDevice(d3dDebug);
+    if (replay) {
+        int worst = 0;
+        ro.debug = debugView;
+        return Replay(ro, &worst);
+    }
+    if (dumpTest) return DumpTest(dir);
     if (!warp::Init(g_dev, kColour, g_q, g_q)) return 2;
     if (time) return Time(only);
     printf("%-18s %8s %8s %8s   (error 0..255: whole image; where the truth differs from the plain image; %% of pixels\n"

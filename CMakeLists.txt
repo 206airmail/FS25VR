@@ -35,6 +35,7 @@ add_library(dinput8 SHARED
     src/mvec.cpp
     src/warp.cpp
     src/shot.cpp
+    src/warpdump.cpp
     src/dinput8.def
 )
 
@@ -70,7 +71,7 @@ set_target_properties(dinput8 PROPERTIES OUTPUT_NAME "dinput8")
 #   cmake --build build --target warptest
 if(MSVC)
     set(WARPTEST_SRC ${CMAKE_SOURCE_DIR}/src/warp.cpp CACHE FILEPATH "the warp.cpp warptest is built around")
-    add_executable(warptest EXCLUDE_FROM_ALL tests/warptest.cpp ${WARPTEST_SRC})
+    add_executable(warptest EXCLUDE_FROM_ALL tests/warptest.cpp src/shot.cpp src/warpdump.cpp ${WARPTEST_SRC})
     target_include_directories(warptest PRIVATE src)
     target_compile_definitions(warptest PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
     target_compile_options(warptest PRIVATE /W3 /EHsc)

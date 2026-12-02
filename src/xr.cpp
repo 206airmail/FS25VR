@@ -136,6 +136,10 @@ struct Published {
     XrTime   displayTime = 0;
     float    dtGame = 0;
     UINT64   warpWritten = 0;
+    // for the screenshot key's warp dump (shot.h): its game frame, the interval as measured, the tangents
+    uint64_t frame = 0;
+    double   dtRaw = 0;
+    float    tan[2][4]{};
 };
 constexpr int kMaxAge = 64;
 // Staging sets per eye chain (async mode): the compositor can hold a pair back while the game draws
@@ -1846,9 +1850,9 @@ bool SameDevice(ID3D12Resource* r)
 // eye's field pass (the plane's DLSS motion vectors minus the motion the head alone caused, from the
 // plane's depth and this and the previous frame's eye poses). False (the pair is shown as without
 // spacewarp: turnReprojection, depth) when an input is missing or implausible; why is logged when
-// it changes. dtGame: the game frame interval (s); written: the field pass's game-queue fence value.
+// it changes. dtGame: the game frame interval (s), dtRaw: the same as measured; written: the field pass's game-queue fence value.
 bool SpacewarpField(int set, const FrameRecord& rec, const mvec::Capture mc[2], const bool mhave[2],
-                    const depth::Capture dc[2], const bool dhave[2], float& dtGame, UINT64& written)
+                    const depth::Capture dc[2], const bool dhave[2], float& dtGame, double& dtRaw, UINT64& written)
 {
     const SwPrev prev = S.swPrev;
     SwPrev& cur = S.swPrev;  // this frame is the next one's previous camera
@@ -1862,6 +1866,7 @@ bool SpacewarpField(int set, const FrameRecord& rec, const mvec::Capture mc[2], 
         memcpy(cur.tan[e], rec.planes.plane[e].tan, sizeof(cur.tan[e]));
     }
     dtGame = 0;
+    dtRaw = 0;
     written = 0;
     auto scaleOk = [](const mvec::Capture& c) {
         return std::isfinite(c.scale[0]) && std::isfinite(c.scale[1]) && c.scale[0] != 0 && c.scale[1] != 0;
@@ -1898,6 +1903,7 @@ bool SpacewarpField(int set, const FrameRecord& rec, const mvec::Capture mc[2], 
         } else {
             const double sm = S.swDtSmooth > 0 ? S.swDtSmooth : raw;
             dtGame = (float)(0.75 * raw + 0.25 * sm);
+            dtRaw = raw;
             S.swDtSmooth = 0.8 * sm + 0.2 * raw;
             S.swDtSum += raw;
             S.swDispSum += (double)(rec.displayTime - prev.time) * 1e-9;
@@ -3246,8 +3252,9 @@ void CopyFrame(IDXGISwapChain* swap)
                 for (int e = 0; e < 2 && dok; e++) dok = CopyDepth(e, set, dcap[e], dn[e], df[e], dr[e]);
                 // spacewarp=2: the pair's motion field (warp.h)
                 float swDt = 0;
+                double swDtRaw = 0;
                 UINT64 swWritten = 0;
-                const bool sw = S.swCan && SpacewarpField(set, rec, mcap, mhave, dcap, dhave, swDt, swWritten);
+                const bool sw = S.swCan && SpacewarpField(set, rec, mcap, mhave, dcap, dhave, swDt, swDtRaw, swWritten);
                 PublishPair(set, rec.eyePose, rec.eyeFov, yaw, hasYaw, gen, rec.slot, rec.target, rec.hud != nullptr);
                 Published& pd = S.pub[set];
                 pd.depth = dok;
@@ -3259,6 +3266,9 @@ void CopyFrame(IDXGISwapChain* swap)
                 pd.displayTime = rec.displayTime;
                 pd.dtGame = swDt;
                 pd.warpWritten = swWritten;
+                pd.frame = rec.frame;
+                pd.dtRaw = swDtRaw;
+                for (int e = 0; e < 2; e++) memcpy(pd.tan[e], rec.planes.plane[e].tan, sizeof(pd.tan[e]));
                 for (int e = 0; e < 2; e++) pd.depthNear[e] = dn[e], pd.depthFar[e] = df[e], pd.depthRect[e] = dr[e];
                 for (int e = 0; e < 2; e++) S.eyes[e].writeSet = (set + 1) % kSets;  // the next pair goes into the next textures
             } else if (ok) {
@@ -3484,9 +3494,11 @@ bool PrepareStagingCopies(ID3D12Device* device)
 constexpr int kChains = 6;  // compositor copies: both eyes, the menu quad, the HUD, both eyes' depth
 
 // spacewarp=2: warpF[e] > 0 draws eye e warped by that many game frames (warp.h) instead of the copy;
-// warpWait: the game-queue fence value of its motion field.
+// warpWait: the game-queue fence value of its motion field. dump (null: none): the eyes' pair, for the
+// screenshot key's warp dump (its images and fields are filled in here).
 int RecordStagingCopies(Chain* chains[kChains], const bool copy[kChains], const uint32_t idx[kChains],
-                        const int set[kChains], const float* warpF = nullptr, UINT64 warpWait = 0, bool debugView = false)
+                        const int set[kChains], const float* warpF = nullptr, UINT64 warpWait = 0, bool debugView = false,
+                        shot::WarpFrame* dump = nullptr)
 {
     int a = S.cIndex;
     S.cIndex = (S.cIndex + 1) % 3;
@@ -3543,7 +3555,22 @@ int RecordStagingCopies(Chain* chains[kChains], const bool copy[kChains], const 
         n++;
     }
     if (timing) warp::TimerEnd(warp::kComp, S.cList, timer), ended = true;  // (a warp fell back to the copy)
-    if (shot::Recording()) shot::Record(S.cList, shotImg, shotWarped);
+    if (shot::Recording()) {
+        for (int e = 0; e < 2 && dump; e++) {
+            warp::FieldView v;
+            if (!shotImg[e] || !warp::GetField(set[e], e, v)) {
+                dump = nullptr;
+                break;
+            }
+            dump->src[e] = chains[e]->staging[set[e]];
+            dump->field[e] = v.tex;
+            warpdump::Eye& y = dump->pair.eye[e];
+            y.useW = v.useW, y.useH = v.useH;
+            y.texW = v.w, y.texH = v.h;
+        }
+        if (dump) written = std::max(written, warpWait);  // (a plain pair's field is read too)
+        shot::Record(S.cList, shotImg, shotWarped, dump);
+    }
     if (FAILED(S.cList->Close())) {  // recording failed (device lost): nothing copied
         shot::Submitted(nullptr, 0);
         return 0;
@@ -3799,6 +3826,8 @@ void CompositorFrame()
         float warpF[2] = {};
         UINT64 warpWait = 0;
         bool eyesOk = true;
+        shot::WarpFrame shotWarp;
+        bool haveShotWarp = false;
         const bool swDebug = g_config.spacewarpDebug == 1;
         if (es >= 0 && S.pub[es].warp) {
             const Published& wp = S.pub[es];
@@ -3807,7 +3836,27 @@ void CompositorFrame()
             const float f = std::min((float)(dt / wp.dtGame), kSwMaxF);
             // (spacewarpIsolate=1, a test: the field is made at Present, but the eyes are plain copies)
             if (can && (f > 0.01f || swDebug) && g_config.spacewarpIsolate != 1)
-                warpF[0] = warpF[1] = std::max(f, 0.001f), warpWait = wp.warpWritten;
+                warpF[0] = warpF[1] = std::max(f, 0.001f);
+            warpWait = wp.warpWritten;
+            if (can && shot::Recording()) {
+                haveShotWarp = true;
+                shotWarp.displayTime = fs.predictedDisplayTime;
+                shotWarp.debug = swDebug;
+                warpdump::Pair& d = shotWarp.pair;
+                d.frame = wp.frame;
+                d.seq = wp.seq;
+                d.displayTime = wp.displayTime;
+                d.dtGame = wp.dtGame;
+                d.dtRaw = wp.dtRaw;
+                for (int e = 0; e < 2; e++) {
+                    shotWarp.f[e] = warpF[e];
+                    const XrPosef& o = wp.pose[e];
+                    const float pose[7] = {o.orientation.x, o.orientation.y, o.orientation.z, o.orientation.w,
+                                           o.position.x,    o.position.y,    o.position.z};
+                    memcpy(d.eye[e].pose, pose, sizeof(pose));
+                    memcpy(d.eye[e].tan, wp.tan[e], sizeof(d.eye[e].tan));
+                }
+            }
             if (!can) {
                 S.swCannot++;
                 if (rewarp) eyesOk = false;
@@ -3822,7 +3871,7 @@ void CompositorFrame()
         bool record[kChains] = {copy[0] && es >= 0 && eyesOk, copy[1] && es >= 0 && eyesOk, copy[2], copy[3] && hs >= 0,
                                 copy[4] && pd, copy[5] && pd};
         const int set[kChains] = {std::max(es, 0), std::max(es, 0), 0, std::max(hs, 0), std::max(ps, 0), std::max(ps, 0)};
-        if (canRecord) copied = RecordStagingCopies(chains, record, idx, set, warpF, warpWait, swDebug);
+        if (canRecord) copied = RecordStagingCopies(chains, record, idx, set, warpF, warpWait, swDebug, haveShotWarp ? &shotWarp : nullptr);
         // nothing recorded (GPU wait gave up, or no pair to show after all): the images stay
         // checked out unwritten (step 4) and the previous images and poses stay in use
         for (int i = 0; i < kChains; i++) written[i] = record[i] && copied > 0;
@@ -5252,7 +5301,8 @@ bool RequestScreenshot(std::string& msg)
     // compositor never waits for the file system
     ID3D12Device* device = nullptr;
     shot::Target eyes[2], hud, quad;
-    bool stereo = false;
+    shot::WarpTargets wt;
+    bool stereo = false, haveWarp = false;
     const char* why = nullptr;
     {
         std::lock_guard<std::recursive_mutex> lock(S.mtx);
@@ -5269,6 +5319,21 @@ bool RequestScreenshot(std::string& msg)
         if (!why) {
             eyes[0] = target(S.eyes[0]), eyes[1] = target(S.eyes[1]), hud = target(S.hud), quad = target(S.quad);
             stereo = S.showStereo;
+            // the warp dump: the images and fields of a pair that has a field (the sets' are alike)
+            for (int s = 0; s < kSets && !haveWarp; s++) {
+                warp::FieldView v[2];
+                if (!S.pub[s].warp || !S.eyes[0].staging[s] || !S.eyes[1].staging[s] || !warp::GetField(s, 0, v[0]) ||
+                    !warp::GetField(s, 1, v[1]))
+                    continue;
+                haveWarp = true;
+                wt.format = S.chainFormat;
+                wt.maxWarp = v[0].maxWarp;
+                wt.fieldW = std::max(v[0].useW, v[1].useW), wt.fieldH = std::max(v[0].useH, v[1].useH);
+                for (int e = 0; e < 2; e++) {
+                    wt.src[e] = S.eyes[e].staging[s]->GetDesc();
+                    wt.field[e] = v[e].tex->GetDesc();
+                }
+            }
             device = S.device;
             device->AddRef();  // (a device change may release it meanwhile)
         }
@@ -5278,7 +5343,7 @@ bool RequestScreenshot(std::string& msg)
         Log("screenshot: not taken: %s", why);
         return false;
     }
-    const bool ok = shot::Start(device, stereo, eyes, hud, quad, g_config.screenshotFrames, msg);
+    const bool ok = shot::Start(device, stereo, eyes, hud, quad, g_config.screenshotFrames, haveWarp ? &wt : nullptr, msg);
     device->Release();
     if (!ok) {
         Log("screenshot: not taken: %s", msg.c_str());

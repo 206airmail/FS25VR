@@ -366,6 +366,62 @@ times both eyes at 2032x1696 -> 3048x2544 (`-time`). Not built by default and no
 `cmake --build build --target warptest`, then `build\warptest.exe <out dir>`. Another warp.cpp can be
 put under the same test with `-DWARPTEST_SRC=<file>`.
 
+### Replay of in-game captures
+
+With spacewarp running, the screenshot key (Left Alt + P) also dumps what the warp read (src/shot.cpp,
+src/warpdump.cpp), next to the PNG burst in the same folder:
+- `warp.txt`: the header (below).
+- `pair<p>_<left/right>_src.png`: the source (staging) image of game pair p, 24 bit, the stored 8-bit values
+  (not converted; the shaders do not read alpha).
+- `pair<p>_<left/right>_field.f16`: its motion field, the only other thing the warp reads: useW x useH texels,
+  rows from the top, tightly packed, 4 little-endian halves each: forward motion per game frame with the
+  head's own taken out (image uv, x right, y down), 1 / distance (game units), rim flag.
+The first 3 game pairs the burst shows, each copied with the first headset frame that comes from it (plain
+or warped); pairs still missing after the burst's last frame come from the next headset frames (at most
+16). Where three fields would pass 200 MB (above about 2400x1700 texels: DLAA), 2 pairs. A burst frame
+from a pair beyond these is listed with pair -1; a pair of larger fields than at the key press (a DLSS mode
+or dynamic resolution change during the burst) is left out and logged. About 115 MB of readback memory and GPU copy per pair at
+3048x2544 with 2032x1696 fields, once per pair, on the compositor's queue; nothing is made or copied
+without the key. On disk about 28 MB per field, 10 to 15 MB per image: some 300 to 350 MB a burst.
+
+`warp.txt`, text, one record per line, in this order:
+```
+fs25vr-warpdump 1
+format <DXGI_FORMAT of the source and the warp target>
+maxWarp <largest displacement, uv (warp.cpp kMaxWarp)>
+pair <p> frame <game frame number> seq <n> displayTime <XrTime ns> dtGame <s> dtRaw <s>
+eye <p> <0 left, 1 right> use <useW useH> tex <field texture w h> image <w h> pose <orientation xyzw, position xyz (m)> tan <left right bottom top>
+frame <k> pair <p> displayTime <XrTime ns> debug <0/1> warped <left right> f <left right>
+```
+displayTime of a pair: what it was rendered for; of a frame: the headset frame's predicted one. f =
+(frame's - pair's) / dtGame, limited as in xr.cpp; the other constants of the warp are the image size,
+use and maxWarp. dtGame is the game frame interval before the pair (camera placement to camera placement,
+QPC), smoothed; dtRaw the same as measured. pose: the raw LOCAL-space eye pose the pair was rendered from.
+
+What f = 1 means against the next pair (frame number + 1): the field is the motion of the interval
+before its pair, so f = 1 is that motion once more. The next pair is the true image at f = its dtRaw / this
+pair's dtRaw (the replay prints it): exactly 1 only with even frame times and steady motion (the
+simulation's own step is not measured). And the field has no head motion: the warped image is seen from
+pair N's eye pose, pair N+1's from its own. The replay turns the truth into N's orientation and
+frustum (bilinear; the part outside is black and not counted); the head's translation is only
+printed: far surfaces are right, the cab is off by translation / distance. A still head needs neither.
+
+`build\warptest.exe -replay <dir> [-out <dir>] [-crop x y w h] [-f x] [-debug]` runs the real passes on it
+and writes side by side, per pair and eye, source | warped to f = 1 (or x) | truth, and, per burst frame
+and eye, source | in game | replay | truth (default out: `<dir>\replay`). It prints per image the mean
+difference, the share of pixels more than 30 off and the largest difference, within the crop: the
+pair at f = 0 against its own image, at f = 1 against the truth (and the unwarped image against it),
+each burst frame against the captured PNG (at its own f: 0 on the same GPU and driver when the dump is
+complete; the last line
+sums it up and says how many images were compared) and against the truth (meaningful at f near 1). `-f` replaces the
+captured f, `-debug` draws the field as colour. A test of a changed warp.cpp: -DWARPTEST_SRC (it needs
+`warp::GetField`).
+
+`build\warptest.exe <dir> -dumptest` writes dumps of synthetic frames through the same code (shot.cpp, with lists
+that were not submitted between) in three swapchain formats and replays them: bit-equal. Only in the game: the
+xr.cpp side (the copies on the real queues, the real field and image formats, consecutive pairs under
+the frame lock, the poses and times in the header, how late the burst makes headset frames).
+
 Cost (RTX 5080, offline, both eyes, f = 1.7): warp 0.60 ms (end cap), 0.65 ms (railing), 0.82 ms (bars over
 the tube), 0.90 ms (thin bars), each scene tiled over the whole eye, a worst case; the search took 0.55
 ms. Field pass 0.08 ms per pair (before: 0.17 ms).

@@ -14,7 +14,6 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
@@ -26,8 +25,10 @@ namespace shot {
 namespace {
 
 enum Phase { kIdle, kPreparing, kArmed, kDone };
+enum Kind { kPicture, kWarpSource, kWarpField };
 
 struct Slot {
+    Kind                               kind = kPicture;
     D3D12_RESOURCE_DESC                desc{};  // the image it takes (a copy only from an image like it)
     DXGI_FORMAT                        format = DXGI_FORMAT_UNKNOWN;  // colour format (sRGB or linear)
     ID3D12Resource*                    buf = nullptr;
@@ -36,6 +37,8 @@ struct Slot {
     std::wstring                       name;  // file name, set when recorded
     ID3D12Fence*                       fence = nullptr;  // (a reference) the copy is done at value
     UINT64                             value = 0;
+    UINT                               useW = 0, useH = 0;  // kWarpField: the part recorded
+    int                                pair = -1;           // kWarpSource, kWarpField
 };
 
 struct Job {
@@ -47,6 +50,13 @@ struct Job {
     std::vector<Slot> slots;  // stereo: frame k's eye e at 2k + e, then the HUD (hudSlot); menu: frame k at k
     int               hudSlot = -1;
     int               warped = 0, plain = 0;  // eye frames of each kind recorded
+    // the warp dump (shot.h): pair p's left / right source, left / right field at warpSlot + 4p ..
+    int               warpSlot = -1, maxPairs = 0;
+    int               tail = 0;          // headset frames seen after the burst's last
+    bool              pairUnfit = false;  // logged: a pair of other sizes was left out
+    bool              pairSeen = false;  // a frame of the burst came from a warped pair
+    warpdump::Dump    dump;
+    std::vector<int>  pairSaved;  // files written of each pair
 };
 
 std::mutex              g_m;
@@ -55,6 +65,7 @@ Phase                   g_phase = kIdle;
 Job*                    g_job = nullptr;   // while armed / done (the worker owns it)
 int                     g_taken = 0;       // frames recorded (submitted or in the open list)
 bool                    g_hudTaken = false;
+bool                    g_pairOpen = false;   // the open list holds a warp pair
 bool                    g_frameOpen = false;  // the open list holds a frame (not only the HUD)
 std::vector<int>        g_open;            // slots recorded into the list not yet submitted
 std::deque<int>         g_ready;           // submitted slots, for the worker
@@ -62,6 +73,8 @@ ULONGLONG               g_lastFrame = 0;   // tick of the last recorded frame (o
 std::atomic<bool>       g_recording{false};
 std::atomic<bool>       g_hasOpen{false};
 
+constexpr int kMaxPairs = 3;     // game pairs dumped for the warp replay
+constexpr int kTailFrames = 16;  // headset frames after the burst in which the last of them may come
 constexpr ULONGLONG kIdleTimeoutMs = 3000;  // no frame to record for this long: the burst ends
 
 std::string Utf8(const std::wstring& w)
@@ -92,13 +105,14 @@ bool Fits(const Slot& s, const D3D12_RESOURCE_DESC& d)
            d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.SampleDesc.Count == 1;
 }
 
-void CopyInto(ID3D12GraphicsCommandList* cl, ID3D12Resource* img, const Slot& s)
+void CopyInto(ID3D12GraphicsCommandList* cl, ID3D12Resource* img, const Slot& s,
+              D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_RENDER_TARGET)
 {
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition.pResource = img;
     b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    b.Transition.StateBefore = rest;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
     cl->ResourceBarrier(1, &b);
     D3D12_TEXTURE_COPY_LOCATION dst{};
@@ -109,72 +123,48 @@ void CopyInto(ID3D12GraphicsCommandList* cl, ID3D12Resource* img, const Slot& s)
     src.pResource = img;
     src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     src.SubresourceIndex = 0;
-    cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    const D3D12_BOX used = {0, 0, 0, s.useW, s.useH, 1};
+    cl->CopyTextureRegion(&dst, 0, 0, 0, &src, s.kind == kWarpField ? &used : nullptr);
     std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
     cl->ResourceBarrier(1, &b);
 }
 
-// Linear 8-bit value -> sRGB-encoded 8-bit value (a UNORM swapchain is shown as linear light).
-const uint8_t* LinearToSrgb()
+// The headset frame's game pair for the warp dump: its index in the dump, copied now if it is new
+// (-1: not taken). Under g_m.
+int RecordPair(ID3D12GraphicsCommandList* cl, Job& j, const WarpFrame& w)
 {
-    static uint8_t lut[256];
-    static std::once_flag once;
-    std::call_once(once, [] {
-        for (int i = 0; i < 256; i++) {
-            const double l = i / 255.0;
-            const double s = l <= 0.0031308 ? l * 12.92 : 1.055 * std::pow(l, 1.0 / 2.4) - 0.055;
-            lut[i] = (uint8_t)std::lround(std::min(std::max(s, 0.0), 1.0) * 255.0);
-        }
-    });
-    return lut;
-}
-
-// The slot's mapped pixels -> 24-bit BGR rows (alpha dropped: the HUD's premultiplied colour is its
-// picture over black), sRGB-encoded.
-bool Convert(const Slot& s, const uint8_t* mapped, std::vector<uint8_t>& out, UINT& stride)
-{
-    const UINT w = (UINT)s.desc.Width, h = s.desc.Height;
-    const bool bgra = s.format == DXGI_FORMAT_B8G8R8A8_UNORM || s.format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-    const bool srgb = s.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || s.format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-    const uint8_t* lut = srgb ? nullptr : LinearToSrgb();
-    stride = (w * 3 + 3) & ~3u;
-    out.resize((size_t)stride * h);
-    for (UINT y = 0; y < h; y++) {
-        const uint8_t* src = mapped + s.fp.Offset + (size_t)y * s.fp.Footprint.RowPitch;
-        uint8_t* dst = out.data() + (size_t)y * stride;
-        for (UINT x = 0; x < w; x++, src += 4, dst += 3) {
-            uint8_t r = bgra ? src[2] : src[0], g = src[1], b = bgra ? src[0] : src[2];
-            if (lut) r = lut[r], g = lut[g], b = lut[b];
-            dst[0] = b, dst[1] = g, dst[2] = r;
+    std::vector<warpdump::Pair>& pairs = j.dump.pairs;
+    for (const warpdump::Pair& p : pairs)
+        if (p.seq == w.pair.seq) return p.index;
+    const int n = (int)pairs.size();
+    if (n >= j.maxPairs) return -1;
+    Slot* s = &j.slots[j.warpSlot + 4 * n];
+    for (int e = 0; e < 2; e++) {
+        const warpdump::Eye& y = w.pair.eye[e];
+        const Slot& f = s[2 + e];
+        if (!w.src[e] || !w.field[e] || !Fits(s[e], w.src[e]->GetDesc()) || !f.buf || !y.useW || !y.useH ||
+            y.useW > f.desc.Width || y.useH > f.desc.Height || w.field[e]->GetDesc().Format != f.desc.Format) {
+            if (!j.pairUnfit)
+                Log("screenshot: warp dump: a game pair of other sizes than at the key press is left out (field %ux%u, then up to %llux%u)",
+                    y.useW, y.useH, (unsigned long long)f.desc.Width, f.desc.Height);
+            j.pairUnfit = true;
+            return -1;
         }
     }
-    return true;
-}
-
-HRESULT WritePng(IWICImagingFactory* wic, const std::wstring& path, UINT w, UINT h, UINT stride, std::vector<uint8_t>& px)
-{
-    IWICStream* stream = nullptr;
-    IWICBitmapEncoder* enc = nullptr;
-    IWICBitmapFrameEncode* frame = nullptr;
-    IPropertyBag2* props = nullptr;
-    HRESULT hr = wic->CreateStream(&stream);
-    if (SUCCEEDED(hr)) hr = stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE);
-    if (SUCCEEDED(hr)) hr = wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc);
-    if (SUCCEEDED(hr)) hr = enc->Initialize(stream, WICBitmapEncoderNoCache);
-    if (SUCCEEDED(hr)) hr = enc->CreateNewFrame(&frame, &props);
-    if (SUCCEEDED(hr)) hr = frame->Initialize(props);
-    if (SUCCEEDED(hr)) hr = frame->SetSize(w, h);
-    WICPixelFormatGUID fmt = GUID_WICPixelFormat24bppBGR;
-    if (SUCCEEDED(hr)) hr = frame->SetPixelFormat(&fmt);
-    if (SUCCEEDED(hr) && fmt != GUID_WICPixelFormat24bppBGR) hr = E_FAIL;
-    if (SUCCEEDED(hr)) hr = frame->WritePixels(h, stride, (UINT)px.size(), px.data());
-    if (SUCCEEDED(hr)) hr = frame->Commit();
-    if (SUCCEEDED(hr)) hr = enc->Commit();
-    if (props) props->Release();
-    if (frame) frame->Release();
-    if (enc) enc->Release();
-    if (stream) stream->Release();
-    return hr;
+    warpdump::Pair p = w.pair;
+    p.index = n;
+    for (int e = 0; e < 2; e++) {
+        p.eye[e].w = (uint32_t)s[e].desc.Width, p.eye[e].h = s[e].desc.Height;
+        s[e].name = warpdump::SrcName(n, e);
+        CopyInto(cl, w.src[e], s[e]);
+        s[2 + e].name = warpdump::FieldName(n, e);
+        s[2 + e].useW = p.eye[e].useW, s[2 + e].useH = p.eye[e].useH;
+        CopyInto(cl, w.field[e], s[2 + e], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    for (int i = 0; i < 4; i++) g_open.push_back(j.warpSlot + 4 * n + i);
+    pairs.push_back(p);
+    g_pairOpen = true;
+    return n;
 }
 
 // Worker: waits for the slot's copy, converts and writes it.
@@ -191,14 +181,22 @@ bool Save(Job& j, Slot& s, IWICImagingFactory* wic, HANDLE ev)
     void* p = nullptr;
     D3D12_RANGE read{0, (SIZE_T)s.total};
     if (!why && FAILED(hr = s.buf->Map(0, &read, &p))) why = "the readback could not be mapped";
-    if (!why) {
+    if (!why && s.kind == kWarpField) {
+        if (!warpdump::WriteField(j.dir + s.name, (const uint8_t*)p + s.fp.Offset, s.fp.Footprint.RowPitch, s.useW, s.useH))
+            why = "the file could not be written";
+        D3D12_RANGE none{0, 0};
+        s.buf->Unmap(0, &none);
+    } else if (!why) {
+        // 24-bit, sRGB-encoded (the HUD's premultiplied colour is its picture over black); a warp
+        // source as stored
         std::vector<uint8_t> px;
         UINT stride = 0;
-        Convert(s, (const uint8_t*)p, px, stride);
+        warpdump::ToBgr24((const uint8_t*)p + s.fp.Offset, s.fp.Footprint.RowPitch, (UINT)s.desc.Width, s.desc.Height,
+                          warpdump::IsBgra(s.format), s.kind == kPicture && !warpdump::IsSrgb(s.format), px, stride);
         D3D12_RANGE none{0, 0};
         s.buf->Unmap(0, &none);
         if (!wic) why = "WIC is not available";
-        else if (FAILED(hr = WritePng(wic, j.dir + s.name, (UINT)s.desc.Width, s.desc.Height, stride, px)))
+        else if (FAILED(hr = warpdump::WritePng(wic, j.dir + s.name, (UINT)s.desc.Width, s.desc.Height, stride, px)))
             why = "the PNG could not be written";
     }
     if (why) Log("screenshot: %s not saved: %s (hr 0x%08x)", Utf8(s.name).c_str(), why, (unsigned)hr);
@@ -230,8 +228,21 @@ void Worker(Job* j)
         bd.SampleDesc.Count = 1;
         bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         if (FAILED(j->device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
-                                                      nullptr, IID_PPV_ARGS(&s.buf))))
+                                                      nullptr, IID_PPV_ARGS(&s.buf)))) {
+            s.buf = nullptr;
+            if (s.kind != kPicture) {  // the pictures without the warp dump
+                Log("screenshot: no warp dump: its readback buffers could not be made (out of memory?)");
+                j->maxPairs = 0;
+                for (Slot& t : j->slots)
+                    if (t.kind != kPicture && t.buf) {
+                        bytes -= t.total;
+                        t.buf->Release();
+                        t.buf = nullptr;
+                    }
+                break;
+            }
             why = "the readback buffers could not be made (out of memory?)";
+        }
         bytes += s.total;
     }
 
@@ -265,8 +276,25 @@ void Worker(Job* j)
                     continue;
                 }
             }
-            if (Save(*j, j->slots[si], wic, ev)) saved++;
+            Slot& s = j->slots[si];
+            if (!Save(*j, s, wic, ev)) continue;
+            if (s.kind == kPicture) saved++;
+            else j->pairSaved[s.pair]++;
         }
+    }
+    // the warp dump's header, with the pairs all files of which are there (nothing more is recorded now)
+    warpdump::Dump& d = j->dump;
+    if (!d.pairs.empty()) {
+        auto lost = [&](int pair) { return pair < 0 || j->pairSaved[pair] != 4; };
+        for (warpdump::Frame& f : d.frames)
+            if (lost(f.pair)) f.pair = -1;
+        d.pairs.erase(std::remove_if(d.pairs.begin(), d.pairs.end(), [&](const warpdump::Pair& p) { return lost(p.index); }),
+                      d.pairs.end());
+        if (!d.pairs.empty() && warpdump::WriteHeader(j->dir, d))
+            Log("screenshot: warp dump of %d game pairs (game frames %llu..%llu) with it: warp.txt, pair*_src.png, pair*_field.f16",
+                (int)d.pairs.size(), (unsigned long long)d.pairs.front().frame, (unsigned long long)d.pairs.back().frame);
+        else
+            Log("screenshot: the warp dump could not be written");
     }
     if (!saved) RemoveDirectoryW(j->dir.c_str());  // (only if empty: nothing was written)
     if (why) Log("screenshot: not taken: %s", why);
@@ -286,7 +314,7 @@ void Worker(Job* j)
         g_job = nullptr;
         g_taken = 0;
         g_hudTaken = false;
-        g_frameOpen = false;
+        g_frameOpen = g_pairOpen = false;
         g_ready.clear();
         g_phase = kIdle;
         g_recording = false;
@@ -298,7 +326,7 @@ void Worker(Job* j)
 } // namespace
 
 bool Start(ID3D12Device* device, bool stereo, const Target eyes[2], const Target& hud, const Target& menu, int frames,
-           std::string& msg)
+           const WarpTargets* warp, std::string& msg)
 {
     std::lock_guard<std::mutex> lock(g_m);
     if (g_phase != kIdle) {
@@ -361,6 +389,25 @@ bool Start(ID3D12Device* device, bool stereo, const Target eyes[2], const Target
         j->hudSlot = (int)j->slots.size();
         j->slots.push_back(slot(hud));
     }
+    if (stereo && warp && Supported(warp->format)) {
+        // the field files are raw: a pair less when a burst would come near 400 MB (DLAA)
+        const UINT64 fields = 2ull * 8 * warp->fieldW * warp->fieldH;
+        j->maxPairs = kMaxPairs * fields > 200000000 ? kMaxPairs - 1 : kMaxPairs;
+        j->pairSaved.assign(j->maxPairs, 0);
+        j->warpSlot = (int)j->slots.size();
+        j->dump.format = warp->format;
+        j->dump.maxWarp = warp->maxWarp;
+        for (int p = 0; p < j->maxPairs; p++)
+            for (int i = 0; i < 4; i++) {
+                Slot s;
+                s.kind = i < 2 ? kWarpSource : kWarpField;
+                s.pair = p;
+                s.desc = i < 2 ? warp->src[i] : warp->field[i - 2];
+                s.format = warp->format;
+                if (i >= 2) s.desc.Width = warp->fieldW, s.desc.Height = warp->fieldH;
+                j->slots.push_back(s);
+            }
+    }
     // (the worker owns j from here; it takes g_m, held here until this returns, before it frees j)
     const std::string where = j->dirUtf8;
     const int n = j->frames;
@@ -379,26 +426,31 @@ bool Start(ID3D12Device* device, bool stereo, const Target eyes[2], const Target
     return true;
 }
 
+bool Busy()
+{
+    std::lock_guard<std::mutex> lock(g_m);
+    return g_phase != kIdle;
+}
+
 bool Recording()
 {
     return g_recording.load();
 }
 
-void Record(ID3D12GraphicsCommandList* cl, ID3D12Resource* const img[4], const bool warped[2])
+void Record(ID3D12GraphicsCommandList* cl, ID3D12Resource* const img[4], const bool warped[2], const WarpFrame* warp)
 {
     std::lock_guard<std::mutex> lock(g_m);
-    if (g_phase != kArmed || !g_job || g_frameOpen) return;
+    if (g_phase != kArmed || !g_job || g_frameOpen || g_pairOpen) return;
     Job& j = *g_job;
     const int k = g_taken;
-    if (k >= j.frames) return;
+    const bool burst = k < j.frames;  // else only the warp dump's last pairs are missing
     bool frame = false;
-    if (j.stereo) {
+    if (burst && j.stereo) {
         Slot& l = j.slots[2 * k];
         Slot& r = j.slots[2 * k + 1];
         if (img[0] && img[1] && Fits(l, img[0]->GetDesc()) && Fits(r, img[1]->GetDesc())) {
-            const std::wstring pre = L"frame" + std::to_wstring(k + 1);
-            l.name = pre + (warped[0] ? L"_left_warped.png" : L"_left_plain.png");
-            r.name = pre + (warped[1] ? L"_right_warped.png" : L"_right_plain.png");
+            l.name = warpdump::FrameName(k + 1, 0, warped[0]);
+            r.name = warpdump::FrameName(k + 1, 1, warped[1]);
             CopyInto(cl, img[0], l);
             CopyInto(cl, img[1], r);
             g_open.push_back(2 * k);
@@ -413,20 +465,35 @@ void Record(ID3D12GraphicsCommandList* cl, ID3D12Resource* const img[4], const b
             g_open.push_back(j.hudSlot);
             g_hudTaken = true;
         }
-    } else if (img[3] && Fits(j.slots[k], img[3]->GetDesc())) {
+    } else if (burst && img[3] && Fits(j.slots[k], img[3]->GetDesc())) {
         j.slots[k].name = L"frame" + std::to_wstring(k + 1) + L"_menu.png";
         CopyInto(cl, img[3], j.slots[k]);
         g_open.push_back(k);
         frame = true;
     }
+    // (a pair is copied with the first headset frame of the burst, or after it, that comes from it)
+    if (warp && j.maxPairs && (frame || !burst)) {
+        const int pair = RecordPair(cl, j, *warp);
+        if (frame) {
+            warpdump::Frame f;
+            f.number = k + 1;
+            f.pair = pair;
+            f.displayTime = warp->displayTime;
+            f.debug = warp->debug;
+            for (int e = 0; e < 2; e++) f.warped[e] = warped[e], f.f[e] = warped[e] ? warp->f[e] : 0;
+            j.dump.frames.push_back(f);
+            j.pairSeen = true;
+        }
+    }
     if (frame) {
         g_taken++;
         g_frameOpen = true;
         g_lastFrame = GetTickCount64();
-        if (g_taken >= j.frames) {
-            g_phase = kDone;
-            g_recording = false;
-        }
+    }
+    if (!burst) j.tail++;
+    if (g_taken >= j.frames && (!j.pairSeen || (int)j.dump.pairs.size() >= j.maxPairs || j.tail >= kTailFrames)) {
+        g_phase = kDone;
+        g_recording = false;
     }
     if (!g_open.empty()) g_hasOpen = true;
 }
@@ -448,21 +515,23 @@ void Submitted(ID3D12Fence* fence, uint64_t value)
                 g_hudTaken = false;  // not submitted: taken again with a later frame
             }
         }
+        if (!fence && g_pairOpen) j.dump.pairs.pop_back();
         if (!fence && g_frameOpen) {
+            if (!j.dump.frames.empty() && j.dump.frames.back().number == g_taken) j.dump.frames.pop_back();
             g_taken--;
             if (j.stereo) {
                 const bool w = j.slots[2 * g_taken].name.find(L"_warped") != std::wstring::npos ||
                                j.slots[2 * g_taken + 1].name.find(L"_warped") != std::wstring::npos;
                 (w ? j.warped : j.plain)--;
             }
-            if (g_phase == kDone) {
-                g_phase = kArmed;
-                g_recording = true;
-            }
+        }
+        if (!fence && (g_frameOpen || g_pairOpen) && g_phase == kDone) {
+            g_phase = kArmed;
+            g_recording = true;
         }
     }
     g_open.clear();
-    g_frameOpen = false;
+    g_frameOpen = g_pairOpen = false;
     g_hasOpen = false;
     g_cv.notify_one();
 }
