@@ -916,170 +916,140 @@ void FindHudSites()
 }
 
 // ---------------------------------------------------------------------------------------------
-// Directional shadow mask per plane (mode 4). Right eye: shadows missing (hard shadows: the whole
-// eye shadowed; PCSS: blocky garbage). Static RE (rvas: current build / build 6ae078f7):
-//  - Each plane has its own directional shadow mask object (PCSS, 0x4580 bytes) at plane element
-//    +0xC0 (S+0x2610 vector, stride 0x198), created in SceneUpdate's per-plane fill (0x40EDA0);
-//    SceneRender copies it into the plane's pass view +0x5C0 and zeroes its +0xA0.
-//  - Graph execute (0x5EE390 / 0x5EC660) first runs, for every view, Prepare(mgr, view, ..., data,
-//    ..., shadowMap) (0x469090 / 0x467440, called from 0x633F00 / 0x632110): it stores data[2] (the
-//    sun's shadow) in mgr+0xA0 and fills the mask's constant buffer (PCSSDirectionalData:
-//    invViewProj of this view, cascade matrices/splits from 'data'). It returns early, before +0xA0,
-//    when 'data' (the view's culling result +0x58: directional shadow cascades) is null.
-//  - Later the "Shadow Buffers Render Task" Execute(task, size, cmd) (0x469EF0 / 0x4682A0; task
-//    +0x38 shadow map, +0x40 scene depth, +0x48 mgr) dispatches the mask compute if mgr+0xA0 is set
-//    and clears it, else CLEARS the noisy shadow texture to 0 (= fully shadowed).
-// A fully shadowed right eye means its Execute found +0xA0 zero. The hooks log both calls for the
-// first two-plane frames (which plane lacks data, or shares a mask object) and, with
-// shadowPlaneFix=1, let a view without shadow data use the frame's first view's cascades (the
-// shadow map is rendered once per frame; both eyes see the same world), and re-arm a mask object
-// whose pending state a previous plane's Execute already consumed (if two views really share one
-// mask object, both dispatches use the last Prepare's constant buffer: right for that view only).
-// The 9th Prepare argument (graph node +0x58) is passed through untouched.
-using PFN_ShadowPrepare = void (*)(void* mgr, void* view, void* a3, void* a4, void* data, void* a6, void* a7,
-                                   void* a8, void* shadowMap);
-using PFN_ShadowExecute = void (*)(void* task, uint64_t size, void* cmd);
-static PFN_ShadowPrepare o_ShadowPrepare = nullptr;
-static PFN_ShadowExecute o_ShadowExecute = nullptr;
+// Light data per pass (mode 4). Right eye: sun shadows of the wrong shape (PCSS) or the whole eye
+// shadowed (hard shadows). Static RE (rvas: current build 6b03781c / old build 6ae078f7):
+//  - Each lit culling view (main camera, mirror, environment map) owns a light data object at +0x968
+//    (light grid; the sun's shadow cascade matrices at +0x8..+0x408 that the shadow mask's Prepare
+//    (0x469090 / 0x467440) and the lighting read). The graph execute refreshes it each frame.
+//  - AddPass (0x5EDEC0 / 0x5EC190) takes the frame's next pooled pass element and stores the culling
+//    view in it (+0x8), but the element's light data pointer (+0x650) is only set by its constructor:
+//    it stays that of the view the element was FIRST created for. The engine relies on the n-th lit
+//    pass of a frame always belonging to the n-th culling view. With two planes both eye passes use
+//    culling view 0, so when a mirror or environment map created the second element earlier (flat
+//    screen, before VR was switched on), the right eye is shaded with that view's light data.
+// The hook sets the pointer from the pass's own culling view, what the constructor does for a new
+// element. Not only for two-plane frames: elements created by those go to mirrors after a switch
+// back to flat. shadowPlaneFix=0 only logs the mismatch.
+//  - The pointer also OWNS the light data: the pass state's destructor (0x6335B0 / 0x6317C0, for every
+//    pooled element when the graph goes) frees it; the culling view never does. So the hook remembers
+//    which object each element owns (the one it was constructed with) and the destructor hook puts that
+//    back. An element the engine constructed with an object another element owns already (e.g. both made by
+//    two-plane frames) owns none: the engine alone would free that object twice.
+using PFN_AddPass = BYTE* (*)(void* graph, void* node, uint64_t id, uint64_t flags, void* jitter, uint64_t a6,
+                              const char* name, void* cull);
+using PFN_PassStateDtor = void (*)(BYTE* state);
+static PFN_AddPass o_AddPass = nullptr;
+static PFN_PassStateDtor o_PassStateDtor = nullptr;
+static uint32_t g_passLightOff = 0;  // light data pointer in a pass element (0x650)
+static uint32_t g_cullLightOff = 0;  // light data pointer in a culling view (0x968)
+constexpr uint32_t kStateLight = 0x20;  // light data pointer in the pass state (element +0x630)
+struct PassOwner { void** slot; void* owned; };  // an element's light data pointer, the object it must free
+static std::vector<PassOwner> g_passOwners;
+static SRWLOCK g_passOwnersLock = SRWLOCK_INIT;
 
-struct ShadowState {
-    SRWLOCK  lock = SRWLOCK_INIT;
-    uint32_t frame = ~0u;        // g_frame the entries are for
-    int      prepares = 0, executes = 0;
-    void*    goodData = nullptr;  // first prepare of the frame with cascades (data and data[2] set)
-    int      goodIndex = -1;      // its prepare index
-    bool     curVerbose = false;  // this frame is logged call by call
-    struct Mgr { BYTE* mgr; uint64_t a0, a8; } mgrs[4];  // mask objects prepared this frame (more: not tracked)
-    int      nMgrs = 0;
-    uint32_t verboseFrames = 0;   // two-plane frames logged call by call
-    bool     loggedData = false, loggedRearm = false, loggedClear = false;
-};
-static ShadowState g_sh;
-constexpr uint32_t kShadowVerboseFrames = 3;
-
-static uint64_t ReadQ(const void* p, size_t off)
+// Called before the slot is changed for the first time: what it holds is the constructor's object.
+static void NotePassOwner(void** slot)
 {
-    const BYTE* q = (const BYTE*)p + off;
-    return Readable(q, 8) ? *(const uint64_t*)q : 0;
-}
-
-// Called with g_sh.lock held: starts a new frame's bookkeeping when g_frame moved on.
-static bool ShadowFrame()
-{
-    if (g_sh.frame != g_frame) {
-        if (g_sh.curVerbose)
-            Log("shadow: frame %u: %d prepare(s), %d execute(s)", g_sh.frame, g_sh.prepares, g_sh.executes);
-        g_sh.frame = g_frame;
-        g_sh.prepares = g_sh.executes = 0;
-        g_sh.goodData = nullptr;
-        g_sh.goodIndex = -1;
-        g_sh.nMgrs = 0;
-        g_sh.curVerbose = g_mode == 4 && g_stereo && ++g_sh.verboseFrames <= kShadowVerboseFrames;
+    AcquireSRWLockExclusive(&g_passOwnersLock);
+    void* owned = *slot;
+    bool known = false;
+    for (const PassOwner& o : g_passOwners) {
+        if (o.slot == slot) known = true;
+        if (o.owned == *slot) owned = nullptr;  // another element frees it
     }
-    return g_sh.curVerbose;
+    if (!known) g_passOwners.push_back({slot, owned});
+    ReleaseSRWLockExclusive(&g_passOwnersLock);
 }
 
-static void Hook_ShadowPrepare(void* mgr, void* view, void* a3, void* a4, void* data, void* a6, void* a7, void* a8,
-                               void* shadowMap)
+static void Hook_PassStateDtor(BYTE* state)
 {
-    AcquireSRWLockExclusive(&g_sh.lock);
-    bool verbose = ShadowFrame();
-    bool stereo = g_mode == 4 && g_stereo;
-    int index = g_sh.prepares++;
-    void* light = data ? (void*)ReadQ(data, 0x10) : nullptr;
-    void* useData = data;
-    if (light && !g_sh.goodData) g_sh.goodData = data, g_sh.goodIndex = index;
-    if (stereo && g_config.shadowPlaneFix && !light && g_sh.goodData) {
-        useData = g_sh.goodData;
-        if (!g_sh.loggedData) {
-            g_sh.loggedData = true;
-            Log("shadow fix: view %d of frame %u has no directional shadow cascades (data %p); using view %d's (%p)",
-                index, g_frame, data, g_sh.goodIndex, useData);
+    void** slot = (void**)(state + kStateLight);
+    AcquireSRWLockExclusive(&g_passOwnersLock);
+    for (size_t i = 0; i < g_passOwners.size(); i++)
+        if (g_passOwners[i].slot == slot) {
+            *slot = g_passOwners[i].owned;  // null: the destructor skips it
+            g_passOwners.erase(g_passOwners.begin() + i);
+            break;
         }
-    }
-    ReleaseSRWLockExclusive(&g_sh.lock);
-
-    o_ShadowPrepare(mgr, view, a3, a4, useData, a6, a7, a8, shadowMap);
-
-    AcquireSRWLockExclusive(&g_sh.lock);
-    uint64_t a0 = ReadQ(mgr, 0xA0), a8v = ReadQ(mgr, 0xA8);
-    if (stereo) {
-        int i = 0;
-        while (i < g_sh.nMgrs && g_sh.mgrs[i].mgr != (BYTE*)mgr) i++;
-        if (i < 4) {
-            g_sh.mgrs[i] = {(BYTE*)mgr, a0, a8v};
-            if (i == g_sh.nMgrs) g_sh.nMgrs++;
-        }
-    }
-    if (verbose)
-        Log("shadow: frame %u prepare %d: mask %p view %p data %p light %p map %p -> pending %llx%s", g_frame, index, mgr,
-            view, data, light, shadowMap, (unsigned long long)a0, useData != data ? " (fix: first view's cascades)" : "");
-    ReleaseSRWLockExclusive(&g_sh.lock);
+    ReleaseSRWLockExclusive(&g_passOwnersLock);
+    o_PassStateDtor(state);
 }
 
-static void Hook_ShadowExecute(void* task, uint64_t size, void* cmd)
+static BYTE* Hook_AddPass(void* graph, void* node, uint64_t id, uint64_t flags, void* jitter, uint64_t a6,
+                          const char* name, void* cull)
 {
-    AcquireSRWLockExclusive(&g_sh.lock);
-    bool verbose = ShadowFrame();
-    bool stereo = g_mode == 4 && g_stereo;
-    int index = g_sh.executes++;
-    BYTE* mgr = (BYTE*)ReadQ(task, 0x48);
-    uint64_t pending = mgr ? ReadQ(mgr, 0xA0) : 0;
-    void* map = (void*)ReadQ(task, 0x38);
-    bool rearmed = false;
-    if (stereo && g_config.shadowPlaneFix && mgr && !pending && Writable(mgr + 0xA0, 16)) {
-        for (int i = 0; i < g_sh.nMgrs; i++)
-            if (g_sh.mgrs[i].mgr == mgr && g_sh.mgrs[i].a0) {
-                *(uint64_t*)(mgr + 0xA0) = g_sh.mgrs[i].a0;
-                *(uint64_t*)(mgr + 0xA8) = g_sh.mgrs[i].a8;
-                rearmed = true;
-            }
+    BYTE* view = o_AddPass(graph, node, id, flags, jitter, a6, name, cull);
+    BYTE* elem = view - 0x20;
+    BYTE* owner = *(BYTE**)(elem + 8);  // the culling view the engine found in this frame's list, or null
+    if (!owner) return view;
+    void* own = *(void**)(owner + g_cullLightOff);
+    void** slot = (void**)(elem + g_passLightOff);
+    void* had = *slot;
+    bool stale = own && had != own;
+    if (own && g_config.shadowPlaneFix) {
+        NotePassOwner(slot);  // every lit element, so a later one made with the same object is recognised
+        *slot = own;
     }
-    if (rearmed && !g_sh.loggedRearm) {
-        g_sh.loggedRearm = true;
-        Log("shadow fix: execute %d of frame %u found mask %p already consumed (shared by two views); re-armed it",
-            index, g_frame, mgr);
-    }
-    uint64_t now = mgr ? ReadQ(mgr, 0xA0) : 0;
-    if (stereo && !now && g_sh.goodData && !g_sh.loggedClear) {
-        g_sh.loggedClear = true;
-        Log("shadow: execute %d of frame %u: mask %p has nothing pending; the engine clears it (fully shadowed view)%s",
-            index, g_frame, mgr, g_config.shadowPlaneFix ? "" : " (shadowPlaneFix=0)");
-    }
-    if (verbose)
-        Log("shadow: frame %u execute %d: mask %p pending %llx map %p scene depth %p%s", g_frame, index, mgr,
-            (unsigned long long)pending, map, (void*)ReadQ(task, 0x40), rearmed ? " (fix: re-armed)" : "");
-    ReleaseSRWLockExclusive(&g_sh.lock);
 
-    o_ShadowExecute(task, size, cmd);
+    // every pass of the first two-plane frames, then the first corrections (frames are built on one thread)
+    static uint32_t lastFrame = ~0u, frames = 0, staleLines = 0;
+    if (g_stereo && lastFrame != g_frame && frames < 4) lastFrame = g_frame, frames++;
+    bool first = g_stereo && lastFrame == g_frame && frames <= 3;
+    if (first || (stale && staleLines < 10)) {
+        if (!first) staleLines++;
+        Log("shadow: frame %u (%s) pass %x '%.40s': culling view %p, light data %p, its view's %p: %s", g_frame,
+            g_stereo ? "two planes" : "one plane", (uint32_t)id, name ? name : "", owner, had, own,
+            !stale ? "ok" : g_config.shadowPlaneFix ? "STALE, corrected" : "STALE, left as is (shadowPlaneFix=0)");
+    }
+    return view;
 }
 
-// Both functions by their prologue plus first body instructions (unique in both builds).
-static void InstallShadowHooks()
+static void InstallPassLightHook()
 {
-    // Prepare: mov rax,rsp; push rbx/rsi/r13/r15; sub rsp,X; movaps [rax-..],xmm7..xmm10; cookie;
-    // mov rax,[r9+458h]
-    BYTE* prep = FindPattern("48 8B C4 53 56 41 55 41 57 48 81 EC ?? ?? 00 00 0F 29 78 ?? 44 0F 29 40 ?? 44 0F 29 48 ?? "
-                             "44 0F 29 90 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 84 24 ?? ?? 00 00 "
-                             "49 8B 81 58 04 00 00");
-    // Execute: push rbp/rsi/r12/r13/r14; lea rbp,[rsp-X]; sub rsp,X; cookie; mov r10,[rcx+48h]; lea eax,[rdx-1]
-    BYTE* exec = FindPattern("40 55 56 41 54 41 55 41 56 48 8D AC 24 ?? ?? ?? ?? 48 81 EC ?? ?? 00 00 48 8B 05 ?? ?? ?? ?? "
-                             "48 33 C4 48 89 85 ?? ?? 00 00 4C 8B 51 48 8D 42 FF");
-    if (!prep || !exec) {
-        Log("shadow planes: directional shadow mask prepare %s, execute %s (game version changed?); right-eye shadows not fixed",
-            prep ? "found" : "NOT found", exec ? "found" : "NOT found");
+    // in AddPass, a new element: mov r8,[r15+968h] (culling view's light data); mov rdx,[rbp+8]; xor eax,eax;
+    // mov [rdi],eax; mov [rdi+8],rax; mov [rdi+10h],r12d; lea rcx,[rdi+20h]; call view ctor; nop;
+    // lea rcx,[rdi+630h]; mov rdx,rbp; call pass state ctor (r8 = light data -> its +0x20)
+    BYTE* site = FindPattern("4D 8B 87 ?? ?? 00 00 48 8B 55 08 33 C0 89 07 48 89 47 08 44 89 67 10 48 8D 4F 20 "
+                             "E8 ?? ?? ?? ?? 90 48 8D 8F ?? ?? 00 00 48 8B D5 E8 ?? ?? ?? ??");
+    if (!site) {
+        Log("shadow planes: render pass setup not found (game version changed?); right-eye sun shadows may be wrong");
         return;
     }
-    // relocated as is: prepare 16 bytes (to sub rsp), execute 17 bytes (to lea rbp); no rip-relative operands
-    void* t1 = MakeTrampoline(prep, 16);
-    void* t2 = MakeTrampoline(exec, 17);
-    if (!t1 || !t2) return;
-    o_ShadowPrepare = (PFN_ShadowPrepare)t1;
-    o_ShadowExecute = (PFN_ShadowExecute)t2;
-    bool ok1 = WriteJump(prep, (void*)Hook_ShadowPrepare);
-    bool ok2 = WriteJump(exec, (void*)Hook_ShadowExecute);
-    Log("shadow planes: mask prepare exe+%llx %s, execute exe+%llx %s (shadowPlaneFix=%d)", Rva(prep), ok1 ? "hooked" : "FAILED",
-        Rva(exec), ok2 ? "hooked" : "FAILED", g_config.shadowPlaneFix ? 1 : 0);
+    BYTE* fn = site - 0xB7;
+    BYTE* ctor = site + 48 + *(const int32_t*)(site + 44);
+    // mov [rsp+8],rbx; mov [rsp+10h],rbp; mov [rsp+18h],rsi (15 bytes, relocated as is)
+    static const BYTE kPrologue[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10,
+                                     0x48, 0x89, 0x74, 0x24, 0x18};
+    static const BYTE kStoreCull[] = {0x4C, 0x89, 0x7B, 0x08};   // mov [rbx+8],r15: +0x1E3
+    // pass state dtor: mov [rsp+8],rbx; mov [rsp+10h],rsi; push rdi; sub rsp,20h (15 bytes, relocated as is);
+    // mov rsi,rcx; mov rbx,[rcx+20h] (light data); test rbx,rbx; je; cmp dword [rbx+500h],0
+    BYTE* dtor = FindPattern("48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B F1 48 8B 59 20 48 85 DB 0F 84 ?? ?? ?? ?? "
+                             "83 BB 00 05 00 00 00");
+    static const BYTE kStoreLight[] = {0x49, 0x89, 0x6E, 0x20};  // mov [r14+20h],rbp: pass state ctor +0x8A
+    if (!dtor || !InImage(fn, 0x200) || memcmp(fn, kPrologue, sizeof(kPrologue)) != 0 ||
+        memcmp(fn + 0x1E3, kStoreCull, sizeof(kStoreCull)) != 0 || !InImage(ctor, 0x100) ||
+        memcmp(ctor + 0x8A, kStoreLight, sizeof(kStoreLight)) != 0) {
+        Log("shadow planes: unknown render pass setup at exe+%llx%s; right-eye sun shadows may be wrong", Rva(fn),
+            dtor ? "" : " (destructor not found)");
+        return;
+    }
+    g_cullLightOff = *(const uint32_t*)(site + 3);
+    g_passLightOff = *(const uint32_t*)(site + 36) + kStateLight;
+    void* tramp = MakeTrampoline(fn, sizeof(kPrologue));
+    if (!tramp) return;
+    if (g_config.shadowPlaneFix) {  // first: without it no pointer may be changed
+        void* dtorTramp = MakeTrampoline(dtor, 15);
+        if (!dtorTramp) return;
+        o_PassStateDtor = (PFN_PassStateDtor)dtorTramp;
+        if (!WriteJump(dtor, (void*)Hook_PassStateDtor)) {
+            Log("shadow planes: pass destructor hook at exe+%llx FAILED; right-eye sun shadows may be wrong", Rva(dtor));
+            return;
+        }
+    }
+    o_AddPass = (PFN_AddPass)tramp;
+    bool ok = WriteJump(fn, (void*)Hook_AddPass);
+    Log("shadow planes: render pass setup exe+%llx hooked %s (light data: pass +0x%x, culling view +0x%x; shadowPlaneFix=%d)",
+        Rva(fn), ok ? "ok" : "FAILED", g_passLightOff, g_cullLightOff, g_config.shadowPlaneFix ? 1 : 0);
 }
 
 // The mirror render setup (rva 0x76E8B0) from its only call, in the render graph execute
@@ -1167,7 +1137,7 @@ bool InstallDisplayPlanes(bool final)
         }
         FindHudSites();  // before BuildVtable
         InstallReflSetupHook();
-        InstallShadowHooks();
+        InstallPassLightHook();
     }
     void* tramp = MakeTrampoline(fn, kRelocated);
     if (!tramp) return false;  // (mode 4: the ViewSetup hook stays, passing through: g_stereo is never set)

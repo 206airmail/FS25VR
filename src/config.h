@@ -73,8 +73,8 @@ struct Config {
                                     // in the eyes instead of the warped image (red / green: x / y motion; black: none)
     int   spacewarpIsolate = 0;     // expert test (fs25vr.ini only): with spacewarp=2, 1 records the field pass but the
                                     // headset gets plain copies (no warp draw); 2 records no field pass (nothing warped)
-    bool  shadowPlaneFix  = true;   // expert (fs25vr.ini only): displayPlanes=4, right-eye sun shadows: a view without
-                                    // shadow cascades uses the first view's; a consumed shadow mask is re-armed (0 = engine as is)
+    bool  shadowPlaneFix  = true;   // expert (fs25vr.ini only): displayPlanes=4, right-eye sun shadows: every render pass uses
+                                    // its own culling view's light data (0 = engine as is, mismatches are logged)
     float debugEyeCant    = 0;      // debug (displayPlanes=4): turn each eye outward by this many degrees, rendered and submitted
     bool  deferPatches    = false;  // debug: skip the load-time engine scan (simulates a DRM-wrapped exe)
     bool  debugLog        = false;  // verbose per-frame logging
