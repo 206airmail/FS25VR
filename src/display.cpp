@@ -915,6 +915,173 @@ void FindHudSites()
         g_overlayOff, Rva(g_hudRet), g_hudRet2 ? Rva(g_hudRet2) : 0ull, g_aspectRet ? Rva(g_aspectRet) : 0ull);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Directional shadow mask per plane (mode 4). Right eye: shadows missing (hard shadows: the whole
+// eye shadowed; PCSS: blocky garbage). Static RE (rvas: current build / build 6ae078f7):
+//  - Each plane has its own directional shadow mask object (PCSS, 0x4580 bytes) at plane element
+//    +0xC0 (S+0x2610 vector, stride 0x198), created in SceneUpdate's per-plane fill (0x40EDA0);
+//    SceneRender copies it into the plane's pass view +0x5C0 and zeroes its +0xA0.
+//  - Graph execute (0x5EE390 / 0x5EC660) first runs, for every view, Prepare(mgr, view, ..., data,
+//    ..., shadowMap) (0x469090 / 0x467440, called from 0x633F00 / 0x632110): it stores data[2] (the
+//    sun's shadow) in mgr+0xA0 and fills the mask's constant buffer (PCSSDirectionalData:
+//    invViewProj of this view, cascade matrices/splits from 'data'). It returns early, before +0xA0,
+//    when 'data' (the view's culling result +0x58: directional shadow cascades) is null.
+//  - Later the "Shadow Buffers Render Task" Execute(task, size, cmd) (0x469EF0 / 0x4682A0; task
+//    +0x38 shadow map, +0x40 scene depth, +0x48 mgr) dispatches the mask compute if mgr+0xA0 is set
+//    and clears it, else CLEARS the noisy shadow texture to 0 (= fully shadowed).
+// A fully shadowed right eye means its Execute found +0xA0 zero. The hooks log both calls for the
+// first two-plane frames (which plane lacks data, or shares a mask object) and, with
+// shadowPlaneFix=1, let a view without shadow data use the frame's first view's cascades (the
+// shadow map is rendered once per frame; both eyes see the same world), and re-arm a mask object
+// whose pending state a previous plane's Execute already consumed (if two views really share one
+// mask object, both dispatches use the last Prepare's constant buffer: right for that view only).
+// The 9th Prepare argument (graph node +0x58) is passed through untouched.
+using PFN_ShadowPrepare = void (*)(void* mgr, void* view, void* a3, void* a4, void* data, void* a6, void* a7,
+                                   void* a8, void* shadowMap);
+using PFN_ShadowExecute = void (*)(void* task, uint64_t size, void* cmd);
+static PFN_ShadowPrepare o_ShadowPrepare = nullptr;
+static PFN_ShadowExecute o_ShadowExecute = nullptr;
+
+struct ShadowState {
+    SRWLOCK  lock = SRWLOCK_INIT;
+    uint32_t frame = ~0u;        // g_frame the entries are for
+    int      prepares = 0, executes = 0;
+    void*    goodData = nullptr;  // first prepare of the frame with cascades (data and data[2] set)
+    int      goodIndex = -1;      // its prepare index
+    bool     curVerbose = false;  // this frame is logged call by call
+    struct Mgr { BYTE* mgr; uint64_t a0, a8; } mgrs[4];  // mask objects prepared this frame (more: not tracked)
+    int      nMgrs = 0;
+    uint32_t verboseFrames = 0;   // two-plane frames logged call by call
+    bool     loggedData = false, loggedRearm = false, loggedClear = false;
+};
+static ShadowState g_sh;
+constexpr uint32_t kShadowVerboseFrames = 3;
+
+static uint64_t ReadQ(const void* p, size_t off)
+{
+    const BYTE* q = (const BYTE*)p + off;
+    return Readable(q, 8) ? *(const uint64_t*)q : 0;
+}
+
+// Called with g_sh.lock held: starts a new frame's bookkeeping when g_frame moved on.
+static bool ShadowFrame()
+{
+    if (g_sh.frame != g_frame) {
+        if (g_sh.curVerbose)
+            Log("shadow: frame %u: %d prepare(s), %d execute(s)", g_sh.frame, g_sh.prepares, g_sh.executes);
+        g_sh.frame = g_frame;
+        g_sh.prepares = g_sh.executes = 0;
+        g_sh.goodData = nullptr;
+        g_sh.goodIndex = -1;
+        g_sh.nMgrs = 0;
+        g_sh.curVerbose = g_mode == 4 && g_stereo && ++g_sh.verboseFrames <= kShadowVerboseFrames;
+    }
+    return g_sh.curVerbose;
+}
+
+static void Hook_ShadowPrepare(void* mgr, void* view, void* a3, void* a4, void* data, void* a6, void* a7, void* a8,
+                               void* shadowMap)
+{
+    AcquireSRWLockExclusive(&g_sh.lock);
+    bool verbose = ShadowFrame();
+    bool stereo = g_mode == 4 && g_stereo;
+    int index = g_sh.prepares++;
+    void* light = data ? (void*)ReadQ(data, 0x10) : nullptr;
+    void* useData = data;
+    if (light && !g_sh.goodData) g_sh.goodData = data, g_sh.goodIndex = index;
+    if (stereo && g_config.shadowPlaneFix && !light && g_sh.goodData) {
+        useData = g_sh.goodData;
+        if (!g_sh.loggedData) {
+            g_sh.loggedData = true;
+            Log("shadow fix: view %d of frame %u has no directional shadow cascades (data %p); using view %d's (%p)",
+                index, g_frame, data, g_sh.goodIndex, useData);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_sh.lock);
+
+    o_ShadowPrepare(mgr, view, a3, a4, useData, a6, a7, a8, shadowMap);
+
+    AcquireSRWLockExclusive(&g_sh.lock);
+    uint64_t a0 = ReadQ(mgr, 0xA0), a8v = ReadQ(mgr, 0xA8);
+    if (stereo) {
+        int i = 0;
+        while (i < g_sh.nMgrs && g_sh.mgrs[i].mgr != (BYTE*)mgr) i++;
+        if (i < 4) {
+            g_sh.mgrs[i] = {(BYTE*)mgr, a0, a8v};
+            if (i == g_sh.nMgrs) g_sh.nMgrs++;
+        }
+    }
+    if (verbose)
+        Log("shadow: frame %u prepare %d: mask %p view %p data %p light %p map %p -> pending %llx%s", g_frame, index, mgr,
+            view, data, light, shadowMap, (unsigned long long)a0, useData != data ? " (fix: first view's cascades)" : "");
+    ReleaseSRWLockExclusive(&g_sh.lock);
+}
+
+static void Hook_ShadowExecute(void* task, uint64_t size, void* cmd)
+{
+    AcquireSRWLockExclusive(&g_sh.lock);
+    bool verbose = ShadowFrame();
+    bool stereo = g_mode == 4 && g_stereo;
+    int index = g_sh.executes++;
+    BYTE* mgr = (BYTE*)ReadQ(task, 0x48);
+    uint64_t pending = mgr ? ReadQ(mgr, 0xA0) : 0;
+    void* map = (void*)ReadQ(task, 0x38);
+    bool rearmed = false;
+    if (stereo && g_config.shadowPlaneFix && mgr && !pending && Writable(mgr + 0xA0, 16)) {
+        for (int i = 0; i < g_sh.nMgrs; i++)
+            if (g_sh.mgrs[i].mgr == mgr && g_sh.mgrs[i].a0) {
+                *(uint64_t*)(mgr + 0xA0) = g_sh.mgrs[i].a0;
+                *(uint64_t*)(mgr + 0xA8) = g_sh.mgrs[i].a8;
+                rearmed = true;
+            }
+    }
+    if (rearmed && !g_sh.loggedRearm) {
+        g_sh.loggedRearm = true;
+        Log("shadow fix: execute %d of frame %u found mask %p already consumed (shared by two views); re-armed it",
+            index, g_frame, mgr);
+    }
+    uint64_t now = mgr ? ReadQ(mgr, 0xA0) : 0;
+    if (stereo && !now && g_sh.goodData && !g_sh.loggedClear) {
+        g_sh.loggedClear = true;
+        Log("shadow: execute %d of frame %u: mask %p has nothing pending; the engine clears it (fully shadowed view)%s",
+            index, g_frame, mgr, g_config.shadowPlaneFix ? "" : " (shadowPlaneFix=0)");
+    }
+    if (verbose)
+        Log("shadow: frame %u execute %d: mask %p pending %llx map %p scene depth %p%s", g_frame, index, mgr,
+            (unsigned long long)pending, map, (void*)ReadQ(task, 0x40), rearmed ? " (fix: re-armed)" : "");
+    ReleaseSRWLockExclusive(&g_sh.lock);
+
+    o_ShadowExecute(task, size, cmd);
+}
+
+// Both functions by their prologue plus first body instructions (unique in both builds).
+static void InstallShadowHooks()
+{
+    // Prepare: mov rax,rsp; push rbx/rsi/r13/r15; sub rsp,X; movaps [rax-..],xmm7..xmm10; cookie;
+    // mov rax,[r9+458h]
+    BYTE* prep = FindPattern("48 8B C4 53 56 41 55 41 57 48 81 EC ?? ?? 00 00 0F 29 78 ?? 44 0F 29 40 ?? 44 0F 29 48 ?? "
+                             "44 0F 29 90 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 84 24 ?? ?? 00 00 "
+                             "49 8B 81 58 04 00 00");
+    // Execute: push rbp/rsi/r12/r13/r14; lea rbp,[rsp-X]; sub rsp,X; cookie; mov r10,[rcx+48h]; lea eax,[rdx-1]
+    BYTE* exec = FindPattern("40 55 56 41 54 41 55 41 56 48 8D AC 24 ?? ?? ?? ?? 48 81 EC ?? ?? 00 00 48 8B 05 ?? ?? ?? ?? "
+                             "48 33 C4 48 89 85 ?? ?? 00 00 4C 8B 51 48 8D 42 FF");
+    if (!prep || !exec) {
+        Log("shadow planes: directional shadow mask prepare %s, execute %s (game version changed?); right-eye shadows not fixed",
+            prep ? "found" : "NOT found", exec ? "found" : "NOT found");
+        return;
+    }
+    // relocated as is: prepare 16 bytes (to sub rsp), execute 17 bytes (to lea rbp); no rip-relative operands
+    void* t1 = MakeTrampoline(prep, 16);
+    void* t2 = MakeTrampoline(exec, 17);
+    if (!t1 || !t2) return;
+    o_ShadowPrepare = (PFN_ShadowPrepare)t1;
+    o_ShadowExecute = (PFN_ShadowExecute)t2;
+    bool ok1 = WriteJump(prep, (void*)Hook_ShadowPrepare);
+    bool ok2 = WriteJump(exec, (void*)Hook_ShadowExecute);
+    Log("shadow planes: mask prepare exe+%llx %s, execute exe+%llx %s (shadowPlaneFix=%d)", Rva(prep), ok1 ? "hooked" : "FAILED",
+        Rva(exec), ok2 ? "hooked" : "FAILED", g_config.shadowPlaneFix ? 1 : 0);
+}
+
 // The mirror render setup (rva 0x76E8B0) from its only call, in the render graph execute
 // (rva 0x5ECB05). Hooked when found; without it camera monitors stay wrong in one eye.
 void InstallReflSetupHook()
@@ -1000,6 +1167,7 @@ bool InstallDisplayPlanes(bool final)
         }
         FindHudSites();  // before BuildVtable
         InstallReflSetupHook();
+        InstallShadowHooks();
     }
     void* tramp = MakeTrampoline(fn, kRelocated);
     if (!tramp) return false;  // (mode 4: the ViewSetup hook stays, passing through: g_stereo is never set)

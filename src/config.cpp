@@ -91,6 +91,7 @@ const Key kKeys[] = {
     {L"dashboardHold", kInt, &C.dashboardHold, 0, 3, false},  // experiment; read per game frame
     {L"spacewarpDebug", kInt, &C.spacewarpDebug, 0, 1, false},  // expert, ini only; read per headset frame
     {L"spacewarpIsolate", kInt, &C.spacewarpIsolate, 0, 2, false},  // expert test, ini only; read per pair / headset frame
+    {L"shadowPlaneFix", kBool, &C.shadowPlaneFix, 0, 1, false},  // expert, ini only (restart)
 };
 
 // Keys of older versions that are gone (no effect now): skipped without a warning. The four fixed
