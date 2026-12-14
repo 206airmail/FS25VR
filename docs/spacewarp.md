@@ -35,7 +35,9 @@ Known limits:
   reason in the `spacewarp:` lines) and is submitted as without spacewarp (depth layer, turn
   correction), a lasting reason at once.
 - A disocclusion wider than a few pixels is a stretched copy of the background beside it.
-- A part that rotates fast is moved along its linear vectors (it grows by the second-order term); the
+- A part that turns by some 50 degrees or more per game frame in place (an auger at 18 fps) is shown as it was
+  rendered until the next pair. After a jerk (a reel that stops or turns back) the second-order term
+  overshoots, and a bar's lower edge can fray (dump 191800, f = 0.5). The
   image's antialiased edge pixels go with the part, so a one-pixel fringe of the old background can
   show around it. The depth and vectors are jittered by up to half a texel against the DLSS image, not
   corrected for.
@@ -233,15 +235,28 @@ measured centre motion matches clipToPrevClip in the row-vector form, direction 
   rims cut serrations into the reel's tines' leading edges, 191800), stored as that speed (texels per game frame,
   the largest of them; so >= 0.75); 0.5 = edge, beside one far behind it (1/distance under 90%); 0 =
   clean. The warp counts a rim as one only once f x its speed passes half a texel (the part has moved
-  off it); before, it is a mixed texel (0.5) that shows what is there, so f = 0 is the image exactly.
+  off it); before, it is a mixed texel (0.625 in `move`'s output) that shows what is there, so f = 0 is the image exactly.
   The image's antialiased edge reaches into both, so their colour
   is mixed with another surface's.
+- Curve pass (right after the field pass, same list; `warp::RecordCurve`, shader `curve`): vectors say where
+  a point came from; a turning part's point does not go on in that line. With the field of the game frame
+  before (if another staging set still holds it: `FieldInputs::frame`, `dt`) each texel's surface is
+  looked up where it was, and the change of its motion, averaged over the texels of the surface around it
+  (3, 9, then 27 texels away, until three agree), is stored as a share of 0.7 x the motion in an R8G8_SNORM texture per set and
+  eye. At f the displacement is `f v + f (f + 1) / 2 c`. Changes under about a texel are dropped (noise of steady
+  motion), and the speed grows by a fifth at most (a swing is fastest in its middle). A surface whose motion
+  around a texel (4..12 texels) changes by over 0.9 of the distance spins in place: marked "stays", not
+  moved. Without a previous field (first pair, hitch) there is only the mark.
+  Offline c2 bad pixels 4.06 -> 1.48%, f2 8.3 -> 1.3%; dumps at f = 1, pairs with a predecessor: mean error
+  90.3 -> 70 summed over 6 crops.
 - Warp (compositor queue, every headset frame, per eye; `warp::RecordWarp`): `f = clamp(displayTime(headset
   frame) - displayTime(pair), 0, 60 ms) / dtGame` (at most 3); f < 0.01 is the plain copy. When no new
   pair is due the shown pair is warped again into a fresh swapchain image (`SwRewarpSet`), so held /
   resubmitted frames move. Total displacement at most 0.06 uv. The lists are direct ones, so the compute
   passes sit in the same list before the draw; the splat texture (one per eye, R32_UINT, the vector
   texture's size) is cleared, written and read within it.
+  - `move`: each field texel's displacement at f and its flag, once, into one R16G16B16A16_FLOAT texture
+    (the eyes use it in turn) that all later passes read; clears the splat too.
   - `splat`: see section 2. A moving surface that goes on behind something nearer and narrow (a bar behind
     a tine: seen again within 14 texels on its other side) is also splatted where its hidden part comes out, as a rim
     texel with the colour of its edge: else the static ground lands there and cuts the bar (191721). A rim texel keeps its place in depth (it hides what is behind it) but is
@@ -387,6 +402,7 @@ tests/warptest.cpp runs the field and warp passes of src/warp.cpp (compiled in a
 scenes a..g (bars over a tube, both ways, end cap, railing, cut-out, plate, thin bars over far ground) at
 f = 1 and 1.7 with jittered depth and vectors, writes source / truth / result PNGs and error numbers, and
 times both eyes at 2032x1696 -> 3048x2544 (`-time`). Not built by default and not shipped:
+(The scenes get the previous game frame too; `-nocurve` leaves it out.)
 `cmake --build build --target warptest`, then `build\warptest.exe <out dir>`. Another warp.cpp can be
 put under the same test with `-DWARPTEST_SRC=<file>`.
 
@@ -406,6 +422,9 @@ src/warpdump.cpp), next to the PNG burst in the same folder:
   would not make gets its edge flag back; dumps that hold speeds from before that gate, or from the
   engine's vectors (before the field pass took them relative to the head: they differ by the head's
   parallax), are not corrected).
+The curve is not in the dump: the replay runs the curve pass on the dumped fields, so pair 0 (no field
+before it) is replayed without one and its frames differ from the game's where parts turn (and a worldScale other
+than 1 is not known to it).
 The first 3 game pairs the burst shows, each copied with the first headset frame that comes from it (plain
 or warped); pairs still missing after the burst's last frame come from the next headset frames (at most
 16). Where three fields would pass 200 MB (above about 2400x1700 texels: DLAA), 2 pairs. A burst frame
@@ -452,9 +471,11 @@ that were not submitted between) in three swapchain formats and replays them: bi
 xr.cpp side (the copies on the real queues, the real field and image formats, consecutive pairs under
 the frame lock, the poses and times in the header, how late the burst makes headset frames).
 
-Cost (RTX 5080, offline, both eyes, f = 1.7): warp 0.60 ms (end cap), 0.65 ms (railing), 0.82 ms (bars over
-the tube), 0.90 ms (thin bars), each scene tiled over the whole eye, a worst case; the search took 0.55
-ms. Field pass 0.08 ms per pair (before: 0.17 ms).
+Cost (RTX 5080, offline, both eyes, warptest -time, min / median of 300, each scene tiled over the whole eye, a
+worst case; the medians move with the machine's load): warp at f = 1: bars over the tube 0.91 / 0.94 ms (before the
+`move` texture 1.04 / 1.07), railing 0.66 / 0.67 (0.72 / 0.74), thin bars 1.04 / 1.2 (1.20 / 1.5). Field and curve pass per
+pair: median 0.39, 0.33, 0.52 ms (field alone 0.10). Memory at 2032x1696: 7 MB per set and eye for the curve, 28 MB
+for the moves.
 
 Issue #62 (g_retired pushed without g_mtx in mvec.cpp `Record`): not a race; the `lock_guard` taken
 before the guards in `Record` is held to the end of the function and covers those pushes. A comment

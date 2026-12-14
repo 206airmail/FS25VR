@@ -1952,6 +1952,8 @@ bool SpacewarpField(int set, const FrameRecord& rec, const mvec::Capture mc[2], 
         memcpy(f.clipToPrev, mc[e].clipToPrev, sizeof(f.clipToPrev));
         memcpy(f.tanCur, cur.tan[e], sizeof(f.tanCur));
         memcpy(f.tanPrev, prev.tan[e], sizeof(f.tanPrev));
+        f.frame = rec.frame;
+        f.dt = dtRaw;
     }
     if (!why && !warp::Init(S.device, S.chainFormat, S.queue, S.cQueue)) why = "the warp passes are not available";
     if (!why) {

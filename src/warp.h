@@ -11,7 +11,8 @@
 // 1. Field (game thread, game queue, at Present, once per pair and eye, render resolution): from the
 //    plane's motion vectors and depth (mvec.h, depth.h captures), each texel's forward motion per
 //    game frame relative to the head, in image uv, and its 1/distance, into a texture of the pair's
-//    staging set (so a held pair is warped with its own field).
+//    staging set (so a held pair is warped with its own field); then, from this field and the previous
+//    pair's, how that motion changes (a turning part's path is curved).
 // 2. Warp (compositor thread, its queue, every headset frame):
 //    a) splat (compute, render resolution): every field texel is scattered to where it is f game
 //       frames later (f = time since the render / game frame interval), the nearest one wins; texels
@@ -44,6 +45,10 @@ struct FieldInputs {
     float           farRaw = 0;
     bool            camOk = false;
     float           clipToPrev[4][4] = {};
+    // the game frame's number and the measured interval before it (s): with the field of frame - 1 (if a
+    // set still holds it) the curve pass tells how the motion changes. 0: not known
+    uint64_t        frame = 0;
+    double          dt = 0;
 };
 
 enum Queue { kGame = 0, kComp = 1 };
@@ -57,6 +62,10 @@ void Shutdown();
 // Game thread: the field pass of eye 'eye' into staging set 'set'. False: nothing usable was
 // recorded (the pair must not be warped).
 bool RecordField(ID3D12GraphicsCommandList* cl, int set, int eye, const FieldInputs& in);
+// The second part of RecordField, on the field in 'set' as it is (the replay puts a dumped one there):
+// the second-order term of the motion, and which texels spin too fast to be moved. Reads of 'in'
+// tanCur, tanPrev, rel, frame and dt.
+bool RecordCurve(ID3D12GraphicsCommandList* cl, int set, int eye, const FieldInputs& in);
 // Compositor thread: whether RecordWarp of eye 'eye' from staging set 'set' can record (checked for
 // both eyes first: a pair is warped in both eyes or in neither).
 bool CanWarp(int set, int eye, DXGI_FORMAT srcFormat);

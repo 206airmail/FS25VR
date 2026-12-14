@@ -582,11 +582,21 @@ warp::FieldInputs FieldIn(const Inputs& in, const Textures& t)
     return f;
 }
 
-std::vector<uint32_t> Warp(const Inputs& in, float f, bool debugView)
+// 'before': the game frame before, whose field tells how the motion changes (null: none is known).
+std::vector<uint32_t> Warp(const Inputs& in, const Inputs* before, float f, bool debugView)
 {
+    static uint64_t frame = 0;
+    frame += 10;
+    for (const Inputs* i : {before, &in}) {
+        if (!i) continue;
+        Textures t = MakeTextures(*i);
+        warp::FieldInputs fi = FieldIn(*i, t);
+        fi.frame = frame + (i == &in), fi.dt = 0.02;
+        if (!warp::RecordField(g_cl, i == &in ? 0 : 1, 0, fi)) printf("RecordField failed\n"), exit(2);
+        Submit();
+        Free(t);
+    }
     Textures t = MakeTextures(in);
-    if (!warp::RecordField(g_cl, 0, 0, FieldIn(in, t))) printf("RecordField failed\n"), exit(2);
-    Submit();
     if (!warp::RecordWarp(g_cl, 0, 0, t.image, kColour, t.rtv, in.w, in.h, f, debugView)) printf("RecordWarp failed\n"), exit(2);
     Submit();
     auto px = Download(t.out, in.w, in.h);
@@ -644,10 +654,14 @@ int Time(const std::string& only)
         std::vector<double> field, wms;
         for (int i = 0; i < 300; i++) {
             const int tg = warp::TimerBegin(warp::kGame, g_cl);
-            for (int e = 0; e < 2; e++) warp::RecordField(g_cl, 0, e, FieldIn(in, t));
+            for (int e = 0; e < 2; e++) {
+                warp::FieldInputs fi = FieldIn(in, t);
+                fi.frame = i + 1, fi.dt = 0.02;
+                warp::RecordField(g_cl, i % 2, e, fi);
+            }
             warp::TimerEnd(warp::kGame, g_cl, tg);
             const int tc = warp::TimerBegin(warp::kComp, g_cl);
-            for (int e = 0; e < 2; e++) warp::RecordWarp(g_cl, 0, e, t.image, kColour, t.rtv, in.w, in.h, f, false);
+            for (int e = 0; e < 2; e++) warp::RecordWarp(g_cl, i % 2, e, t.image, kColour, t.rtv, in.w, in.h, f, false);
             warp::TimerEnd(warp::kComp, g_cl, tc);
             Submit(tc, tg);
             const warp::Stats st = warp::TakeStats();
@@ -860,8 +874,35 @@ void RimSpeeds(uint8_t* px, uint32_t pitch, uint32_t w, uint32_t h)
     }
 }
 
-bool LoadPair(const std::wstring& dir, const warpdump::Pair& p, int e, DXGI_FORMAT format, Replayed& r)
+// The relative head pose the field pass had (xr.cpp SpacewarpField), from the two pairs' poses, for the
+// curve pass. worldScale is not in the dump: taken as 1.
+void HeadMotion(warp::FieldInputs& f, const warpdump::Eye& cur, const warpdump::Eye& prev)
 {
+    auto rot = [](Quat q, const float v[3], float o[3]) {
+        const Quat r = Mul(Mul(q, {v[0], v[1], v[2], 0}), {-q.x, -q.y, -q.z, q.w});
+        o[0] = r.x, o[1] = r.y, o[2] = r.z;
+    };
+    const Quat inv{-prev.pose[0], -prev.pose[1], -prev.pose[2], prev.pose[3]};
+    const Quat q = Mul(inv, {cur.pose[0], cur.pose[1], cur.pose[2], cur.pose[3]});
+    for (int j = 0; j < 3; j++) {
+        float v[3] = {}, o[3];
+        v[j] = 1;
+        rot(q, v, o);
+        for (int i = 0; i < 3; i++) f.rel[i][j] = o[i];
+    }
+    const float d[3] = {cur.pose[4] - prev.pose[4], cur.pose[5] - prev.pose[5], cur.pose[6] - prev.pose[6]};
+    float o[3];
+    rot(inv, d, o);
+    for (int i = 0; i < 3; i++) f.rel[i][3] = o[i];
+    memcpy(f.tanCur, cur.tan, 16);
+    memcpy(f.tanPrev, prev.tan, 16);
+}
+
+// Puts pair p's field into staging set p.index % kSets (prev: the dump's pair of the game frame before,
+// loaded just before this one, or null).
+bool LoadPair(const std::wstring& dir, const warpdump::Pair& p, const warpdump::Pair* prev, int e, DXGI_FORMAT format, Replayed& r)
+{
+    const int set = p.index % warp::kSets;
     const warpdump::Eye& y = p.eye[e];
     std::vector<uint8_t> field;
     if (!LoadSource(dir, p, e, format, r.image)) return printf("pair %d eye %d: no source image\n", p.index, e), false;
@@ -879,16 +920,20 @@ bool LoadPair(const std::wstring& dir, const warpdump::Pair& p, int e, DXGI_FORM
     t.depth = MakeTex(in.fw, in.fh, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     warp::FieldInputs fi = FieldIn(in, t);
     fi.mvRect[2] = fi.depthRect[2] = y.useW, fi.mvRect[3] = fi.depthRect[3] = y.useH;
-    const bool ok = warp::RecordField(g_cl, 0, e, fi);
+    fi.frame = p.frame, fi.dt = p.dtRaw;
+    const bool ok = warp::RecordField(g_cl, set, e, fi);
     Submit();
     t.mv->Release(), t.depth->Release();
     warp::FieldView v;
-    if (!ok || !warp::GetField(0, e, v) || v.w != y.texW || v.h != y.texH) return printf("pair %d eye %d: no field texture\n", p.index, e), false;
+    if (!ok || !warp::GetField(set, e, v) || v.w != y.texW || v.h != y.texH) return printf("pair %d eye %d: no field texture\n", p.index, e), false;
     std::vector<uint8_t> all((size_t)v.w * v.h * 8);
     for (uint32_t k = 0; k < y.useH; k++) memcpy(all.data() + (size_t)k * v.w * 8, field.data() + (size_t)k * y.useW * 8, (size_t)y.useW * 8);
     RimSpeeds(all.data(), v.w, y.useW, y.useH);
     const D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     Upload(v.tex, all.data(), v.w, v.h, 8, rest, rest);
+    if (prev) HeadMotion(fi, y, prev->eye[e]);
+    if (!warp::RecordCurve(g_cl, set, e, fi)) return printf("pair %d eye %d: RecordCurve failed\n", p.index, e), false;
+    Submit();
     return true;
 }
 
@@ -911,9 +956,10 @@ int Replay(const ReplayOpts& o, int* worst)
         if (fr.pair < 0) printf("frame %d: its pair is not in the dump, not replayed\n", fr.number);
     }
     for (const warpdump::Pair& p : d.pairs) {
-        const warpdump::Pair* next = nullptr;
+        const warpdump::Pair *next = nullptr, *prev = nullptr;
         for (const warpdump::Pair& n : d.pairs)
             if (n.frame == p.frame + 1) next = &n;
+            else if (n.frame + 1 == p.frame && n.index < p.index) prev = &n;
         printf("pair %d: game frame %llu, interval %.2f ms (measured %.2f)", p.index, (unsigned long long)p.frame, p.dtGame * 1000, p.dtRaw * 1000);
         if (next && p.dtRaw > 0) printf(", the next frame's measured %.2f ms: f = %.3f of this field", next->dtRaw * 1000, next->dtRaw / p.dtRaw);
         printf(next ? "\n" : ", no next pair\n");
@@ -921,14 +967,14 @@ int Replay(const ReplayOpts& o, int* worst)
             const char* eye = e ? "right" : "left";
             const warpdump::Eye& y = p.eye[e];
             Replayed r;
-            if (!LoadPair(dir, p, e, d.format, r)) {
+            if (!LoadPair(dir, p, prev, e, d.format, r)) {
                 if (r.src) r.src->Release();
                 if (r.out) r.out->Release();
                 *worst = -1;
                 continue;
             }
             auto run = [&](float f, bool debug) {
-                if (!warp::RecordWarp(g_cl, 0, e, r.src, d.format, r.rtv, y.w, y.h, f, debug)) printf("RecordWarp failed\n"), exit(2);
+                if (!warp::RecordWarp(g_cl, p.index % warp::kSets, e, r.src, d.format, r.rtv, y.w, y.h, f, debug)) printf("RecordWarp failed\n"), exit(2);
                 Submit();
                 return Show(Download(r.out, y.w, y.h), y.w, y.h, d.format);
             };
@@ -1040,6 +1086,9 @@ int DumpTest(const std::string& dir)
                 t[p][e] = MakeTextures(in, format, e);
                 warp::FieldInputs fi = FieldIn(in, t[p][e]);
                 fi.mvTexW += 37, fi.mvTexH += 11;  // (an extent smaller than the texture)
+                fi.frame = 1000 + p, fi.dt = 0.0221234567;
+                const float tan[4] = {-1.1f, 0.9f, -1, 0.8f};  // (the header's)
+                memcpy(fi.tanCur, tan, 16), memcpy(fi.tanPrev, tan, 16);
                 if (!warp::RecordField(g_cl, p, e, fi)) return printf("RecordField failed\n"), 2;
             }
         Submit();
@@ -1148,7 +1197,7 @@ int DumpTest(const std::string& dir)
 
 int main(int argc, char** argv)
 {
-    if (argc < 2) return printf("warptest <out dir> [-only <text>] [-debug] [-d3ddebug] [-time | -dumptest]\nwarptest -replay <dir> [-out <dir>] [-crop x y w h] [-f x] [-debug] [-d3ddebug]\n"), 1;
+    if (argc < 2) return printf("warptest <out dir> [-only <text>] [-debug] [-d3ddebug] [-nocurve] [-time | -dumptest]\nwarptest -replay <dir> [-out <dir>] [-crop x y w h] [-f x] [-debug] [-d3ddebug]\n"), 1;
     const bool replay = !strcmp(argv[1], "-replay");
     if (replay && argc < 3) return printf("-replay <dir>\n"), 1;
     const std::string dir = argv[replay ? 2 : 1];
@@ -1156,13 +1205,14 @@ int main(int argc, char** argv)
     ro.dir = dir;
     ro.out = dir + "\\replay";
     std::string only;
-    bool debugView = false, d3dDebug = false, time = false, dumpTest = false;
+    bool debugView = false, d3dDebug = false, time = false, dumpTest = false, noCurve = false;
     for (int i = replay ? 3 : 2; i < argc; i++) {
         const std::string a = argv[i];
         if (a == "-only" && i + 1 < argc) only = argv[++i];
         else if (a == "-debug") debugView = true;
         else if (a == "-d3ddebug") d3dDebug = true;
         else if (a == "-time") time = true;
+        else if (a == "-nocurve") noCurve = true;  // (the scenes without the previous game frame)
         else if (a == "-dumptest") dumpTest = true;
         else if (a == "-out" && i + 1 < argc) ro.out = argv[++i];
         else if (a == "-f" && i + 1 < argc) ro.f = (float)atof(argv[++i]);
@@ -1190,7 +1240,8 @@ int main(int argc, char** argv)
         n++;
         if (!only.empty() && s.name.find(only) == std::string::npos) continue;
         const Inputs in = MakeInputs(s, kW, kH, kW * 2 / 3, kH * 2 / 3, n);
-        const auto plain = Crop(in.image), truth = Crop(Render(s, kW, kH, s.f)), res = Crop(Warp(in, s.f, debugView));
+        const Inputs before = MakeInputs(s, kW, kH, kW * 2 / 3, kH * 2 / 3, n + 100, -1);
+        const auto plain = Crop(in.image), truth = Crop(Render(s, kW, kH, s.f)), res = Crop(Warp(in, noCurve ? nullptr : &before, s.f, debugView));
         double e[3], p[3];
         Compare(res, truth, plain, e);
         Compare(plain, truth, plain, p);

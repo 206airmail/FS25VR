@@ -35,7 +35,8 @@ cbuffer C : register(b0)
     float f;         // warp: extrapolation in game frames
     float debugView; // warp: 1 = show the field instead of the warped image (spacewarpDebug=1)
     float2 ext;      // warp: the field's extent in use (texels)
-    float2 unused;
+    float turnScale; // curve pass: this pair's game frame interval / the previous pair's (0: no previous field)
+    float unused;
     float farRaw;    // field pass: the raw depth value of the far plane (sky, cleared depth)
     float camOk;     // field pass: 1 = c2p0..3 hold clipToPrevClip (row-vector form)
     float4 c2p0;     // field pass: clipToPrevClip rows (clip' = clip * M)
@@ -43,15 +44,17 @@ cbuffer C : register(b0)
     float4 c2p2;
     float4 c2p3;
 };
-Texture2D<float4> t0 : register(t0);  // field pass: motion vectors; warp: the eye image
-Texture2D<float4> t1 : register(t1);  // field pass: depth; splat, fill, warp: the field
+Texture2D<float4> t0 : register(t0);  // field pass: motion vectors; curve pass: the previous pair's field; warp: the eye image
+Texture2D<float4> t1 : register(t1);  // field pass: depth; curve, move: the field; splat, rims, fill, warp: 'move's output
 Texture2D<uint> t2 : register(t2);    // warp: the splat
+Texture2D<float2> t3 : register(t3);  // move: the curve
 SamplerState lin : register(s0);
 // warp: counters of every 16th pixel in x and y (cumulative, uint wrap; read back with the compositor's
 // GPU timer): sampled, moving, holes (pixels filled from the background side: nothing clean
 // landed there), edges (a surface blended with another or with the fill), own (nothing lands there and nothing to fill from: the pixel's own source)
 RWByteAddressBuffer cnt : register(u1);
 RWTexture2D<uint> splatRW : register(u2);  // splat, fill: see 'splat'
+RWTexture2D<float4> moveRW : register(u3); // move: see 'move'
 
 struct V { float4 pos : SV_Position; };
 
@@ -144,21 +147,150 @@ float4 field(V i) : SV_Target
     return float4(v, iz, rim);
 }
 
+// ---- curve pass: positions are field texels, texel centres at integers
+
+// A texel of this pair's field: its motion in texels per game frame, 1/distance, flag.
+float4 Motion(int2 t)
+{
+    const float4 v = t1.Load(int3(clamp(t, 0, int2(ext) - 1), 0));
+    return all(isfinite(v)) ? float4(v.xy * ext, v.zw) : 0;
+}
+
+// Whether the surface at t spins too fast for its vectors to say where it goes: the motion around it
+// (4..12 texels away, at about its distance) changes on average by over 0.9 of the distance, i.e. it
+// turns by some 50 degrees or more per game frame (an auger).
+bool Spins(int2 t)
+{
+    const float4 a = Motion(t);
+    const float q = dot(a.xy, a.xy);
+    if (q < 3 * 3 || q > 32 * 32) return false;  // (faster: a part swinging past, a tine's root)
+    float n = 0, fast = 0;
+    [unroll] for (int k = 0; k < 12; k++) {
+        const int l = 4 * (k / 4 + 1);
+        const int2 o = int2((k & 2) ? 0 : 1, (k & 2) ? 1 : 0) * ((k & 1) ? -l : l);
+        const float4 b = Motion(t + o);
+        const float2 d = b.xy - a.xy;
+        if (abs(b.z - a.z) > 0.08 * a.z || dot(b.xy, b.xy) < 1) continue;
+        n++;
+        fast += min(length(d) / l, 2);
+    }
+    return n >= 5 && fast >= 0.9 * n;
+}
+
+// How the motion of the surface point at t (its own: a) changed since the previous pair: texels per
+// game frame, per game frame. ok false: the point is not seen there.
+float2 Change(int2 t, float4 a, out bool ok)
+{
+    bool hok;
+    const float2 hf = HeadFlow((t + 0.5) / ext, a.z, hok) * ext;
+    const int2 pt = int2(floor(t + hf - a.xy));  // where it was in the previous pair's image
+    ok = false;
+    float2 c = 0;
+    if (!hok || any(pt < 0) || any(pt >= int2(ext) - 1)) return c;
+    float best = 0.06 * a.z;  // (of the four texels around, the one at the most alike distance)
+    [unroll] for (int k = 0; k < 4; k++) {
+        const float4 p = t0.Load(int3(pt + int2(k & 1, k >> 1), 0));
+        const float dz = abs(p.z - a.z);
+        if (!(dz <= best) || !all(isfinite(p.xy))) continue;
+        best = dz;
+        c = a.xy - p.xy * ext * turnScale;
+        ok = true;
+    }
+    ok = ok && dot(c, c) <= 1.5 * dot(a.xy, a.xy);  // (else something else was there)
+    return c;
+}
+
+// Curve pass, once per pair: the second-order term of each texel's motion (a turning reel's bars run
+// on a circle, not along their last motion), from where its surface was in the previous pair and how it
+// moved then, averaged over the texels of the surface around it. Stored as a share of the largest, which
+// is kBend x the motion itself; x = -1: the texel stays where it is.
+static const float kBend = 0.7;
+float2 curve(V i) : SV_Target
+{
+    const int2 t = int2(i.pos.xy);
+    const float4 a = Motion(t);
+    // a spinning surface is shown as it is; so is what stands still beside one (its rim comes from a part
+    // that does not move now)
+    int2 nt = t;
+    [branch] if (a.w >= 0.75) {
+        float nz = a.z;
+        [unroll] for (int k = 0; k < 9; k++) {
+            const int2 o = int2(k % 3, k / 3) - 1;
+            const float4 b = Motion(t + o);
+            if (b.z > nz && dot(b.xy, b.xy) >= 3 * 3) { nz = b.z; nt = t + o; }
+        }
+    }
+    bool stays = Spins(t);
+    [branch] if (!stays && any(nt != t) && dot(a.xy, a.xy) < 0.75 * 0.75) stays = Spins(nt);
+    if (stays) return float2(-1, 0);
+    const float v = length(a.xy);
+    if (turnScale <= 0 || v < 1) return 0;
+    bool seen;
+    const float2 c0 = Change(t, a, seen);
+    if (seen && dot(c0, c0) < 0.4 * 0.4) return 0;  // steady: most of a moving world (the rest is the pass's cost)
+    // the mean of those of the surface's texels around it that agree with the texel's own, or if hardly any
+    // do, that agree most: a wrong match (what hid the surface, at almost its distance) is left out
+    float2 sum = 0;
+    float n = 0;
+    [loop] for (int r = 3; r <= 27 && n < 3; r *= 3) {
+        float3 c[9];
+        float own = 0;
+        [unroll] for (int j = 0; j < 9; j++) {
+            const int2 o = r * (int2(j % 3, j / 3) - 1);
+            const float4 b = Motion(t + o);
+            const float2 d = b.xy - a.xy;
+            bool ok = false;
+            float2 e = 0;
+            if (all(t + o >= 0) && all(t + o < int2(ext)) && abs(b.z - a.z) <= 0.04 * a.z && dot(d, d) <= min(r * r, 36)) e = Change(t + o, b, ok);
+            c[j] = float3(e, ok);
+        }
+        [unroll] for (int i = 0; i < 9; i++) {
+            const int k = (i + 4) % 9;  // (its own first; another cluster needs to be clearly larger)
+            float3 m = 0;
+            [unroll] for (int l = 0; l < 9; l++) {
+                const float2 d = c[l].xy - c[k].xy;
+                if (dot(d, d) <= min(r * r * 0.6, 16)) m += float3(c[l].xy, 1) * c[l].z;
+            }
+            if (i == 0) own = m.z;
+            if (c[k].z > 0 && m.z > (i == 0 || !c[4].z ? n : max(n, own + 2))) { sum = m.xy; n = m.z; }
+        }
+    }
+    if (n == 0) return 0;
+    float2 c = sum / n * (2 * turnScale / (1 + turnScale));
+    // (the two motions are the mean ones of their intervals, whose middles are half of each apart)
+    // (not the noise of steady motion)
+    c *= smoothstep(0.4, 1.2, length(c));
+    // (a part gains speed only up to the middle of its swing: little of that is extrapolated)
+    const float2 w = a.xy + c;
+    c = w * min(1, 1.2 * v / max(length(w), 1e-4)) - a.xy;
+    c /= kBend * v;
+    return c * min(1, 0.99 / max(length(c), 1e-4));
+}
+
 // ---- splat and warp: positions are field texels, texel centres at integers
 
-// A field texel: its displacement at f (texels), its 1/distance, and the field's w.
-float4 Field(int2 t)
+// 'move's output for a field texel: its displacement at f (texels), its 1/distance, its flag: 0 clean,
+// 1 rim, 0.5 edge, 0.625 a rim that still shows what is there (a mixed texel like an edge).
+float4 Field(int2 t) { return t1.Load(int3(clamp(t, 0, int2(ext) - 1), 0)); }
+
+// The displacement of each field texel at f, for the passes after it; also clears the splat.
+[numthreads(8, 8, 1)]
+void move(uint3 id : SV_DispatchThreadID)
 {
-    float4 v = t1.Load(int3(clamp(t, 0, int2(ext) - 1), 0));
-    if (!all(isfinite(v))) return 0;
+    splatRW[id.xy] = 0;
+    float4 v = t1.Load(int3(id.xy, 0));
+    const float2 q = t3.Load(int3(id.xy, 0));
+    if (!all(isfinite(v))) v = 0;
     // a rim texel (w: how fast the nearer part beside it moves away from it, texels per game frame)
-    // counts as one (1) only once that part has moved half a texel; before, it is a mixed texel (0.5)
+    // counts as one (1) only once that part has moved half a texel; before, it is a mixed texel
     // that still shows what is there
-    if (v.w >= 0.75) v.w = f * v.w > 0.5 ? 1 : 0.5;
-    float2 d = f * v.xy;
-    float l = length(d);
+    if (v.w >= 0.75) v.w = f * v.w > 0.5 ? 1 : 0.625;
+    // v is the motion of the interval before the image: f of it, and the sum of what its change adds
+    float2 d = f * v.xy + 0.5 * f * (f + 1) * kBend * length(v.xy * ext) * q / ext;
+    if (q.x < -0.995) d = 0, v.w = 0;  // (stays: see 'curve')
+    const float l = length(d);
     if (l > maxShift) d *= maxShift / l;
-    return float4(d * ext, v.z, v.w);
+    moveRW[id.xy] = float4(d * ext, v.z, v.w);
 }
 
 // Whether b moves with a: the same displacement within a texel, or on one surface (1/distance within
@@ -182,11 +314,7 @@ int2 Off(uint s) { return int2(s >> 9 & 511, s & 511) - 256; }
 bool Solid(uint s) { return (s >> 18 & 1) != 0; }  // a clean texel landed
 bool Fits(int2 off) { return all(off > -256) && all(off < 256); }
 
-[numthreads(8, 8, 1)]
-void clear(uint3 id : SV_DispatchThreadID)
-{
-    splatRW[id.xy] = 0;
-}
+uint Near(float4 a) { return 2 + uint(clamp((log2(max(a.z, 1e-6)) + 10) / 16, 0, 1) * 8190) * 2 + (a.w < 1); }
 
 // Each field texel goes to the (up to) four texels around its landing point, so a stretched surface
 // (up to 1.8 times) has no cracks; the warp checks the exact coverage.
@@ -202,7 +330,7 @@ void splat(uint3 id : SV_DispatchThreadID)
     const float2 l = s + a.xy;
     const int2 b = floor(l);
     const float2 w = l - b;
-    const uint near = 2 + uint(clamp((log2(max(a.z, 1e-6)) + 10) / 16, 0, 1) * 8190) * 2 + (a.w < 1);
+    const uint near = Near(a);
     const int2 lo = int2(w > 0.9), hi = int2(w >= 0.1);
     [loop] for (int y = lo.y; y <= hi.y; y++) {
         [loop] for (int x = lo.x; x <= hi.x; x++) {
@@ -295,9 +423,8 @@ void fill(uint3 id : SV_DispatchThreadID)
             float score = kStep[i] * kLen[k];
             const int2 ot = int2(round(t - a.xy));
             const float4 o = Field(ot);  // what the source shows where it would come from
-            const float ow = t1.Load(int3(clamp(ot, 0, n - 1), 0)).w;  // (its flag as stored: 0.5 = an edge)
             if (!Surface(a, o)) score = o.z > a.z * 1.001 ? score * (a.z < o.z * 0.7 ? 1.5 : 1) : score + 1000;
-            else if (ow > 0 && ow < 0.75) score += 1000;  // (its own mixed edge: the part ends there)
+            else if (o.w == 0.5) score += 1000;  // (its own mixed edge: the part ends there)
             if (score < best && Fits(s - t)) { best = score; src = s - t; }
             break;
         }
@@ -472,11 +599,11 @@ float4 warp(V i) : SV_Target
         if (own) cnt.InterlockedAdd(16, 1);
     }
     if (debugView != 0) {
-        // the field itself: red = horizontal, green = vertical motion per game frame (full at 1/50 of
+        // the motion as the warp uses it (the field, its curve, what stays): red = horizontal, green = vertical motion per game frame (full at 1/50 of
         // the image), blue = a hole filled from the background, over a dim grey copy of the image;
         // black = no motion relative to the head; magenta = nothing found (the pixel's own source)
         if (own) return float4(1, 0, 1, 1);
-        const float2 v = abs(t1.Load(int3(clamp(int2(round(x)), 0, n - 1), 0)).xy);
+        const float2 v = abs(Field(int2(round(x))).xy) / ext / max(f, 0.001);
         const float lum = 0.2 * dot(Image(x), float3(0.3, 0.6, 0.1));
         return float4(lum + saturate(v * 50), lum + (hole ? 0.6 : 0), 1);
     }
@@ -488,19 +615,21 @@ using PFN_D3DCompile = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADE
                                         LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
 
 constexpr UINT kConsts = 60;      // the cbuffer, in DWORDs (root constants: 64 DWORDs at most with the table and the UAV)
-constexpr UINT kTable = 4;        // descriptors per pass: t0, t1, t2, u2
-constexpr UINT kSrvSlots = 128;   // per heap (a few lists in flight use at most ~48)
+constexpr UINT kTable = 6;        // descriptors per table: t0..t3, u2, u3
+constexpr UINT kSrvSlots = 40 * kTable;  // per heap (a list uses 4 tables, a few are in flight)
 constexpr int kSets = warp::kSets;
 constexpr UINT kTimerSlots = 8;
 constexpr UINT kCnt = 8;              // the warp's counters (uint; 5 in use)
 constexpr UINT kCntBytes = 4 * kCnt;
-constexpr size_t kMaxRetired = 18;
+constexpr size_t kMaxRetired = 33;
 // largest displacement (uv): per game frame in the field (an absurd vector is cut down, not
 // extrapolated), in all in the warp (a held pair is never pulled a large part of the view across)
 constexpr float kMaxField = 0.08f;
 constexpr float kMaxWarp = 0.06f;
 constexpr DXGI_FORMAT kFieldFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;  // motion (uv), 1/distance, rim / edge flag
 constexpr DXGI_FORMAT kSplatFormat = DXGI_FORMAT_R32_UINT;
+constexpr DXGI_FORMAT kCurveFormat = DXGI_FORMAT_R8G8_SNORM;
+constexpr DXGI_FORMAT kMoveFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 // the field is read by the splat's compute passes and the warp's pixel shader
 constexpr D3D12_RESOURCE_STATES kRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
@@ -526,6 +655,9 @@ struct Field {
     ID3D12Resource* tex = nullptr;  // rests in kRead; the motion vector texture's size
     uint32_t w = 0, h = 0;          // its size
     uint32_t useW = 0, useH = 0;    // the part the newest field pass wrote (the extent's size)
+    ID3D12Resource* curve = nullptr;  // the curve pass's output, like tex
+    uint64_t frame = 0;             // FieldInputs::frame, dt of the newest field pass
+    double   dt = 0;
 };
 
 ID3D12Device*         g_dev = nullptr;
@@ -533,7 +665,8 @@ bool                  g_failed = false;  // Init failed for this device: not ret
 ID3D12RootSignature*  g_root = nullptr;
 ID3D12PipelineState*  g_fieldPso = nullptr;
 ID3D12PipelineState*  g_warpPso = nullptr;
-ID3D12PipelineState*  g_clearPso = nullptr;  // the splat's compute passes
+ID3D12PipelineState*  g_curvePso = nullptr;
+ID3D12PipelineState*  g_movePso = nullptr;  // the warp's compute passes
 ID3D12PipelineState*  g_splatPso = nullptr;
 ID3D12PipelineState*  g_rimsPso = nullptr;
 ID3D12PipelineState*  g_fillPso = nullptr;
@@ -547,6 +680,7 @@ Field                 g_field[kSets][2];
 // per eye, the size of the field: only used within one warp's list (written, then read; the
 // compositor's lists run one after another), so one for all staging sets; rests in kRead
 ID3D12Resource*       g_splat[2] = {};
+ID3D12Resource*       g_move = nullptr;  // 'move's output, like the splat; the eyes' warps use it in turn
 ID3D12Resource*       g_cnt = nullptr;  // the warp's counters (UAV, u1); rests in COMMON
 std::vector<ID3D12Resource*> g_retired;  // replaced field and splat textures (freed at Shutdown, the GPU idle)
 Timer                 g_timer[2];
@@ -696,31 +830,39 @@ DXGI_FORMAT DepthReadFormat(DXGI_FORMAT family)
     }
 }
 
-// The descriptor table (t0, t1, t2, u2) in the next slots of queue q's ring; returns its GPU handle.
-// 'splat' null: t2 and u2 are null descriptors (the field pass).
-D3D12_GPU_DESCRIPTOR_HANDLE Srvs(Queue q, ID3D12Resource* r0, DXGI_FORMAT f0, ID3D12Resource* r1, DXGI_FORMAT f1,
-                                 ID3D12Resource* splat = nullptr)
+// What a table holds; a null resource gives a null descriptor.
+struct Bind {
+    ID3D12Resource* r[4] = {};  // t0..t3
+    DXGI_FORMAT     f[4] = {DXGI_FORMAT_R8G8B8A8_UNORM, kFieldFormat, kSplatFormat, kCurveFormat};
+    ID3D12Resource* splat = nullptr;  // u2
+    ID3D12Resource* move = nullptr;   // u3
+};
+
+// The descriptor table (t0..t3, u2, u3) in the next slots of queue q's ring; returns its GPU handle.
+D3D12_GPU_DESCRIPTOR_HANDLE Table(Queue q, const Bind& t)
 {
     const UINT slot = (g_srvNext[q] += kTable, g_srvNext[q] - kTable) % kSrvSlots;  // (a multiple of kTable: never wraps inside a table)
+    if (g_srvNext[q] >= kSrvSlots) g_srvNext[q] -= kSrvSlots;
     D3D12_CPU_DESCRIPTOR_HANDLE cpu = g_srv[q]->GetCPUDescriptorHandleForHeapStart();
     D3D12_GPU_DESCRIPTOR_HANDLE gpu = g_srv[q]->GetGPUDescriptorHandleForHeapStart();
     cpu.ptr += (SIZE_T)slot * g_srvInc;
     gpu.ptr += (UINT64)slot * g_srvInc;
-    ID3D12Resource* r[3] = {r0, r1, splat};
-    const DXGI_FORMAT f[3] = {f0, f1, kSplatFormat};
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
-        sd.Format = f[i];
+        sd.Format = t.f[i];
         sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         sd.Texture2D.MipLevels = 1;
-        g_dev->CreateShaderResourceView(r[i], &sd, cpu);
+        g_dev->CreateShaderResourceView(t.r[i], &sd, cpu);
         cpu.ptr += g_srvInc;
     }
-    D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
-    ud.Format = kSplatFormat;
-    ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    g_dev->CreateUnorderedAccessView(splat, nullptr, &ud, cpu);
+    for (int i = 0; i < 2; i++) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
+        ud.Format = i ? kMoveFormat : kSplatFormat;
+        ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        g_dev->CreateUnorderedAccessView(i ? t.move : t.splat, nullptr, &ud, cpu);
+        cpu.ptr += g_srvInc;
+    }
     return gpu;
 }
 
@@ -762,10 +904,11 @@ D3D12_RESOURCE_BARRIER UavBarrier(ID3D12Resource* r)
     return b;
 }
 
-D3D12_CPU_DESCRIPTOR_HANDLE FieldRtv(int set, int eye)
+// The target view of set/eye's field, or of its curve.
+D3D12_CPU_DESCRIPTOR_HANDLE FieldRtv(int set, int eye, bool curve = false)
 {
     D3D12_CPU_DESCRIPTOR_HANDLE h = g_rtv->GetCPUDescriptorHandleForHeapStart();
-    h.ptr += (SIZE_T)(set * 2 + eye) * g_rtvInc;
+    h.ptr += (SIZE_T)(set * 4 + eye * 2 + curve) * g_rtvInc;
     return h;
 }
 
@@ -790,36 +933,44 @@ ID3D12Resource* MakeTexture(uint32_t w, uint32_t h, DXGI_FORMAT format, D3D12_RE
     return t;
 }
 
-// The field texture of set/eye and the eye's splat texture at w x h (made or replaced as needed).
+// The textures of set/eye (field, curve) and the warp's (the eye's splat; the moves, at least) at w x h (made
+// or replaced as needed).
 bool EnsureField(int set, int eye, uint32_t w, uint32_t h)
 {
     Field& fl = g_field[set][eye];
-    ID3D12Resource*& sp = g_splat[eye];
-    const bool splatOk = sp && sp->GetDesc().Width == w && sp->GetDesc().Height == h;
-    if (fl.tex && fl.w == w && fl.h == h && splatOk) return true;
+    const bool sized = fl.w == w && fl.h == h;
+    auto has = [&](ID3D12Resource* t) { return t && t->GetDesc().Width == w && t->GetDesc().Height == h; };
+    // (the moves are both eyes': only ever larger, so that eyes of two sizes do not replace it in turn)
+    const uint32_t mw = g_move ? (uint32_t)g_move->GetDesc().Width : 0, mh = g_move ? g_move->GetDesc().Height : 0;
+    const bool moveOk = mw >= w && mh >= h;
+    if (fl.tex && fl.curve && sized && has(g_splat[eye]) && moveOk) return true;
     fl.useW = fl.useH = 0;
-    if (g_retired.size() + 2 > kMaxRetired && (fl.tex || sp)) {
+    if (g_retired.size() + 4 > kMaxRetired && (fl.tex || g_splat[eye])) {
         if (Once(3)) Log("spacewarp: the motion vector size changed too often; no warp until the next session");
         return false;
     }
     // (the compositor may still have a warp with the old ones queued: kept until the GPU is idle)
-    if (!splatOk) {
-        ID3D12Resource* t = MakeTexture(w, h, kSplatFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    auto make = [&](ID3D12Resource*& r, DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags, uint32_t tw, uint32_t th) {
+        ID3D12Resource* t = MakeTexture(tw, th, format, flags);
         if (!t) return false;
-        if (sp) g_retired.push_back(sp);
-        sp = t;
-    }
-    if (fl.tex && fl.w == w && fl.h == h) return true;
-    ID3D12Resource* t = MakeTexture(w, h, kFieldFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
-    if (!t) return false;
-    if (fl.tex) g_retired.push_back(fl.tex);
-    fl.tex = t;
+        if (r) g_retired.push_back(r);
+        r = t;
+        return true;
+    };
+    if (!has(g_splat[eye]) && !make(g_splat[eye], kSplatFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, w, h)) return false;
+    if (!moveOk && !make(g_move, kMoveFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, std::max(w, mw), std::max(h, mh))) return false;
+    auto target = [&](ID3D12Resource*& r, DXGI_FORMAT format, bool curve) {
+        if (has(r)) return true;
+        if (!make(r, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, w, h)) return false;
+        D3D12_RENDER_TARGET_VIEW_DESC rd = {};
+        rd.Format = format;
+        rd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        g_dev->CreateRenderTargetView(r, &rd, FieldRtv(set, eye, curve));
+        return true;
+    };
+    if (!target(fl.tex, kFieldFormat, false) || !target(fl.curve, kCurveFormat, true)) return false;
     fl.w = w;
     fl.h = h;
-    D3D12_RENDER_TARGET_VIEW_DESC rd = {};
-    rd.Format = kFieldFormat;
-    rd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-    g_dev->CreateRenderTargetView(t, &rd, FieldRtv(set, eye));
     if (set == 0 && eye == 0) Log("spacewarp: field and splat textures %ux%u", w, h);
     return true;
 }
@@ -844,23 +995,24 @@ bool Init(ID3D12Device* device, DXGI_FORMAT chainFormat, ID3D12CommandQueue* gam
     ID3DBlob* vs = Compile(compile, "vs", "vs_5_0");
     ID3DBlob* fps = Compile(compile, "field", "ps_5_0");
     ID3DBlob* wps = Compile(compile, "warp", "ps_5_0");
-    ID3DBlob* ccs = Compile(compile, "clear", "cs_5_0");
+    ID3DBlob* ups = Compile(compile, "curve", "ps_5_0");
+    ID3DBlob* mcs = Compile(compile, "move", "cs_5_0");
     ID3DBlob* scs = Compile(compile, "splat", "cs_5_0");
     ID3DBlob* rcs = Compile(compile, "rims", "cs_5_0");
     ID3DBlob* lcs = Compile(compile, "fill", "cs_5_0");
     auto drop = [&] {
-        for (ID3DBlob* b : {vs, fps, wps, ccs, scs, rcs, lcs})
+        for (ID3DBlob* b : {vs, fps, wps, ups, mcs, scs, rcs, lcs})
             if (b) b->Release();
     };
-    if (!vs || !fps || !wps || !ccs || !scs || !rcs || !lcs) return drop(), false;
+    if (!vs || !fps || !wps || !ups || !mcs || !scs || !rcs || !lcs) return drop(), false;
 
     D3D12_DESCRIPTOR_RANGE range[2] = {};
-    range[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;  // t0..t2
-    range[0].NumDescriptors = 3;
-    range[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;  // u2
-    range[1].NumDescriptors = 1;
+    range[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;  // t0..t3
+    range[0].NumDescriptors = 4;
+    range[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;  // u2, u3
+    range[1].NumDescriptors = 2;
     range[1].BaseShaderRegister = 2;
-    range[1].OffsetInDescriptorsFromTableStart = 3;
+    range[1].OffsetInDescriptorsFromTableStart = 4;
     D3D12_ROOT_PARAMETER params[3] = {};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants.Num32BitValues = kConsts;
@@ -899,12 +1051,13 @@ bool Init(ID3D12Device* device, DXGI_FORMAT chainFormat, ID3D12CommandQueue* gam
     }
     g_fieldPso = MakePso(vs, fps, kFieldFormat);
     g_warpPso = MakePso(vs, wps, chainFormat);
-    g_clearPso = MakeCompute(ccs);
+    g_curvePso = MakePso(vs, ups, kCurveFormat);
+    g_movePso = MakeCompute(mcs);
     g_splatPso = MakeCompute(scs);
     g_rimsPso = MakeCompute(rcs);
     g_fillPso = MakeCompute(lcs);
     drop();
-    if (!g_fieldPso || !g_warpPso || !g_clearPso || !g_splatPso || !g_rimsPso || !g_fillPso) return false;
+    if (!g_fieldPso || !g_warpPso || !g_curvePso || !g_movePso || !g_splatPso || !g_rimsPso || !g_fillPso) return false;
 
     D3D12_DESCRIPTOR_HEAP_DESC hd = {};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -919,7 +1072,7 @@ bool Init(ID3D12Device* device, DXGI_FORMAT chainFormat, ID3D12CommandQueue* gam
     g_srvInc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     D3D12_DESCRIPTOR_HEAP_DESC rh = {};
     rh.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-    rh.NumDescriptors = kSets * 2;
+    rh.NumDescriptors = kSets * 4;
     if (FAILED(device->CreateDescriptorHeap(&rh, IID_PPV_ARGS(&g_rtv)))) {
         g_rtv = nullptr;
         Log("spacewarp: CreateDescriptorHeap (RTV) failed");
@@ -959,7 +1112,7 @@ void Shutdown()
         p = nullptr;
     };
     for (auto& s : g_field)
-        for (Field& f : s) drop(f.tex), f = Field{};
+        for (Field& f : s) drop(f.tex), drop(f.curve), f = Field{};
     for (ID3D12Resource* t : g_retired) t->Release();
     g_retired.clear();
     for (Timer& t : g_timer) {
@@ -968,12 +1121,14 @@ void Shutdown()
         t = Timer{};
     }
     for (ID3D12Resource*& t : g_splat) drop(t);
+    drop(g_move);
     drop(g_rtv);
     drop(g_cnt);
     for (auto*& h : g_srv) drop(h);
     drop(g_fieldPso);
     drop(g_warpPso);
-    drop(g_clearPso);
+    drop(g_curvePso);
+    drop(g_movePso);
     drop(g_splatPso);
     drop(g_rimsPso);
     drop(g_fillPso);
@@ -983,11 +1138,23 @@ void Shutdown()
     g_failed = false;
 }
 
+// The constants HeadFlow reads.
+static void HeadConsts(float* c, const FieldInputs& in)
+{
+    memcpy(c + 0, in.tanCur, 16);
+    memcpy(c + 4, in.tanPrev, 16);
+    memcpy(c + 8, in.rel, 48);
+}
+
 bool RecordField(ID3D12GraphicsCommandList* cl, int set, int eye, const FieldInputs& in)
 {
     if (g_failed || !g_fieldPso || !g_srv[kGame] || !g_rtv || set < 0 || set >= kSets || eye < 0 || eye > 1 || !in.mv ||
         !in.depth)
         return false;
+    // (no one's previous field until this is recorded; nor is the other eye's if this one fails: the
+    // caller then does not execute the list)
+    const uint64_t other = g_field[set][1 - eye].frame;
+    g_field[set][0].frame = g_field[set][1].frame = 0;
     const DXGI_FORMAT mf = MvReadFormat(in.mvFormat), df = DepthReadFormat(in.depthFormat);
     if (mf == DXGI_FORMAT_UNKNOWN || df == DXGI_FORMAT_UNKNOWN) {
         if (Once(5)) Log("spacewarp: motion vector format %d / depth format %d not readable; no warp", (int)in.mvFormat, (int)in.depthFormat);
@@ -1000,11 +1167,10 @@ bool RecordField(ID3D12GraphicsCommandList* cl, int set, int eye, const FieldInp
     if (!EnsureField(set, eye, in.mvTexW, in.mvTexH)) return false;
     Field& fl = g_field[set][eye];
     fl.useW = w, fl.useH = h;
+    fl.frame = in.frame, fl.dt = in.dt;
     ID3D12Resource* fieldTex = fl.tex;
     float c[kConsts] = {};
-    memcpy(c + 0, in.tanCur, 16);
-    memcpy(c + 4, in.tanPrev, 16);
-    memcpy(c + 8, in.rel, 48);
+    HeadConsts(c, in);
     for (int i = 0; i < 4; i++) c[20 + i] = (float)in.mvRect[i], c[24 + i] = (float)in.depthRect[i];
     c[28] = in.mvScale[0];
     c[29] = in.mvScale[1];
@@ -1022,9 +1188,42 @@ bool RecordField(ID3D12GraphicsCommandList* cl, int set, int eye, const FieldInp
         Transition(in.depth, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
         Transition(fieldTex, kRead, D3D12_RESOURCE_STATE_RENDER_TARGET)};
     cl->ResourceBarrier(3, b);
-    Draw(cl, kGame, g_fieldPso, c, Srvs(kGame, in.mv, mf, in.depth, df), FieldRtv(set, eye), w, h);
+    Bind t;
+    t.r[0] = in.mv, t.f[0] = mf;
+    t.r[1] = in.depth, t.f[1] = df;
+    Draw(cl, kGame, g_fieldPso, c, Table(kGame, t), FieldRtv(set, eye), w, h);
     for (auto& x : b) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
     cl->ResourceBarrier(3, b);
+    if (!RecordCurve(cl, set, eye, in)) return fl.frame = 0, false;
+    g_field[set][1 - eye].frame = other;
+    return true;
+}
+
+bool RecordCurve(ID3D12GraphicsCommandList* cl, int set, int eye, const FieldInputs& in)
+{
+    if (g_failed || !g_curvePso || set < 0 || set >= kSets || eye < 0 || eye > 1) return false;
+    const Field& fl = g_field[set][eye];
+    if (!fl.tex || !fl.curve || !fl.useW || !fl.useH) return false;
+    // the field of the game frame before, if its set still holds it (written on this queue)
+    const Field* prev = nullptr;
+    for (int s = 0; s < kSets; s++) {
+        const Field& p = g_field[s][eye];
+        if (s != set && p.tex && in.frame && p.frame + 1 == in.frame && p.useW == fl.useW && p.useH == fl.useH) prev = &p;
+    }
+    const double ratio = prev && prev->dt > 0 ? in.dt / prev->dt : 0;
+    float c[kConsts] = {};
+    HeadConsts(c, in);
+    c[34] = c[38] = (float)fl.useW;
+    c[35] = c[39] = (float)fl.useH;
+    c[40] = ratio > 0.4 && ratio < 2.5 ? (float)ratio : 0;  // (else a hitch: no say in what comes next)
+    Bind t;
+    t.r[0] = prev ? prev->tex : nullptr, t.f[0] = kFieldFormat;
+    t.r[1] = fl.tex;
+    D3D12_RESOURCE_BARRIER b = Transition(fl.curve, kRead, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    cl->ResourceBarrier(1, &b);
+    Draw(cl, kGame, g_curvePso, c, Table(kGame, t), FieldRtv(set, eye, true), fl.useW, fl.useH);
+    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    cl->ResourceBarrier(1, &b);
     return true;
 }
 
@@ -1032,9 +1231,13 @@ bool CanWarp(int set, int eye, DXGI_FORMAT srcFormat)
 {
     if (g_failed || !g_warpPso || !g_srv[kComp] || !g_rtv || !g_cnt || set < 0 || set >= kSets || eye < 0 || eye > 1) return false;
     const Field& fl = g_field[set][eye];
-    if (!fl.tex || !fl.useW || !fl.useH || !g_splat[eye] || srcFormat != g_warpFormat) return false;
-    const D3D12_RESOURCE_DESC sd = g_splat[eye]->GetDesc();  // (another size: replaced for a newer set)
-    return sd.Width >= fl.useW && sd.Height >= fl.useH;
+    if (!fl.tex || !fl.curve || !fl.useW || !fl.useH || srcFormat != g_warpFormat) return false;
+    for (ID3D12Resource* t : {g_splat[eye], g_move}) {  // (another size: replaced for a newer set)
+        if (!t) return false;
+        const D3D12_RESOURCE_DESC sd = t->GetDesc();
+        if (sd.Width < fl.useW || sd.Height < fl.useH) return false;
+    }
+    return true;
 }
 
 bool RecordWarp(ID3D12GraphicsCommandList* cl, int set, int eye, ID3D12Resource* src, DXGI_FORMAT srcFormat,
@@ -1051,20 +1254,27 @@ bool RecordWarp(ID3D12GraphicsCommandList* cl, int set, int eye, ID3D12Resource*
     c[38] = (float)fl.useW;
     c[39] = (float)fl.useH;
     ID3D12Resource* splat = g_splat[eye];
-    const D3D12_GPU_DESCRIPTOR_HANDLE table = Srvs(kComp, src, srcFormat, fl.tex, kFieldFormat, splat);
-    // the splat: cleared, written by the field's texels, its holes filled (the list is a direct one
-    // on both queues: compute is legal between the draws)
-    D3D12_RESOURCE_BARRIER u = Transition(splat, kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    cl->ResourceBarrier(1, &u);
+    Bind m, t;
+    m.r[1] = fl.tex, m.r[3] = fl.curve, m.splat = splat, m.move = g_move;
+    const D3D12_GPU_DESCRIPTOR_HANDLE moveTable = Table(kComp, m);
+    t.r[0] = src, t.f[0] = srcFormat;
+    t.r[1] = g_move, t.f[1] = kMoveFormat;
+    t.r[2] = t.splat = splat;
+    const D3D12_GPU_DESCRIPTOR_HANDLE table = Table(kComp, t);
+    // where each texel is at f, then the splat: cleared, written by the field's texels, its holes filled
+    // (the list is a direct one on both queues: compute is legal between the draws)
+    D3D12_RESOURCE_BARRIER u[2] = {Transition(splat, kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                                   Transition(g_move, kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
+    cl->ResourceBarrier(2, u);
     cl->SetComputeRootSignature(g_root);
     cl->SetDescriptorHeaps(1, &g_srv[kComp]);
     cl->SetComputeRoot32BitConstants(0, kConsts, c, 0);
-    cl->SetComputeRootDescriptorTable(1, table);
-    const D3D12_RESOURCE_BARRIER ub = UavBarrier(splat);
-    for (ID3D12PipelineState* pso : {g_clearPso, g_splatPso, g_rimsPso, g_fillPso}) {
+    for (ID3D12PipelineState* pso : {g_movePso, g_splatPso, g_rimsPso, g_fillPso}) {
+        cl->SetComputeRootDescriptorTable(1, pso == g_movePso ? moveTable : table);
         cl->SetPipelineState(pso);
         cl->Dispatch((fl.useW + 7) / 8, (fl.useH + 7) / 8, 1);
-        if (pso != g_fillPso) cl->ResourceBarrier(1, &ub);
+        const D3D12_RESOURCE_BARRIER after[2] = {UavBarrier(splat), Transition(g_move, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead)};
+        if (pso != g_fillPso) cl->ResourceBarrier(pso == g_movePso ? 2 : 1, after);
     }
     // (the counters rest in COMMON between draws: TimerEnd's copy promotes them implicitly)
     D3D12_RESOURCE_BARRIER b[3] = {
