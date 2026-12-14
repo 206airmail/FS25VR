@@ -828,8 +828,8 @@ float FromHalf(uint16_t h)
 }
 
 // Dumps made before the field held the rim speed have w = 1 for a rim: the speed (texels per game
-// frame, at least 0.75) is put in from the field's own motion of the nearer texels around it, as the
-// field pass takes it from the engine's vectors; a texel that is no rim by the field pass's present
+// frame, at least 0.75) is put in from the field's own (head-relative) motion of the nearer texels
+// around it, as the field pass takes it; a texel that is no rim by the field pass's present
 // test (a surface's own gradient) gets its edge flag back. The dump's flag does not say which neighbour
 // made it, so a rim is kept for any gated nearer neighbour: a few more rims than the live gate makes.
 void RimSpeeds(uint8_t* px, uint32_t pitch, uint32_t w, uint32_t h)

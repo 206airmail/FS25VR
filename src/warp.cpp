@@ -87,10 +87,11 @@ float2 Raw(int2 t, out bool ok)
 }
 
 // Field pass: forward motion per game frame relative to the head (uv) of each texel and its
-// 1/distance (z: larger = nearer). Not dilated: a splat moves exactly the texels of a part. w: 1 for a
-// rim texel, beside (3x3) a nearer one that moves differently: the image's antialiased edge of that
-// part reaches into it, so its colour must not stay behind when the part moves away. w: 0.5 for an
-// edge texel, beside one far behind it (its own antialiased edge): not to fill holes from.
+// 1/distance (z: larger = nearer). Not dilated: a splat moves exactly the texels of a part. w: a rim
+// texel, beside (3x3) a nearer one that moves differently: the image's antialiased edge of that part
+// reaches into it, so its colour must not stay behind when the part moves away; stored as that part's
+// speed away from it (texels per game frame, >= 0.75). w: 0.5 for an edge texel, beside one far
+// behind it (its own antialiased edge): not to fill holes from.
 float4 field(V i) : SV_Target
 {
     float2 uv = i.pos.xy / mvRect.zw;  // (drawn over the extent's size from the field's origin)
@@ -111,6 +112,9 @@ float4 field(V i) : SV_Target
         mok = abs(pc.w) > 1e-6 && all(isfinite(m)) && all(abs(m) <= 0.5);
     }
     if (!mok) m = 0;
+    bool hok;
+    const float2 hf = HeadFlow(uv, iz, hok);
+    const float2 mr = mok || !hok ? m : hf;  // (for the rims: a texel without a vector stays put, v = 0)
     float rim = 0, edge = 0;
     [unroll] for (int k = 0; k < 9; k++) {
         if (k == 4) continue;
@@ -119,8 +123,13 @@ float4 field(V i) : SV_Target
         const float oz = invZ0 + t1.Load(int3(clamp(int2(dRect.xy + ouv * dRect.zw), dlo, dhi), 0)).r * (invZ1 - invZ0);
         if (oz < iz * 0.9) edge = 0.5;
         if (oz <= iz * 1.002) continue;
-        bool ook;
-        const float2 dm = (Raw(clamp(t + o, lo, hi), ook) - m) * mvRect.zw;
+        bool ook, hok2;
+        // (relative to the head, as the warp moves them and the replay takes them: the part's speed
+        // away from this texel)
+        const float2 ho = HeadFlow(ouv, oz, hok2);
+        float2 dm = Raw(clamp(t + o, lo, hi), ook) - mr;
+        if (hok && hok2) dm -= ho - hf;
+        dm *= mvRect.zw;
         // (not one surface's own gradient: a rotating part's rows are a little nearer each and move
         // a little differently; a part in front is further off or moves away faster)
         const float q = dot(dm, dm);
@@ -128,9 +137,8 @@ float4 field(V i) : SV_Target
     }
     rim = max(rim, edge);
     if (!mok) return float4(0, 0, iz, rim);
-    bool ok;
-    float2 v = HeadFlow(uv, iz, ok) - m;  // previous -> current, minus what the head did
-    if (!ok || any(!isfinite(v))) return float4(0, 0, iz, rim);
+    float2 v = hf - m;  // previous -> current, minus what the head did
+    if (!hok || any(!isfinite(v))) return float4(0, 0, iz, rim);
     float l = length(v);
     if (l > maxShift) v *= maxShift / l;
     return float4(v, iz, rim);
