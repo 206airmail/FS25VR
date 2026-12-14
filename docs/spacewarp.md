@@ -227,7 +227,9 @@ measured centre motion matches clipToPrevClip in the row-vector form, direction 
   frame's tangents. Not dilated: a splat must move exactly the texels of a part. Written into a
   per-staging-set, per-eye R16G16B16A16_FLOAT texture (motion, 1/distance, flag), ordered by the game
   fence (`Published::warpWritten`, also in `PairDone`). The flag: rim = beside (3x3) a nearer texel
-  that moves differently (over 0.75 texel per game frame), stored as that speed (texels per game frame,
+  that moves differently (over 0.75 texel per game frame; when under 2 texels, only if 3% nearer: a
+  rotating part's own rows are a little nearer each and move a little differently, and taking them for
+  rims cut serrations into the reel's tines' leading edges, 191800), stored as that speed (texels per game frame,
   the largest of them; so >= 0.75); 0.5 = edge, beside one far behind it (1/distance under 90%); 0 =
   clean. The warp counts a rim as one only once f x its speed passes half a texel (the part has moved
   off it); before, it is a mixed texel (0.5) that shows what is there, so f = 0 is the image exactly.
@@ -248,19 +250,25 @@ measured centre motion matches clipToPrevClip in the row-vector form, direction 
     gradient) and what was behind it in the source (1.5 texels out); the pixel minus that background
     share goes with the surface and the rest is the new background. So the antialiased edge moves with
     the part at display resolution instead of a texel-sized staircase of the coverage; with too little
-    contrast (squared colour difference under 0.01) the coverage fade below is kept (a bound to
-    the coverage, within 0.35, measured worse on the dumps).
+    contrast (squared colour difference under 0.01) the coverage fade below is kept. The share is at
+    least smoothstep(0.7, 1, coverage); a bound from above by the coverage (within 0.35, or 4 x
+    coverage, or smoothstep(0, 0.5, coverage)) measured worse on the dumps.
   - A surface that lands around the pixel but does not cover it is not taken as its background (the
-    stretched edge of a moving tine left dark specks behind it), unless nothing else is around; a stretched hole fill is sampled only
+    stretched edge of a moving tine left dark specks behind it; also one the edge share drops when it is the nearest, with nothing drawn yet), unless
+    nothing else is around (no surface covers the pixel in part either); a stretched hole fill is sampled only
     where its bilinear footprint is that surface and no rim texel, else at the fill texel itself.
   - `fill`: for a hole, in eight directions (up to 50 texels) the first texel something landed on. A
     candidate whose surface, followed back to the source, is hidden by something nearer is the
     background uncovered; one that just ends there is the part itself and only the last resort. The
     closest wins, with a surface far behind what hid it (under 70% of its 1/distance) at 1.5 times its
-    distance, so a tine or bar leaving the reel's tube does not uncover the ground. A mixed texel
+    distance, so a tine or bar leaving the reel's tube does not uncover the ground. A candidate whose
+    source point is its own mixed edge texel (flag 0.5; not a rim, which says the surface goes on behind
+    something nearer) ends there too (a hole ahead of a tine's leading
+    edge, where the next tine was, took the tine's edge). A mixed texel
     decides the surface but not the colour (the closest clean one of that surface).
   - `warp`: the solid splat texels of the 2x2 around the pixel, nearest first: source point `p = x -
-    d`, d refined by a bilinear read of the field texels that move with that surface (`Cover`); the
+    d`, d refined by a bilinear read of the field texels that move with that surface (`Cover`, twice:
+    the second read from the first's point); the
     share of them is the coverage, and 0.02..0.3 of it is faded, so an edge is at display resolution
     and takes the image's antialiased pixels with it (wider or narrower fades, and sampling drawn into
     the part, were worse offline on thin tines). What is left uncovered is the fill of a hole or rim
@@ -391,7 +399,9 @@ src/warpdump.cpp), next to the PNG burst in the same folder:
   head's own taken out (image uv, x right, y down), 1 / distance (game units), rim flag (rim speed,
   0.5 edge, 0; dumps made before the speed have 1 for a rim: the replay puts in the speed from the
   field's own (head-relative) motion around it, `RimSpeeds`; the field pass takes it from the engine's
-  vectors, so with the head moving the two differ by the parallax).
+  vectors, so with the head moving the two differ by the parallax; a rim that the field pass's present
+  gate (a surface's own gradient) would not make gets its edge flag back; dumps that hold speeds from
+  before that gate are not corrected).
 The first 3 game pairs the burst shows, each copied with the first headset frame that comes from it (plain
 or warped); pairs still missing after the burst's last frame come from the next headset frames (at most
 16). Where three fields would pass 200 MB (above about 2400x1700 texels: DLAA), 2 pairs. A burst frame

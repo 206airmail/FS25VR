@@ -121,7 +121,10 @@ float4 field(V i) : SV_Target
         if (oz <= iz * 1.002) continue;
         bool ook;
         const float2 dm = (Raw(clamp(t + o, lo, hi), ook) - m) * mvRect.zw;
-        if (ook && dot(dm, dm) > 0.75 * 0.75) rim = max(rim, length(dm));
+        // (not one surface's own gradient: a rotating part's rows are a little nearer each and move
+        // a little differently; a part in front is further off or moves away faster)
+        const float q = dot(dm, dm);
+        if (ook && q > 0.75 * 0.75 && (q >= 2 * 2 || oz > iz * 1.03)) rim = max(rim, sqrt(q));
     }
     rim = max(rim, edge);
     if (!mok) return float4(0, 0, iz, rim);
@@ -261,8 +264,11 @@ void fill(uint3 id : SV_DispatchThreadID)
             const int2 s = c + Off(v);
             const float4 a = Field(s);
             float score = kStep[i] * kLen[k];
-            const float4 o = Field(int2(round(t - a.xy)));  // what the source shows where it would come from
+            const int2 ot = int2(round(t - a.xy));
+            const float4 o = Field(ot);  // what the source shows where it would come from
+            const float ow = t1.Load(int3(clamp(ot, 0, n - 1), 0)).w;  // (its flag as stored: 0.5 = an edge)
             if (!Surface(a, o)) score = o.z > a.z * 1.001 ? score * (a.z < o.z * 0.7 ? 1.5 : 1) : score + 1000;
+            else if (ow > 0 && ow < 0.75) score += 1000;  // (its own mixed edge: the part ends there)
             if (score < best && Fits(s - t)) { best = score; src = s - t; }
             break;
         }
@@ -358,7 +364,9 @@ float4 warp(V i) : SV_Target
         g[mk] &= 0x3ffff;
         if (layers > 0 && Same(last, a)) continue;
         float2 d, gr;
-        const float c = Cover(x - a.xy, a, d, gr);
+        float c = Cover(x - a.xy, a, d, gr);
+        // (once more from where its texels around say it comes from: one step towards p + d(p) = x)
+        [branch] if (c > 0.02) c = Cover(x - d, a, d, gr);
         if (c <= 0.02) {
             if (!missed) { miss = a; missed = true; }
             continue;
@@ -381,7 +389,10 @@ float4 warp(V i) : SV_Target
                 pre = max(cs - (1 - alpha) * bc, 0);
             }
         }
-        if (alpha <= 0.02) continue;
+        if (alpha <= 0.02) {
+            if (!missed && layers == 0) { miss = a; missed = true; }  // (behind a drawn one: a background)
+            continue;
+        }
         col += left * pre;
         left *= 1 - alpha;
         if (layers == 0) disp = d;
@@ -413,7 +424,7 @@ float4 warp(V i) : SV_Target
             }
             if (dist < bd) { bd = dist; bt = tt; bs = tt + Off(v); found = true; isHole = !Solid(v); }
         }
-        if (!found && xd < 1e9) { bt = xt; bs = xs; found = true; }
+        if (!found && layers == 0 && xd < 1e9) { bt = xt; bs = xs; found = true; }
         if (found) {
             col += left * FillColour(x, bt, bs);
             hole = isHole;

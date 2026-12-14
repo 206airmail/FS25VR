@@ -829,7 +829,9 @@ float FromHalf(uint16_t h)
 
 // Dumps made before the field held the rim speed have w = 1 for a rim: the speed (texels per game
 // frame, at least 0.75) is put in from the field's own motion of the nearer texels around it, as the
-// field pass takes it from the engine's vectors.
+// field pass takes it from the engine's vectors; a texel that is no rim by the field pass's present
+// test (a surface's own gradient) gets its edge flag back. The dump's flag does not say which neighbour
+// made it, so a rim is kept for any gated nearer neighbour: a few more rims than the live gate makes.
 void RimSpeeds(uint8_t* px, uint32_t pitch, uint32_t w, uint32_t h)
 {
     auto at = [&](int x, int y, int c) { uint16_t v; memcpy(&v, px + ((size_t)y * pitch + x) * 8 + c * 2, 2); return FromHalf(v); };
@@ -838,14 +840,19 @@ void RimSpeeds(uint8_t* px, uint32_t pitch, uint32_t w, uint32_t h)
         for (uint32_t x = 0; x < w; x++) {
             if (at(x, y, 3) != 1.0f) continue;
             const float vx = at(x, y, 0), vy = at(x, y, 1), iz = at(x, y, 2);
-            float best = 0.75f;
+            float best = 0, edge = 0;
             for (int k = 0; k < 9; k++) {
+                if (k == 4) continue;
                 const int ox = std::clamp((int)x + k % 3 - 1, 0, (int)w - 1), oy = std::clamp((int)y + k / 3 - 1, 0, (int)h - 1);
-                if (at(ox, oy, 2) <= iz * 1.002f) continue;
-                const float dx = (at(ox, oy, 0) - vx) * w, dy = (at(ox, oy, 1) - vy) * h;
-                best = std::max(best, sqrtf(dx * dx + dy * dy));
+                const float oz = at(ox, oy, 2);
+                if (oz < iz * 0.9f) edge = 0.5f;
+                if (oz <= iz * 1.002f) continue;
+                const float dx = (at(ox, oy, 0) - vx) * w, dy = (at(ox, oy, 1) - vy) * h, q = dx * dx + dy * dy;
+                // as the field pass: not the surface's own gradient (the 0.75 texel test is the dump's
+                // own flag, from the engine's vectors, which this motion is not)
+                if (q >= 2 * 2 || oz > iz * 1.03f) best = std::max(best, std::max(sqrtf(q), 0.75f));
             }
-            set.push_back({((size_t)y * pitch + x) * 8 + 6, best});
+            set.push_back({((size_t)y * pitch + x) * 8 + 6, best > 0 ? best : edge});
         }
     for (const auto& s : set) {
         const uint16_t v = Half(s.second);
