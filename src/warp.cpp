@@ -121,7 +121,7 @@ float4 field(V i) : SV_Target
         if (oz <= iz * 1.002) continue;
         bool ook;
         const float2 dm = (Raw(clamp(t + o, lo, hi), ook) - m) * mvRect.zw;
-        if (ook && dot(dm, dm) > 0.75 * 0.75) rim = 1;
+        if (ook && dot(dm, dm) > 0.75 * 0.75) rim = max(rim, length(dm));
     }
     rim = max(rim, edge);
     if (!mok) return float4(0, 0, iz, rim);
@@ -140,6 +140,10 @@ float4 Field(int2 t)
 {
     float4 v = t1.Load(int3(clamp(t, 0, int2(ext) - 1), 0));
     if (!all(isfinite(v))) return 0;
+    // a rim texel (w: how fast the nearer part beside it moves away from it, texels per game frame)
+    // counts as one (1) only once that part has moved half a texel; before, it is a mixed texel (0.5)
+    // that still shows what is there
+    if (v.w >= 0.75) v.w = f * v.w > 0.5 ? 1 : 0.5;
     float2 d = f * v.xy;
     float l = length(d);
     if (l > maxShift) d *= maxShift / l;
@@ -274,20 +278,25 @@ void fill(uint3 id : SV_DispatchThreadID)
 
 // How much of source point p belongs to a's surface (bilinear coverage by the texels that move with
 // it, 0..1), and their displacement there.
-float Cover(float2 p, float4 a, out float2 d)
+float Cover(float2 p, float4 a, out float2 d, out float2 grad)
 {
     const float2 b = floor(p), w = p - b;
     float sum = 0;
+    float m[4];
     d = 0;
     [unroll] for (int k = 0; k < 4; k++) {
         const int2 o = int2(k & 1, k >> 1);
         const float4 s = Field(int2(b) + o);
         const float wt = ((k & 1) ? w.x : 1 - w.x) * ((k >> 1) ? w.y : 1 - w.y);
-        if ((s.w == 1) == (a.w == 1) && Same(a, s)) { sum += wt; d += wt * s.xy; }
+        m[k] = (s.w == 1) == (a.w == 1) && Same(a, s);
+        sum += m[k] * wt;
+        d += m[k] * wt * s.xy;
     }
     d = sum > 1e-4 ? d / sum : a.xy;
+    grad = float2((1 - w.y) * (m[1] - m[0]) + w.y * (m[3] - m[2]), (1 - w.x) * (m[2] - m[0]) + w.x * (m[3] - m[1]));
     return sum;
 }
+float Cover(float2 p, float4 a, out float2 d) { float2 g; return Cover(p, a, d, g); }
 
 float3 Image(float2 p) { return t0.SampleLevel(lin, saturate((p + 0.5) / ext), 0).rgb; }
 
@@ -303,7 +312,14 @@ float3 FillColour(float2 x, int2 t, int2 s)
     float2 n = l - t;
     n = dot(n, n) > 1e-4 ? normalize(n) : 0;
     const float2 e = x - l;
-    const float2 q = s + e - n * dot(e, n);  // on the boundary
+    float2 q = s + e - n * dot(e, n);  // on the boundary
+    // (only where its bilinear footprint is that surface and no rim texel: a slanted boundary
+    // would take the colour of what hid it)
+    const int2 qb = floor(q);
+    [unroll] for (int k = 0; k < 4; k++) {
+        const float4 c = Field(qb + int2(k & 1, k >> 1));
+        if (c.w == 1 || !Surface(a, c)) q = s;
+    }
     return Image(q);
 }
 
@@ -330,6 +346,8 @@ float4 warp(V i) : SV_Target
     int layers = 0;
     float2 disp = 0;     // the first surface's displacement
     bool hole = false, own = false;
+    float4 miss = 0;     // the nearest surface that lands here but does not cover uv: not the background
+    bool missed = false;
     [loop] for (int it = 0; it < 4 && left > 0.02; it++) {
         uint m = 0;
         int mk = 0;
@@ -339,11 +357,32 @@ float4 warp(V i) : SV_Target
         const float4 a = Field(t[mk] + Off(g[mk]));
         g[mk] &= 0x3ffff;
         if (layers > 0 && Same(last, a)) continue;
-        float2 d;
-        const float c = Cover(x - a.xy, a, d);
-        const float alpha = smoothstep(0.02, 0.3, c);
+        float2 d, gr;
+        const float c = Cover(x - a.xy, a, d, gr);
+        if (c <= 0.02) {
+            if (!missed) { miss = a; missed = true; }
+            continue;
+        }
+        // the edge: how much of the image's pixel is this surface, from its colour between the
+        // surface's (inside) and what was behind it in the source (outside, across the edge of
+        // the texels that move with it), so the image's antialiased edge goes with the surface and
+        // what was behind it is replaced; with too little contrast, the coverage
+        const float3 cs = Image(x - d);
+        float alpha = smoothstep(0.02, 0.3, c);
+        float3 pre = alpha * cs;
+        const float gl = length(gr);
+        [branch] if (c < 0.98 && gl > 0.05) {
+            const float2 nn = gr / gl;  // into the surface
+            const float3 fc = Image(x - d + nn), bc = Image(x - d - 1.5 * nn);
+            const float3 fb = fc - bc;
+            const float q = dot(fb, fb);
+            if (q > 0.01) {
+                alpha = max(saturate(dot(cs - bc, fb) / q), smoothstep(0.7, 1, c));
+                pre = max(cs - (1 - alpha) * bc, 0);
+            }
+        }
         if (alpha <= 0.02) continue;
-        col += left * alpha * Image(x - d);
+        col += left * pre;
         left *= 1 - alpha;
         if (layers == 0) disp = d;
         last = a;
@@ -355,6 +394,8 @@ float4 warp(V i) : SV_Target
         float bd = 1e9;
         int2 bt = 0, bs = 0;
         bool found = false, isHole = false;
+        float xd = 1e9;
+        int2 xt = 0, xs = 0;
         [loop] for (int r = 0; r < 16; r++) {
             const int2 tt = clamp(b + int2(r & 3, r >> 2) - 1, 0, n - 1);
             const uint v = t2.Load(int3(tt, 0));
@@ -363,11 +404,16 @@ float4 warp(V i) : SV_Target
             const float4 a = Field(tt + Off(v));
             float dist = dot(e, e);
             if (Solid(v)) {
+                if (missed && Surface(miss, a)) {  // (only if nothing else is around)
+                    if (dist < xd) { xd = dist; xt = tt; xs = tt + Off(v); }
+                    continue;
+                }
                 if (layers > 0 && Same(last, a)) continue;
                 if (layers > 0 && a.z > last.z) continue;
             }
             if (dist < bd) { bd = dist; bt = tt; bs = tt + Off(v); found = true; isHole = !Solid(v); }
         }
+        if (!found && xd < 1e9) { bt = xt; bs = xs; found = true; }
         if (found) {
             col += left * FillColour(x, bt, bs);
             hole = isHole;

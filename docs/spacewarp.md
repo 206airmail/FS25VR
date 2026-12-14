@@ -226,9 +226,12 @@ measured centre motion matches clipToPrevClip in the row-vector form, direction 
   -> previous (the previous two-plane frame's `eyePose`, translation x worldScale) and the previous
   frame's tangents. Not dilated: a splat must move exactly the texels of a part. Written into a
   per-staging-set, per-eye R16G16B16A16_FLOAT texture (motion, 1/distance, flag), ordered by the game
-  fence (`Published::warpWritten`, also in `PairDone`). The flag: 1 = rim, beside (3x3) a nearer texel
-  that moves differently (over 0.75 texel per game frame); 0.5 = edge, beside one far behind it
-  (1/distance under 90%); 0 = clean. The image's antialiased edge reaches into both, so their colour
+  fence (`Published::warpWritten`, also in `PairDone`). The flag: rim = beside (3x3) a nearer texel
+  that moves differently (over 0.75 texel per game frame), stored as that speed (texels per game frame,
+  the largest of them; so >= 0.75); 0.5 = edge, beside one far behind it (1/distance under 90%); 0 =
+  clean. The warp counts a rim as one only once f x its speed passes half a texel (the part has moved
+  off it); before, it is a mixed texel (0.5) that shows what is there, so f = 0 is the image exactly.
+  The image's antialiased edge reaches into both, so their colour
   is mixed with another surface's.
 - Warp (compositor queue, every headset frame, per eye; `warp::RecordWarp`): `f = clamp(displayTime(headset
   frame) - displayTime(pair), 0, 60 ms) / dtGame` (at most 3); f < 0.01 is the plain copy. When no new
@@ -240,6 +243,16 @@ measured centre motion matches clipToPrevClip in the row-vector form, direction 
     marked (bit 18 clear) and not shown as it is: a clean texel of the same surface close by replaces it
     (`rims`), else it stays. Without this the outline of every part stays behind when it moves away
     (measured offline: g 2.5 -> 6% bad pixels).
+  - Edges (`warp`, per surface): where the coverage is partial, the share of the image's pixel that is the
+    surface is taken from its colour between the surface's (one texel in, across the coverage's
+    gradient) and what was behind it in the source (1.5 texels out); the pixel minus that background
+    share goes with the surface and the rest is the new background. So the antialiased edge moves with
+    the part at display resolution instead of a texel-sized staircase of the coverage; with too little
+    contrast (squared colour difference under 0.01) the coverage fade below is kept (a bound to
+    the coverage, within 0.35, measured worse on the dumps).
+  - A surface that lands around the pixel but does not cover it is not taken as its background (the
+    stretched edge of a moving tine left dark specks behind it), unless nothing else is around; a stretched hole fill is sampled only
+    where its bilinear footprint is that surface and no rim texel, else at the fill texel itself.
   - `fill`: for a hole, in eight directions (up to 50 texels) the first texel something landed on. A
     candidate whose surface, followed back to the source, is hidden by something nearer is the
     background uncovered; one that just ends there is the part itself and only the last resort. The
@@ -375,7 +388,10 @@ src/warpdump.cpp), next to the PNG burst in the same folder:
   (not converted; the shaders do not read alpha).
 - `pair<p>_<left/right>_field.f16`: its motion field, the only other thing the warp reads: useW x useH texels,
   rows from the top, tightly packed, 4 little-endian halves each: forward motion per game frame with the
-  head's own taken out (image uv, x right, y down), 1 / distance (game units), rim flag.
+  head's own taken out (image uv, x right, y down), 1 / distance (game units), rim flag (rim speed,
+  0.5 edge, 0; dumps made before the speed have 1 for a rim: the replay puts in the speed from the
+  field's own (head-relative) motion around it, `RimSpeeds`; the field pass takes it from the engine's
+  vectors, so with the head moving the two differ by the parallax).
 The first 3 game pairs the burst shows, each copied with the first headset frame that comes from it (plain
 or warped); pairs still missing after the burst's last frame come from the next headset frames (at most
 16). Where three fields would pass 200 MB (above about 2400x1700 texels: DLAA), 2 pairs. A burst frame

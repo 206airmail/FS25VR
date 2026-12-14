@@ -812,6 +812,47 @@ bool LoadSource(const std::wstring& dir, const warpdump::Pair& p, int e, DXGI_FO
     return true;
 }
 
+float FromHalf(uint16_t h)
+{
+    const uint32_t s = (uint32_t)(h & 0x8000) << 16, e = h >> 10 & 31, m = h & 0x3ff;
+    uint32_t x;
+    if (e == 31) x = s | 0x7f800000 | m << 13;
+    else if (e) x = s | (e + 112) << 23 | m << 13;
+    else {
+        float v = m / 16777216.0f;  // denormal: m * 2^-24
+        return s ? -v : v;
+    }
+    float v;
+    memcpy(&v, &x, 4);
+    return v;
+}
+
+// Dumps made before the field held the rim speed have w = 1 for a rim: the speed (texels per game
+// frame, at least 0.75) is put in from the field's own motion of the nearer texels around it, as the
+// field pass takes it from the engine's vectors.
+void RimSpeeds(uint8_t* px, uint32_t pitch, uint32_t w, uint32_t h)
+{
+    auto at = [&](int x, int y, int c) { uint16_t v; memcpy(&v, px + ((size_t)y * pitch + x) * 8 + c * 2, 2); return FromHalf(v); };
+    std::vector<std::pair<size_t, float>> set;
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++) {
+            if (at(x, y, 3) != 1.0f) continue;
+            const float vx = at(x, y, 0), vy = at(x, y, 1), iz = at(x, y, 2);
+            float best = 0.75f;
+            for (int k = 0; k < 9; k++) {
+                const int ox = std::clamp((int)x + k % 3 - 1, 0, (int)w - 1), oy = std::clamp((int)y + k / 3 - 1, 0, (int)h - 1);
+                if (at(ox, oy, 2) <= iz * 1.002f) continue;
+                const float dx = (at(ox, oy, 0) - vx) * w, dy = (at(ox, oy, 1) - vy) * h;
+                best = std::max(best, sqrtf(dx * dx + dy * dy));
+            }
+            set.push_back({((size_t)y * pitch + x) * 8 + 6, best});
+        }
+    for (const auto& s : set) {
+        const uint16_t v = Half(s.second);
+        memcpy(px + s.first, &v, 2);
+    }
+}
+
 bool LoadPair(const std::wstring& dir, const warpdump::Pair& p, int e, DXGI_FORMAT format, Replayed& r)
 {
     const warpdump::Eye& y = p.eye[e];
@@ -838,6 +879,7 @@ bool LoadPair(const std::wstring& dir, const warpdump::Pair& p, int e, DXGI_FORM
     if (!ok || !warp::GetField(0, e, v) || v.w != y.texW || v.h != y.texH) return printf("pair %d eye %d: no field texture\n", p.index, e), false;
     std::vector<uint8_t> all((size_t)v.w * v.h * 8);
     for (uint32_t k = 0; k < y.useH; k++) memcpy(all.data() + (size_t)k * v.w * 8, field.data() + (size_t)k * y.useW * 8, (size_t)y.useW * 8);
+    RimSpeeds(all.data(), v.w, y.useW, y.useH);
     const D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     Upload(v.tex, all.data(), v.w, v.h, 8, rest, rest);
     return true;
