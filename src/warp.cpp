@@ -190,6 +190,9 @@ void clear(uint3 id : SV_DispatchThreadID)
 
 // Each field texel goes to the (up to) four texels around its landing point, so a stretched surface
 // (up to 1.8 times) has no cracks; the warp checks the exact coverage.
+// A surface that goes on behind something nearer and narrow (a bar behind a tine), seen on both sides
+// of it, goes to where its hidden part comes out too, as a rim texel: else what is far behind lands
+// there and cuts it.
 [numthreads(8, 8, 1)]
 void splat(uint3 id : SV_DispatchThreadID)
 {
@@ -205,6 +208,24 @@ void splat(uint3 id : SV_DispatchThreadID)
         [loop] for (int x = lo.x; x <= hi.x; x++) {
             const int2 t = b + int2(x, y), off = s - t;
             if (all(t >= 0) && all(t < n) && Fits(off)) InterlockedMax(splatRW[t], Pack(near, off));
+        }
+    }
+    [branch] if (a.w == 1 && dot(a.xy, a.xy) > 1) {  // (one that stands still hides the same things as before)
+        [loop] for (int e = 0; e < 4; e++) {
+            const int2 dir = int2((e & 2) ? 0 : 1, (e & 2) ? 1 : 0) * ((e & 1) ? -1 : 1);
+            int span = 0;
+            [loop] for (int k = 1; k <= 14; k++) {
+                const int2 o = s + dir * k;
+                if (any(o < 0) || any(o >= n)) break;
+                const float4 b = Field(o);
+                if (b.z > a.z * 1.03 && b.z < a.z * 2) continue;
+                if (k > 1 && Surface(a, b)) span = k;
+                break;
+            }
+            [loop] for (int h = 1; 2 * h <= span; h++) {  // (the other half comes from the other side)
+                const int2 t = int2(round(l + dir * h)), off = s - t;
+                if (all(t >= 0) && all(t < n) && Fits(off)) InterlockedMax(splatRW[t], Pack(near, off));
+            }
         }
     }
 }

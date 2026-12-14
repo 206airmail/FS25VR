@@ -242,7 +242,9 @@ measured centre motion matches clipToPrevClip in the row-vector form, direction 
   resubmitted frames move. Total displacement at most 0.06 uv. The lists are direct ones, so the compute
   passes sit in the same list before the draw; the splat texture (one per eye, R32_UINT, the vector
   texture's size) is cleared, written and read within it.
-  - `splat`: see section 2. A rim texel keeps its place in depth (it hides what is behind it) but is
+  - `splat`: see section 2. A moving surface that goes on behind something nearer and narrow (a bar behind
+    a tine: seen again within 14 texels on its other side) is also splatted where its hidden part comes out, as a rim
+    texel with the colour of its edge: else the static ground lands there and cuts the bar (191721). A rim texel keeps its place in depth (it hides what is behind it) but is
     marked (bit 18 clear) and not shown as it is: a clean texel of the same surface close by replaces it
     (`rims`), else it stays. Without this the outline of every part stays behind when it moves away
     (measured offline: g 2.5 -> 6% bad pixels).
