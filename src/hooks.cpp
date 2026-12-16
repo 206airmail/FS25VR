@@ -64,8 +64,8 @@ HRESULT STDMETHODCALLTYPE Hook_Present(IDXGISwapChain* self, UINT sync, UINT fla
     // 0x40ECB4). If not: the byte store is atomic; one lost to the update's own clear counts as done
     // (retried only while the descriptor still differs), and a +0x215 reset seen once is ignored
     WatchUpscalerTargets();
-    UpdateEngineView();
     vr::OnPresent(self);
+    UpdateEngineView();  // after a pending VR/flat switch was applied
     HRESULT hr = o_Present(self, SyncInterval(sync), flags);
     vr::OnPostPresent();
     t_inPresent--;
@@ -78,8 +78,8 @@ HRESULT STDMETHODCALLTYPE Hook_Present1(IDXGISwapChain1* self, UINT sync, UINT f
     if (t_inPresent || (flags & DXGI_PRESENT_TEST)) return o_Present1(self, sync, flags, params);
     t_inPresent++;
     WatchUpscalerTargets();  // threading: as in Hook_Present
-    UpdateEngineView();
     vr::OnPresent(self);
+    UpdateEngineView();  // after a pending VR/flat switch was applied
     HRESULT hr = o_Present1(self, SyncInterval(sync), flags, params);
     vr::OnPostPresent();
     t_inPresent--;
