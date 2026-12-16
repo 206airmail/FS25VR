@@ -93,6 +93,7 @@ const Key kKeys[] = {
     {L"spacewarpIsolate", kInt, &C.spacewarpIsolate, 0, 2, false},  // expert test, ini only; read per pair / headset frame
     {L"spacewarpInterp", kBool, &C.spacewarpInterp, 0, 1, false},  // expert, ini only; read when the session starts
     {L"screenshotFrames", kInt, &C.screenshotFrames, 1, 16, false},  // expert, ini only; read at each screenshot key
+    {L"shadowPlaneFix", kBool, &C.shadowPlaneFix, 0, 1, false},  // expert, ini only (restart)
 };
 
 // Keys of older versions that are gone (no effect now): skipped without a warning. The four fixed
