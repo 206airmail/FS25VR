@@ -335,11 +335,11 @@ void Controller::Update(int64_t tick, double periodNs, int heldFrames, bool spac
     if (need > d_) {
         d_ = need;
         dDown_ = 0;
-        Log("frame lock: image age %d headset frames (%.1f ms)", d_, d_ * periodNs / 1e6);
+        Log("frame lock: first image age %d headset frames (%.1f ms)", d_, d_ * periodNs / 1e6);
     } else if (need < d_ && ++dDown_ >= 5) {
         d_ = need;
         dDown_ = 0;
-        Log("frame lock: image age %d headset frames (%.1f ms)", d_, d_ * periodNs / 1e6);
+        Log("frame lock: first image age %d headset frames (%.1f ms)", d_, d_ * periodNs / 1e6);
     } else if (need >= d_) {
         dDown_ = 0;
     }

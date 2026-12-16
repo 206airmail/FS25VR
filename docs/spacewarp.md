@@ -538,7 +538,8 @@ In the game (src/xr.cpp `PlanInterp`, `warp::InterpAt`; `warptest - -timeline` c
   recentre and the one after it (n-1 has no field), pairs that are not successive game frames, the HUD changing
   between its layer and the eyes, fields of two sizes. Both eyes always go the same way.
 - `  spacewarp interpolation:` in fs25vr.log (every 10 s): headset frames interpolated / the real frame / held / plain,
-  and the GPU time. The frame lock lines' image age includes the N - 1.
+  and the GPU time. The frame lock lines' image age includes the N - 1; the controller's own line when it changes D,
+  "first image age", does not (D alone: to the first image made from a pair).
 - The screenshot key's warp dump: `frame` lines end in ` method <plain|extrapolated|interpolated> prev <p>`: f is then
   of the way from pair prev to pair (plain: f 1, the pair's own image; pair -1: it has no field). A first
   frame that is interpolated brings both its pairs into the dump (so with 2 pairs, DLAA, later ones may lack theirs). `worldScale` is in the header. `-replay` without

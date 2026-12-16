@@ -101,6 +101,7 @@ struct FrameRecord {
     StereoFrame planes{};        // what the display planes were given (backbuffer rectangles)
     EyeView  headView{};         // what GetView handed out for it
     int64_t  slot = -1;          // frame lock: headset frame the game frame placing its camera started at
+    int      slotN = 0;          // frame lock: the headset frames per game frame 'slot' was chosen with (S.slotN then)
     int64_t  target = -1;        // frame lock: headset frame its display time was predicted for
     XrTime   displayTime = 0;    // two-plane frame: the display time its views were located for
     XrPosef  recenter{};         // two-plane frame: S.recenter when its camera was placed (GetHeadView)
@@ -2572,6 +2573,7 @@ bool GetHeadView(uint64_t target, EyeView& out)
     rec.frame = target;
     rec.both = true;
     rec.slot = paced ? S.slot : -1;
+    rec.slotN = paced ? S.slotN : 0;
     rec.target = lockTarget;
     rec.displayTime = li.displayTime;
     rec.recenter = S.recenter;
@@ -3266,7 +3268,7 @@ void CopyFrame(IDXGISwapChain* swap)
                 pd.warpWritten = swWritten;
                 pd.noField = sw ? nullptr : S.swWhy;
                 if (rec.slot >= 0 && slotPrev >= 0 && rec.slot > slotPrev && rec.slot - slotPrev <= kMaxAge)
-                    pd.slotSpan = (int)(rec.slot - slotPrev), pd.slotN = S.slotN;
+                    pd.slotSpan = (int)(rec.slot - slotPrev), pd.slotN = rec.slotN;
                 pd.frame = rec.frame;
                 pd.dtRaw = swDtRaw;
                 for (int e = 0; e < 2; e++) memcpy(pd.tan[e], rec.planes.plane[e].tan, sizeof(pd.tan[e]));
