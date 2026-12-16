@@ -1899,6 +1899,9 @@ bool SpacewarpField(int set, const FrameRecord& rec, const mvec::Capture mc[2], 
         memcpy(f.tanPrev, prev.tan[e], sizeof(f.tanPrev));
     }
     if (!why && !warp::Init(S.device, S.chainFormat, S.queue, S.cQueue)) why = "the warp passes are not available";
+    // after several size changes (projection, DLSS quality): warps are recorded and submitted under one hold of
+    // this lock, so with both queues idle nothing reads the replaced textures any more
+    if (!why && warp::RetiredFull() && WaitGpuIdle()) warp::ReleaseRetired();
     if (!why) {
         int a = S.allocIndex;
         S.allocIndex = (S.allocIndex + 1) % kAllocs;

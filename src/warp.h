@@ -55,6 +55,11 @@ enum Queue { kGame = 0, kComp = 1 };
 bool Init(ID3D12Device* device, DXGI_FORMAT chainFormat, ID3D12CommandQueue* gameQueue, ID3D12CommandQueue* compQueue);
 // Session teardown or device change, with the GPU idle: frees everything (Init builds it again).
 void Shutdown();
+// Textures replaced after a change of the motion vector size are kept, as queued work may still read them.
+// RetiredFull: another size change might not fit, and RecordField would then fail. ReleaseRetired: frees them; only with
+// both queues idle and under the state lock (so nothing recorded is still to be submitted).
+bool RetiredFull();
+void ReleaseRetired();
 
 // Game thread: the field pass of eye 'eye' into staging set 'set'. False: nothing usable was
 // recorded (the pair must not be warped).

@@ -1368,7 +1368,7 @@ bool EnsureField(int set, int eye, uint32_t w, uint32_t h)
     if (fl.tex && fl.w == w && fl.h == h && splatOk) return true;
     fl.useW = fl.useH = 0;
     if (g_retired.size() + 2 + kITex > kMaxRetired && (fl.tex || sp)) {
-        if (Once(3)) Log("spacewarp: the motion vector size changed too often; no warp until the next session");
+        if (Once(3)) Log("spacewarp: replaced textures could not be freed (the GPU did not go idle); no warp for now");
         return false;
     }
     // (the compositor may still have a warp with the old ones queued: kept until the GPU is idle)
@@ -1397,6 +1397,14 @@ bool EnsureField(int set, int eye, uint32_t w, uint32_t h)
 } // namespace
 
 namespace warp {
+
+bool RetiredFull() { return g_retired.size() + 2 * (2 + kITex) > kMaxRetired; }  // (both eyes in one frame)
+
+void ReleaseRetired()
+{
+    for (ID3D12Resource* t : g_retired) t->Release();
+    g_retired.clear();
+}
 
 bool Init(ID3D12Device* device, DXGI_FORMAT chainFormat, ID3D12CommandQueue* gameQueue, ID3D12CommandQueue* compQueue)
 {
@@ -1537,8 +1545,7 @@ void Shutdown()
     };
     for (auto& s : g_field)
         for (Field& f : s) drop(f.tex), f = Field{};
-    for (ID3D12Resource* t : g_retired) t->Release();
-    g_retired.clear();
+    ReleaseRetired();
     for (Timer& t : g_timer) {
         drop(t.heap);
         drop(t.rb);
