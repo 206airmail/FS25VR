@@ -19,6 +19,7 @@
 #include "config.h"
 #include "depth.h"
 #include "display.h"
+#include "engineview.h"
 #include "hooks.h"
 #include "log.h"
 #include "mvec.h"
@@ -128,9 +129,35 @@ int W_slSetTagForFrame(const void* frame, const void* viewport, const void* tags
     return r;
 }
 
+// dlssPreset: the engine leaves every preset in sl::DLSSOptions at 0 (NVIDIA's default for the mode;
+// the struct is built at rva 0x423240). Streamline recreates the DLSS feature when a preset changes.
+// Public header sl_dlss.h, structVersion 3: BaseStructure (next, type GUID, version) 0x20 bytes,
+// mode +0x20, six presets (DLAA .. ultra quality) +0x3C..+0x53, size 0x58.
+constexpr size_t kOptionsSize = 0x58, kOptionsPresets = 0x3C, kOptionsPresetCount = 6;
+
+const void* WithPreset(const void* options, BYTE (&copy)[kOptionsSize])
+{
+    static const uint32_t kType[4] = {0x6AC826E4, 0x41014C61, 0x8D632DA9, 0xB8571042};
+    static std::atomic<int> logged{0};  // 1: preset set, 2: unknown struct
+    const int preset = g_config.dlssPreset;
+    if (preset <= 0 || !options || !EngineViewVr()) return options;
+    if (memcmp((const BYTE*)options + 8, kType, sizeof(kType)) != 0 || *(const uint64_t*)((const BYTE*)options + 0x18) != 3) {
+        if (logged.exchange(2) != 2) Log("dlss: unknown options structure (Streamline version changed?); dlssPreset ignored");
+        return options;
+    }
+    memcpy(copy, options, kOptionsSize);
+    auto presets = (uint32_t*)(copy + kOptionsPresets);
+    if (logged.exchange(1) != 1)
+        Log("dlss: preset %c in VR (dlssPreset=%d; the game asked for %u at DLAA, %u at Quality, 0 = NVIDIA's default)",
+            'A' + preset - 1, preset, presets[0], presets[1]);
+    for (size_t i = 0; i < kOptionsPresetCount; i++) presets[i] = (uint32_t)preset;
+    return copy;
+}
+
 int W_slDLSSSetOptions(const void* viewport, const void* options)
 {
-    int r = o_slDLSSSetOptions(viewport, options);
+    alignas(8) BYTE copy[kOptionsSize];
+    int r = o_slDLSSSetOptions(viewport, WithPreset(options, copy));
     Record(kOptions, HandleValue(viewport), r);
     return r;
 }
