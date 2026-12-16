@@ -16,6 +16,7 @@
 #include "warp.h"
 #include "display.h"
 #include "foveation.h"
+#include "framelock.h"
 #include "log.h"
 #include "profile.h"
 #include "rendermodels.h"
@@ -136,10 +137,10 @@ struct Published {
     float    dtGame = 0;
     UINT64   warpWritten = 0;
 };
-constexpr int kMaxAge = 64;
+using framelock::kMaxAge;  // frame lock: largest image age tracked (headset frames)
 // Staging sets per eye chain (async mode): the compositor can hold a pair back while the game draws
 // the next two, so a pair may wait up to three game frames (a slow frame is shown late, not dropped).
-constexpr int kSets = 3;      // frame lock: largest image age tracked (headset frames)
+constexpr int kSets = 3;
 static_assert(warp::kSets == kSets, "warp.h keeps a motion field per staging set");
 
 // Turning by mouse, stick or vehicle (the camera anchor's heading in the game world) is invisible
@@ -366,17 +367,8 @@ struct State {
     int            periodOdd = 0;        // consecutive intervals far from it (a new rate after enough)
     bool           lockOn = false;       // the current game frame is paced
     int64_t        slot = -1;            // headset frame the current game frame started at
-    int            lockN = 1;            // a game frame every N headset frames
-    int            lockD = 2;            // image age: shown D headset frames after its frame started
-    int64_t        winStart = -1;        // controller window (headset frames)
-    int            winAge[kMaxAge + 1]{};  // pairs by the earliest age they could have been shown at
-    int            winPairs = 0, winDropped = 0, winFrames = 0, winOverruns = 0;
-    int            nDownStreak = 0, dDownStreak = 0;
-    int64_t        nHold[7] = {-1, -1, -1, -1, -1, -1, -1};  // per N: no try of it before this headset frame
-    double         nBackoff[7] = {30, 30, 30, 30, 30, 30, 30};  // per N: seconds to wait after its next failed try
-    bool           probing = false;      // trying a faster N
-    int            probeGood = 0;        // full windows the try has held
-    bool           probeGrace = false;   // window right after N changed: not evidence (pairs from before it)
+    framelock::Controller pace;          // N and D: a game frame every N headset frames, shown D after its start
+    prof::Totals   paceGpu{};            // GPU time totals up to the last frame it was told of (profile=1)
     uint64_t       statOnTime = 0, statLate = 0, statDropped = 0, statOverrun = 0, statLockFrames = 0;
     double         tLockSleep = 0;       // game thread time paced away (seconds, stats window)
     int            dashFps = 0;          // game frames capped to this while the SteamVR dashboard is open (0: not)
@@ -554,7 +546,7 @@ void InvalidateSet(int set)
 {
     Published& p = S.pub[set];
     if (p.valid && p.slot >= 0 && p.seq > S.shownSeq) {
-        S.winDropped++;
+        S.pace.Dropped();
         S.statDropped++;
     }
     p.valid = false;
@@ -604,135 +596,27 @@ int PickPair(int64_t tick)
 void LockSample(const Published& p, int64_t tick)
 {
     int age = (int)std::clamp<int64_t>(p.firstDone - p.slot, 0, kMaxAge);
-    S.winAge[age]++;
-    S.winPairs++;
+    S.pace.Pair(age);
     if (tick == p.target) S.statOnTime++;
     else S.statLate++;
 }
 
-// largest image age (headset frames) at frame interval n before the game draws over a held pair
-// (exclusive: on the reuse tick itself the game may already be drawing over it)
-int StagingCap(int n) { return std::min(kMaxAge, (kSets + S.lag) * n - 1); }
+// spacewarp bridges a late pair (the one before it is warped once more): the newest pair was warped,
+// or was not only for a passing reason (camera cut)
+bool SpacewarpActive() { return S.swCan && (!S.swWhy || S.swWhyPassing); }
 
-void ResetWindow(int64_t tick)
-{
-    S.winStart = tick;
-    std::fill(std::begin(S.winAge), std::end(S.winAge), 0);
-    S.winPairs = S.winDropped = S.winFrames = S.winOverruns = 0;
-}
-
-// Every ~2 s: the image age D that ~97% of pairs were ready for, and (frameLock=auto) the frame
-// interval N: up when the game overruns its slots or its pairs need more frames in flight than the
-// staging sets hold. Down by trying: after ~10 s without an overrun it tries N-1 (only if the pairs'
-// age fits that rate's staging sets). A try that overruns ends at once (a short stutter) and that
-// rate waits 30 s before the next try, doubling to 10 min; a climb back to another rate does not
-// reset it. A try that holds for ~10 s is kept. The window right after any change is not evidence.
+// Every headset frame: the controller sees the frames and pairs since the last one (framelock.cpp)
 void LockControl(int64_t tick)
 {
     if (S.dashFps) {  // dashboard pacing (DashboardFps): nothing is learnt from the throttled frames
-        ResetWindow(tick);
+        S.pace.Restart(tick, false);
         return;
     }
-    if (S.winStart < 0) S.winStart = tick;
-    const bool abort = S.probing && S.winOverruns >= 4 && g_config.frameLock < 0;  // the try is failing
-    if (!abort && (double)(tick - S.winStart) * S.tickPeriod < 2e9) return;
-    if (S.probeGrace && !abort) {
-        S.probeGrace = false;
-        ResetWindow(tick);
-        return;
-    }
-    S.probeGrace = false;
-    const int n = S.winPairs + S.winDropped;
-    const int cap = StagingCap(S.lockN);
-    if (n < 10 && S.winFrames < 10) S.nDownStreak = 0;  // too little to judge (paused, loading): start over
-    if (abort || n >= 10 || S.winFrames >= 10) {
-        int need = n >= 10 ? kMaxAge + 1 : 0, sum = 0;  // dropped pairs count as never ready
-        for (int a = 0; a <= kMaxAge; a++) {
-            sum += S.winAge[a];
-            if (n < 10) break;  // too few pairs: game overruns alone decide
-            if (sum >= 0.97 * n) {
-                need = a;
-                break;
-            }
-        }
-        const double overrun = (double)S.winOverruns / std::max(1, S.winFrames);
-        const double hz = 1e9 / S.tickPeriod;
-        bool stepped = false;  // N went up: this window's ages belong to the rate it left
-        if (g_config.frameLock < 0) {
-            const bool bad = abort || (overrun > 0.05 && S.winOverruns > 1) || need > cap;  // one hitch is not a verdict
-            if (bad) S.nDownStreak = 0;
-            if (bad && S.lockN < 6) {
-                if (S.probing) {  // the faster rate did not hold: it waits longer before its next try
-                    const int t = S.lockN;
-                    S.nHold[t] = tick + (int64_t)(S.nBackoff[t] * 1e9 / S.tickPeriod);
-                    S.nBackoff[t] = std::min(600.0, S.nBackoff[t] * 2);
-                }
-                S.lockN++;
-                S.probing = false;
-                S.probeGrace = true;
-                stepped = true;
-                Log("frame lock: %.1f fps (every %d headset frames at %.1f Hz): game overran %d of %d slots, "
-                    "%.0f%% of pairs needed more than %d headset frames",
-                    hz / S.lockN, S.lockN, hz, S.winOverruns, S.winFrames,
-                    n ? 100.0 * (n - std::min(sum, n)) / n : 0.0, cap);
-            } else if (!bad) {
-                if (S.probing && n >= 10 && ++S.probeGood >= 5) {  // ~10 s of full windows
-                    S.probing = false;
-                    S.nBackoff[S.lockN] = 30;
-                    Log("frame lock: %.1f fps holds", hz / S.lockN);
-                }
-                const int t = S.lockN - 1;
-                if (!S.probing && n >= 10 && t >= 1 && S.winOverruns <= 1 && tick >= S.nHold[t] &&
-                    need <= StagingCap(t)) {
-                    if (++S.nDownStreak >= 5) {
-                        S.lockN = t;
-                        S.probing = true;
-                        S.probeGood = 0;
-                        S.probeGrace = true;
-                        S.nDownStreak = 0;
-                        Log("frame lock: trying %.1f fps (every %d headset frames at %.1f Hz)", hz / S.lockN, S.lockN,
-                            hz);
-                    }
-                } else {
-                    S.nDownStreak = 0;
-                }
-            }
-        }
-        const int capNow = StagingCap(S.lockN);
-        need = n >= 10 && !stepped ? std::clamp(need, 1, capNow) : S.lockD;
-        if (need > S.lockD) {
-            S.lockD = need;
-            S.dDownStreak = 0;
-            Log("frame lock: image age %d headset frames (%.1f ms)", S.lockD, S.lockD * S.tickPeriod / 1e6);
-        } else if (need < S.lockD && ++S.dDownStreak >= 5) {
-            S.lockD = need;
-            S.dDownStreak = 0;
-            Log("frame lock: image age %d headset frames (%.1f ms)", S.lockD, S.lockD * S.tickPeriod / 1e6);
-        } else if (need >= S.lockD) {
-            S.dDownStreak = 0;
-        }
-        S.lockD = std::min(S.lockD, capNow);
-    }
-    ResetWindow(tick);
+    S.pace.Update(tick, S.tickPeriod, kSets + S.lag, SpacewarpActive());
 }
 
 // a new headset rate (SteamVR throttling on or off): the controller starts over
-void LockReset()
-{
-    S.lockN = g_config.frameLock > 0 ? g_config.frameLock : 1;
-    S.lockD = 2 * S.lockN;
-    S.winStart = -1;
-    std::fill(std::begin(S.winAge), std::end(S.winAge), 0);
-    S.winPairs = S.winDropped = S.winFrames = S.winOverruns = 0;
-    S.nDownStreak = S.dDownStreak = 0;
-    for (int i = 0; i < 7; i++) {
-        S.nHold[i] = -1;
-        S.nBackoff[i] = 30;
-    }
-    S.probing = false;
-    S.probeGood = 0;
-    S.probeGrace = false;
-}
+void LockReset() { S.pace.Reset(g_config.frameLock); }
 
 // Compositor, right after xrWaitFrame: advance the headset frame clock (refreshes the runtime
 // skipped count too, so tick numbers stay proportional to time). Returns the new tick.
@@ -2549,7 +2433,7 @@ bool GetHeadView(uint64_t target, EyeView& out)
     // frame lock: the pair is shown exactly lockD headset frames after this frame's slot (the age
     // is measured from here, so it includes presentLag)
     const bool paced = S.lockOn && S.slot >= 0;
-    const int64_t lockTarget = paced ? S.slot + S.lockD : -1;
+    const int64_t lockTarget = paced ? S.slot + S.pace.D() : -1;
     if (paced) li.displayTime = TickPdt(lockTarget);
     li.space = S.local;
     XrViewState vs{XR_TYPE_VIEW_STATE};
@@ -3832,7 +3716,7 @@ void CompositorFrame()
             S.eyeHud = p.hud;
             for (const Published& o : S.pub)  // still-valid older paced pairs it overtakes are never shown
                 if (&o != &p && o.valid && o.slot >= 0 && o.seq > S.shownSeq && o.seq < p.seq) {
-                    S.winDropped++;
+                    S.pace.Dropped();
                     S.statDropped++;
                 }
             if (p.slot >= 0) LockSample(p, tick);
@@ -4353,7 +4237,7 @@ void LogStats()
             const double hz = S.tickPeriod > 0 ? 1e9 / S.tickPeriod : 0;
             Log("  frame lock: %.1f fps (every %d headset frames at %.1f Hz), image age %d headset frames (%.1f ms); "
                 "pairs on time %llu, late %llu, dropped %llu; game overran its slot %llu times; paced %.1f ms per frame%s",
-                hz / S.lockN, S.lockN, hz, S.lockD, S.lockD * S.tickPeriod / 1e6, (unsigned long long)S.statOnTime,
+                hz / S.pace.N(), S.pace.N(), hz, S.pace.D(), S.pace.D() * S.tickPeriod / 1e6, (unsigned long long)S.statOnTime,
                 (unsigned long long)S.statLate, (unsigned long long)S.statDropped, (unsigned long long)S.statOverrun,
                 S.tLockSleep / n * 1000, S.dashFps ? " [SteamVR dashboard open: capped, N above is the normal one]" : "");
         }
@@ -4439,8 +4323,7 @@ int DashboardFps()
             LogVram("at dashboard close");
             // the frame lock goes on with the N and controller state it had: only the window that
             // spans the throttled frames is not evidence
-            ResetWindow(S.tick);
-            S.probeGrace = true;
+            S.pace.Restart(S.tick, true);
         }
         S.dashFps = fps;
     }
@@ -4467,32 +4350,39 @@ LONGLONG NextSlot(bool stereo)
     if (want != S.lockOn) {
         Log("frame lock %s", want ? "on" : g_config.frameLock == 0 ? "off" : "paused (two-plane stereo frames only)");
         S.lockOn = want;
+        // (auto: back from a menu or a stall, the game may still be loading things in)
+        if (want && g_config.frameLock < 0) S.pace.Restart(S.tick, true);
     }
     const int dash = DashboardFps();
     const bool held = HoldWanted();  // dashboardHold: no evidence either
+    const prof::Totals gpu = prof::Enabled() ? prof::GetTotals() : prof::Totals{};
+    if (want && !dash && !held && gpu.samples > S.paceGpu.samples)
+        S.pace.GpuFrame((gpu.gpuFrame + gpu.gpuVr - S.paceGpu.gpuFrame - S.paceGpu.gpuVr) /
+                        (double)(gpu.samples - S.paceGpu.samples));
+    S.paceGpu = gpu;
     if (!want) {
         S.slot = -1;
         if (!dash || !S.tFrameStart.QuadPart) return 0;
         const LONGLONG wake = S.tFrameStart.QuadPart + (LONGLONG)(1e9 / dash * QpcPerNs());
         return wake > Now().QuadPart ? wake : 0;
     }
-    int lockN = S.lockN;
+    int lockN = S.pace.N();
     if (dash) lockN = std::max(lockN, (int)std::ceil(1e9 / S.tickPeriod / dash - 0.01));
     const double perTick = S.tickPeriod * QpcPerNs();
     const LONGLONG phase = (LONGLONG)(1e6 * QpcPerNs());  // 1 ms after the compositor's xrWaitFrame returns
     const LONGLONG now = Now().QuadPart;
     int64_t t = S.slot >= 0 ? S.slot + lockN : S.tick + 1;
     if (t > S.tick + 2 * lockN + 2) t = S.tick + 1;  // stale (e.g. the clock restarted)
-    if (TickQpc(t) + phase < now) {
-        if (S.slot >= 0) {
-            if (!dash && !held) S.winOverruns++;
-            S.statOverrun++;
-        }
+    const bool late = TickQpc(t) + phase < now;
+    const bool overrun = late && S.slot >= 0;
+    if (late) {
+        if (overrun) S.statOverrun++;
         int64_t ahead = (int64_t)std::ceil((double)(now - phase - S.tickQpc.QuadPart) / perTick);
         t = S.tick + std::max<int64_t>(0, ahead);
     }
     S.slot = t;
-    if (!dash && !held) S.winFrames++;
+    if (!dash && !held)
+        S.pace.Frame(S.tFrameStart.QuadPart ? (double)(now - S.tFrameStart.QuadPart) / QpcPerNs() / 1e6 : 0.0, overrun);
     S.statLockFrames++;
     return TickQpc(t) + phase;
 }
@@ -4569,8 +4459,7 @@ void HoldForDashboard()
         Log("dashboard: hold released (%s) after %.0f ms", why, Seconds(h0, h1) * 1000);
         S.holdLogged = false;
         if (!S.dashFps) {  // (with dashboardFps DashboardFps does this when the dashboard closes)
-            ResetWindow(S.tick);
-            S.probeGrace = true;
+            S.pace.Restart(S.tick, true);
         }
     }
 }

@@ -19,6 +19,7 @@ add_library(dinput8 SHARED
     src/proxy.cpp
     src/log.cpp
     src/config.cpp
+    src/framelock.cpp
     src/hooks.cpp
     src/game.cpp
     src/xr.cpp
@@ -42,6 +43,16 @@ target_compile_definitions(dinput8 PRIVATE
     WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
     XR_USE_PLATFORM_WIN32 XR_USE_GRAPHICS_API_D3D12
     FS25VR_VERSION="${FS25VR_VERSION}")
+
+# Offline test of the frame lock controller (tests/framelocktest.cpp); not built by default, not shipped:
+#   cmake --build build --target framelocktest
+if(MSVC)
+    add_executable(framelocktest EXCLUDE_FROM_ALL tests/framelocktest.cpp src/framelock.cpp)
+    target_include_directories(framelocktest PRIVATE src)
+    target_compile_definitions(framelocktest PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+    target_compile_options(framelocktest PRIVATE /W3 /EHsc)
+endif()
+
 if(MSVC)
     target_compile_options(dinput8 PRIVATE /W3 /EHsc /Zi)
     target_link_options(dinput8 PRIVATE /DEBUG /OPT:REF)
