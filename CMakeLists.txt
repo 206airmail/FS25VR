@@ -30,6 +30,7 @@ add_library(dinput8 SHARED
     src/sync.cpp
     src/display.cpp
     src/upscaler.cpp
+    src/engineview.cpp
     src/profile.cpp
     src/passprofile.cpp
     src/foveation.cpp

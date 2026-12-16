@@ -7,6 +7,7 @@
 #include "display.h"
 #include "sync.h"
 #include "upscaler.h"
+#include "engineview.h"
 
 static void Startup(HMODULE self)
 {
@@ -29,6 +30,7 @@ static void Startup(HMODULE self)
     InstallDisplayPlanes(false);
     InstallUpscalerHooks(false);
     InstallUpscalerTargetWatch(false);
+    InstallEngineView(false);
 }
 
 BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID)

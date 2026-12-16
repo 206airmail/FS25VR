@@ -6,6 +6,7 @@
 #include "game.h"
 #include "display.h"
 #include "upscaler.h"
+#include "engineview.h"
 #include "passprofile.h"
 #include "sync.h"
 
@@ -63,6 +64,7 @@ HRESULT STDMETHODCALLTYPE Hook_Present(IDXGISwapChain* self, UINT sync, UINT fla
     // 0x40ECB4). If not: the byte store is atomic; one lost to the update's own clear counts as done
     // (retried only while the descriptor still differs), and a +0x215 reset seen once is ignored
     WatchUpscalerTargets();
+    UpdateEngineView();
     vr::OnPresent(self);
     HRESULT hr = o_Present(self, SyncInterval(sync), flags);
     vr::OnPostPresent();
@@ -76,6 +78,7 @@ HRESULT STDMETHODCALLTYPE Hook_Present1(IDXGISwapChain1* self, UINT sync, UINT f
     if (t_inPresent || (flags & DXGI_PRESENT_TEST)) return o_Present1(self, sync, flags, params);
     t_inPresent++;
     WatchUpscalerTargets();  // threading: as in Hook_Present
+    UpdateEngineView();
     vr::OnPresent(self);
     HRESULT hr = o_Present1(self, SyncInterval(sync), flags, params);
     vr::OnPostPresent();
@@ -167,6 +170,7 @@ void LateGameInit()
     passprof::Install();
     InstallUpscalerHooks(true);
     InstallUpscalerTargetWatch(true);
+    InstallEngineView(true);
     CheckProfileDir();
     InstallWindowHooks();  // re-applies import hooks a wrapper may have overwritten
 }
