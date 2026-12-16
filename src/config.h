@@ -79,6 +79,8 @@ struct Config {
     int   dlssPreset      = 0;      // expert (fs25vr.ini only): DLSS model while the headset runs (needs dlssStereo 1 or 2): 0 = the game's
                                     // (NVIDIA's default), 5 = E, 6 = F (older, faster), 10 = J, 11 = K, 12 = L, 13 = M
     bool  aoProjectionFix = true;   // expert (fs25vr.ini only): XeGTAO uses the off-centre projection (symmetricFrustum=0), see engineview.cpp
+    bool  depthOfField    = false;  // expert (fs25vr.ini only): the game's depth of field while the headset runs (0 = off in VR)
+    bool  lensFlare       = false;  // expert (fs25vr.ini only): the game's lens flare while the headset runs (0 = off in VR)
     float debugEyeCant    = 0;      // debug (displayPlanes=4): turn each eye outward by this many degrees, rendered and submitted
     bool  deferPatches    = false;  // debug: skip the load-time engine scan (simulates a DRM-wrapped exe)
     bool  debugLog        = false;  // verbose per-frame logging
