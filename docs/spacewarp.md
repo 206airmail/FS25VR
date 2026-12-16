@@ -419,9 +419,10 @@ without the key. On disk about 28 MB per field, 10 to 15 MB per image: some 300 
 fs25vr-warpdump 1
 format <DXGI_FORMAT of the source and the warp target>
 maxWarp <largest displacement, uv (warp.cpp kMaxWarp)>
+worldScale <game units per metre> (newer dumps)
 pair <p> frame <game frame number> seq <n> displayTime <XrTime ns> dtGame <s> dtRaw <s>
 eye <p> <0 left, 1 right> use <useW useH> tex <field texture w h> image <w h> pose <orientation xyzw, position xyz (m)> tan <left right bottom top>
-frame <k> pair <p> displayTime <XrTime ns> debug <0/1> warped <left right> f <left right>
+frame <k> pair <p> displayTime <XrTime ns> debug <0/1> warped <left right> f <left right> method <name> prev <p>
 ```
 displayTime of a pair: what it was rendered for; of a frame: the headset frame's predicted one. f =
 (frame's - pair's) / dtGame, limited as in xr.cpp; the other constants of the warp are the image size,
@@ -460,11 +461,11 @@ Issue #62 (g_retired pushed without g_mtx in mvec.cpp `Record`): not a race; the
 before the guards in `Record` is held to the end of the function and covers those pushes. A comment
 there now says so.
 
-### Interpolation between two game frames (offline only, 2026-12-15)
+### Interpolation between two game frames (`spacewarpInterp`, 2026-12-15)
 
 `warp::RecordInterp` (src/warp.cpp, `kInterpShader`) makes the image between game frames n-1 and n instead of
-pushing one on. It is not wired into the game: its passes and textures are made only after
-`warp::WantInterp(true)`, which only warptest calls.
+pushing one on. With `spacewarpInterp=1` (expert, fs25vr.ini only, default, restart) the bridge shows it; its passes
+and textures are made only then (`warp::WantInterp(true)`). 0: the extrapolation above, nothing else made.
 
 - View: n's eye pose for 0 < f <= 1 (f = 0 returns n-1's image, which needs n-1's pose). The field is relative to the head, so in n's view a point of n at `p` is
   at `p - (1 - f) v`: the cab (v = 0) stays put, the world moves by its own motion, and the image would be
@@ -500,6 +501,34 @@ Result (reel crops, left eye, middle: mean error / pixels more than 30 off):
 | 202815 | 13.4 / 16.8% | 11.2 / 10.3% | 7.0 / 4.7% | 7.1 / 4.7% |
 | 202730 | 23.2 / 26.5% | 14.0 / 12.4% | 6.6 / 4.0% | 6.2 / 3.6% |
 | 202746 | 19.5 / 23.7% | 9.8 / 7.6% | 5.3 / 2.1% | 5.4 / 2.1% |
+
+In the game (src/xr.cpp `PlanInterp`, `warp::InterpAt`; `warptest - -timeline` checks the timing without a game):
+- Timeline: when n is due, its first headset frames show n-1 + 1/3, + 2/3, n at 30 fps, n-1 + 1/2, n at 45 fps (90 Hz).
+  The world is shown N - 1 headset frames later than without (N: headset frames per game frame): 22 ms at 30 fps, 11 ms
+  at 45, none at 90. f = 1 - (time n was rendered for + delay - display time) / (n's slot - n-1's slot), so a
+  missed headset frame or a late pair skips ahead and the steps stay even. Without the frame lock the interval is the
+  measured one, and what pairs are usually shown late by is added (smoothed). f = 1 is n's own image by the plain copy,
+  once; then it is held until the next pair, never pushed on. f = 0 does not occur (n-1's own image was up before).
+- Pose: every image is in n's eye view and submitted with n's render pose, predicted for the headset frame n is first
+  shown at, as before: head latency does not change. The cab has no motion in that view and stays put.
+- Staging sets: four instead of three (images, fields, depth). Pair n-1 is last read D + 2N - 2 headset frames after its
+  game frame started (D: the frame lock's image age), and K sets are drawn over K N after it at the earliest: 4 do for
+  D <= 2N + 1. The lock's limits for D stay those of three sets (3N - 1: within the bound for N <= 2, one over for
+  N = 3, where the game frame's own time before its Present covers it; at N = 4 and more the oldest allowed pairs can lose their
+  last steps). Should the game draw over n-1 anyway, n is shown
+  plain from there on ("drawn over"); a set is never read after that: the choice, the recording and the submit are
+  under the state lock, and each queue waits for the other's fence (the copy marks both pairs' sets as read).
+  Video memory at 3048x2544 with 2032x1696 fields: 62 MB of images, 55 MB of fields, 83 MB for the passes' own
+  textures, 28 MB of depth with submitDepth: 200 to 228 MB more.
+- Shown plain, at once, with the reason in the 10 s lines: the first pair after a start, menu, camera cut, history reset or
+  recentre and the one after it (n-1 has no field), pairs that are not successive game frames, the HUD changing
+  between its layer and the eyes, fields of two sizes. Both eyes always go the same way.
+- `  spacewarp interpolation:` in fs25vr.log (every 10 s): headset frames interpolated / the real frame / held / plain,
+  and the GPU time. The frame lock lines' image age includes the N - 1.
+- The screenshot key's warp dump: `frame` lines end in ` method <plain|extrapolated|interpolated> prev <p>`: f is then
+  of the way from pair prev to pair (plain: f 1, the pair's own image; pair -1: it has no field). A first
+  frame that is interpolated brings both its pairs into the dump (so with 2 pairs, DLAA, later ones may lack theirs). `worldScale` is in the header. `-replay` without
+  `-interp` repeats such frames from both pairs.
 
 The flecks, torn tines and smeared ground are mostly gone. Left: short dashes beside a sharp highlight on a dark
 tube, ragged tine edges where a tine turns end-on within the frame. Cost (`-time`, RTX 5080, both eyes, the fastest of

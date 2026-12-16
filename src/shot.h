@@ -34,9 +34,11 @@ struct WarpTargets {
     D3D12_RESOURCE_DESC src[2]{}, field[2]{};
     uint32_t            fieldW = 0, fieldH = 0;  // (a pair with a larger extent is not dumped)
     float               maxWarp = 0;
+    float               worldScale = 0;
 };
 
-// A headset frame whose eyes come from a pair with a motion field.
+// A headset frame whose eyes come from a pair with a motion field (or, with spacewarpInterp=1, from any: pair.seq 0
+// when it has none, then only the frame is noted).
 struct WarpFrame {
     warpdump::Pair  pair;  // (index and the eyes' w, h are filled in by Record)
     int64_t         displayTime = 0;
@@ -44,6 +46,10 @@ struct WarpFrame {
     float           f[2]{};
     ID3D12Resource* src[2]{};    // the staging images: RENDER_TARGET before and after
     ID3D12Resource* field[2]{};  // PIXEL | NON_PIXEL_SHADER_RESOURCE before and after
+    // spacewarpInterp=1: f of the way from 'prev' (seq 0: none, the plain copy of 'pair') to 'pair'
+    bool            interp = false;
+    warpdump::Pair  prev;
+    ID3D12Resource *prevSrc[2]{}, *prevField[2]{};
 };
 
 // Any thread (xr.cpp calls it under the bridge's state lock). stereo: the eyes (and HUD) are

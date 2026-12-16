@@ -8,6 +8,7 @@
 //   warptest <out dir> -debug       the debug view instead of the warped image
 //   warptest <out dir> -d3ddebug    with the D3D12 debug layer (its messages are printed)
 //   warptest <out dir> -time        GPU time of both eyes at 2032x1696 -> 3048x2544
+//   warptest - -timeline            which step between which frames the headset shows (warp::InterpAt), with checks
 //   warptest <out dir> -dumptest    the screenshot key's warp dump, written by src/shot.cpp from synthetic
 //                                   frames, replayed: must be bit-equal
 //   warptest -replay <dir> [-out <dir>] [-crop x y w h] [-f x] [-debug] [-d3ddebug]
@@ -1007,6 +1008,8 @@ int Replay(const ReplayOpts& o, int* worst)
     *worst = 0;
     int compared = 0, wanted = 0;  // captured eye images
     if (!warpdump::ReadHeader(dir, d)) return printf("no readable warp.txt in %s\n", o.dir.c_str()), 2;
+    for (const warpdump::Frame& fr : d.frames)
+        if (fr.interp) warp::WantInterp(true);
     if (!warp::Init(g_dev, d.format, g_q, g_q)) return 2;
     CreateDirectoryA(o.out.c_str(), nullptr);
     printf("%d pairs, %d frames, format %d\n", (int)d.pairs.size(), (int)d.frames.size(), (int)d.format);
@@ -1075,10 +1078,33 @@ int Replay(const ReplayOpts& o, int* worst)
                 }
                 const bool same = o.f < 0 && (!o.debug || fr.debug);  // the captured frame itself
                 const float f = o.f >= 0 ? o.f : fr.f[e];
-                const Img re = fr.warped[e] || o.f >= 0 ? run(f, o.debug || fr.debug) : src;
+                Img re;
+                if (fr.warped[e] && fr.interp && o.f < 0 && !o.debug) {
+                    // between its two pairs, as in the game (sets 1 and 2)
+                    const warpdump::Pair* q = nullptr;
+                    for (const warpdump::Pair& x : d.pairs)
+                        if (x.index == fr.prev) q = &x;
+                    const warp::FieldInputs v = q ? Views(q->eye[e], y, d.worldScale > 0 ? d.worldScale : o.worldScale) : warp::FieldInputs{};
+                    Replayed a, b;
+                    if (q && LoadPair(dir, *q, e, d.format, a, 1) && LoadPair(dir, p, e, d.format, b, 2, &v)) {
+                        if (!warp::RecordInterp(g_cl, 1, 2, e, a.src, b.src, d.format, r.rtv, y.w, y.h, f, false)) printf("RecordInterp failed\n"), exit(2);
+                        Submit();
+                        re = Show(Download(r.out, y.w, y.h), y.w, y.h, d.format);
+                    }
+                    for (Replayed* x : {&a, &b}) {
+                        if (x->src) x->src->Release();
+                        if (x->out) x->out->Release();
+                    }
+                    if (!re.w) {
+                        printf("    frame %d: the pair before its own is not in the dump, not replayed\n", fr.number);
+                        continue;
+                    }
+                } else {
+                    re = fr.warped[e] || o.f >= 0 ? run(f, o.debug || fr.debug) : src;
+                }
                 const Err g = Diff(re, game, o);
                 char t[64];
-                snprintf(t, sizeof(t), "frame %d (%s, f = %.3f) / in game", fr.number, fr.warped[e] ? "warped" : "plain", f);
+                snprintf(t, sizeof(t), "frame %d (%s, f = %.3f) / in game", fr.number, !fr.warped[e] ? "plain" : fr.interp ? "interpolated" : "warped", f);
                 pr(t, g);
                 if (same) compared++;
                 if (same && *worst >= 0) *worst = std::max(*worst, g.max);
@@ -1258,6 +1284,7 @@ int DumpTest(const std::string& dir)
     int bad = 0;
     for (DXGI_FORMAT format : {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB}) {
         printf("--- format %d\n", (int)format);
+        warp::WantInterp(true);
         if (!warp::Init(g_dev, format, g_q, g_q)) return 2;
         Textures t[3][2];
         ID3D12Resource* out[2];
@@ -1268,6 +1295,7 @@ int DumpTest(const std::string& dir)
                 const Inputs in = MakeInputs(scenes[e ? 2 : 0], kW, kH, kW * 2 / 3, kH * 2 / 3, 1 + p, (float)p);
                 t[p][e] = MakeTextures(in, format, e);
                 warp::FieldInputs fi = FieldIn(in, t[p][e]);
+                // (the views as the dump's poses and tangents below: the interpolated frame's replay makes them from those)
                 fi.mvTexW += 37, fi.mvTexH += 11;  // (an extent smaller than the texture)
                 if (!warp::RecordField(g_cl, p, e, fi)) return printf("RecordField failed\n"), 2;
             }
@@ -1294,14 +1322,18 @@ int DumpTest(const std::string& dir)
         for (int i = 0; i < 1000 && !shot::Recording(); i++) Sleep(10);
         std::vector<shot::WarpFrame> given;
         for (int h = 0; h < 5; h++) {
-            const int p = h / 2;
-            const float f = h & 1 ? (h == 1 ? 0.4567f : 1.0f) : 0;
-            const bool warped[2] = {f > 0, f > 0};
-            for (int attempt = h == 1 || h == 4 ? 0 : 1; attempt < 2; attempt++) {
+            for (int attempt = h == 0 || h == 1 || h == 4 ? 0 : 1; attempt < 2; attempt++) {
+                const bool two = h == 0 && attempt == 0;  // (not submitted, with two new pairs)
+                const int p = two ? 1 : h / 2;
+                const float f = two ? 0.5f : h & 1 ? (h == 1 ? 0.4567f : 0.3333f) : 0;
+                const bool interp = two || h == 3;  // between pairs 0 and 1 (spacewarpInterp), the others pushed on
+                const bool warped[2] = {f > 0, f > 0};
                 shot::WarpFrame w;
                 w.pair.frame = 1000 + p, w.pair.seq = 5 + p, w.pair.displayTime = 123456789012345 + p * 22222222ll;
                 w.pair.dtGame = 0.0222f, w.pair.dtRaw = 0.0221234567;
                 w.displayTime = 123456789012345 + h * 11111111ll;
+                w.interp = interp;
+                if (interp) w.prev = w.pair, w.prev.frame--, w.prev.seq--;
                 for (int e = 0; e < 2; e++) {
                     warp::FieldView v;
                     if (!warp::GetField(p, e, v)) return 2;
@@ -1311,9 +1343,17 @@ int DumpTest(const std::string& dir)
                     warpdump::Eye& y = w.pair.eye[e];
                     y.useW = v.useW, y.useH = v.useH, y.texW = v.w, y.texH = v.h;
                     y.pose[3] = 1, y.pose[4] = 0.0321f;
-                    const float tan[4] = {-1.1f, 0.9f, -1, 0.8f};
+                    const float tan[4] = {-1, 1, -1, 1};
                     memcpy(y.tan, tan, 16);
-                    if (f > 0) {
+                    if (interp) {
+                        warp::FieldView pv;
+                        if (!warp::GetField(p - 1, e, pv)) return 2;
+                        w.prevSrc[e] = t[p - 1][e].image;
+                        w.prevField[e] = pv.tex;
+                        w.prev.eye[e] = w.pair.eye[e];
+                        if (!warp::RecordInterp(g_cl, p - 1, p, e, w.prevSrc[e], w.src[e], format, rtv[e], kW, kH, f, false))
+                            return printf("RecordInterp failed\n"), 2;
+                    } else if (f > 0) {
                         if (!warp::RecordWarp(g_cl, p, e, w.src[e], format, rtv[e], kW, kH, f, false)) return printf("RecordWarp failed\n"), 2;
                     } else {
                         Barrier(w.src[e], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -1364,7 +1404,8 @@ int DumpTest(const std::string& dir)
         }
         for (size_t i = 0; same && i < 4; i++)
             same = d.frames[i].number == (int)i + 1 && d.frames[i].pair == (int)i / 2 && d.frames[i].displayTime == given[i].displayTime &&
-                   d.frames[i].warped[0] == (given[i].f[0] > 0) && d.frames[i].f[0] == given[i].f[0] && d.frames[i].f[1] == given[i].f[1];
+                   d.frames[i].warped[0] == (given[i].f[0] > 0) && d.frames[i].f[0] == given[i].f[0] && d.frames[i].f[1] == given[i].f[1] &&
+                   d.frames[i].interp == (i == 3) && d.frames[i].prev == (i == 3 ? 0 : -1);
         if (!same) printf("FAILED: the header differs from what was recorded\n"), bad++;
         for (auto& x : t)
             for (Textures& y : x) Free(y);
@@ -1375,8 +1416,58 @@ int DumpTest(const std::string& dir)
 
 } // namespace
 
+// The frame lock's clock without a game: frames start at slots, are shown D headset frames later (or when ready),
+// and the content time shown (frame n is made at its slot) must move on one headset frame per headset frame, hold
+// where the next frame is late, never go back, never pass the newest frame, and lag by no more than planned.
+int Timeline()
+{
+    struct Game { const char* name; std::vector<int> slots, late; std::vector<int> n; int d; };
+    auto steady = [](int n, int frames) { std::vector<int> s; for (int i = 0; i < frames; i++) s.push_back(i * n); return s; };
+    const Game games[] = {
+        {"30 fps", steady(3, 6), {}, {3}, 4},
+        {"45 fps", steady(2, 8), {}, {2}, 4},
+        {"90 fps", steady(1, 8), {}, {1}, 2},
+        {"22.5 fps", steady(4, 5), {}, {4}, 8},
+        {"30, frame 3 ready 2 late", steady(3, 6), {0, 0, 0, 2}, {3}, 4},
+        {"30, a slot overrun", {0, 3, 6, 10, 13, 16}, {}, {3}, 4},
+        {"30 -> 45", {0, 3, 6, 8, 10, 12, 14}, {}, {3, 3, 3, 2, 2, 2, 2}, 4},
+        {"45 -> 30", {0, 2, 4, 7, 10, 13}, {}, {2, 2, 2, 3, 3, 3}, 4},
+    };
+    const double period = 1e9 / 90;
+    int bad = 0;
+    for (const Game& g : games) {
+        const int count = (int)g.slots.size();
+        auto nOf = [&](int k) { return g.n[std::min<size_t>(k, g.n.size() - 1)]; };
+        printf("%-26s", g.name);
+        double last = -1;
+        std::string why;
+        for (int tick = g.slots[1] + g.d; tick < g.slots[count - 1] + g.d + nOf(count - 1); tick++) {
+            int k = 1;
+            for (int i = 1; i < count; i++)
+                if (tick >= g.slots[i] + g.d + (i < (int)g.late.size() ? g.late[i] : 0)) k = i;
+            const double jitter = (tick % 3 - 1) * 0.02 * period;  // (the predicted times wander a little)
+            const warp::InterpStep s = warp::InterpAt((tick - g.slots[k] - g.d) * period + jitter, (g.slots[k] - g.slots[k - 1]) * period,
+                                                      nOf(k) * period, period);
+            const double shown = g.slots[k - 1] + (g.slots[k] - g.slots[k - 1]) * (double)s.f;  // (headset frames)
+            printf(" %.2f%s", shown, s.own ? "*" : "");
+            if (shown > g.slots[k] + 1e-6) why = "past the newest frame";
+            if (shown < last - 0.05) why = "goes back";
+            if (s.f <= 0 || s.f > 1 || s.own != (s.f == 1)) why = "f out of range";
+            const bool rateHeld = g.n.size() == 1 && g.late.empty() && strcmp(g.name, "30, a slot overrun");
+            if (rateHeld && last >= 0 && fabs(shown - last - 1) > 0.06) why = "uneven";
+            if (rateHeld && fabs(tick - g.d - shown - (nOf(k) - 1)) > 0.06) why = "not the planned delay";
+            last = shown;
+        }
+        printf(why.empty() ? "  ok\n" : "  FAILED: %s\n", why.c_str());
+        bad += !why.empty();
+    }
+    printf("(content time in headset frames; *: the game frame's own image)\ntimeline: %s\n", bad ? "FAILED" : "OK");
+    return bad ? 1 : 0;
+}
+
 int main(int argc, char** argv)
 {
+    if (argc > 2 && !strcmp(argv[2], "-timeline")) return Timeline();
     if (argc < 2) return printf("warptest <out dir> [-only <text>] [-debug] [-d3ddebug] [-time | -dumptest]\nwarptest -replay <dir> [-out <dir>] [-crop x y w h] [-f x] [-debug] [-d3ddebug]\nwarptest -replay <dir> -interp [-score <dir>] [-worldscale x] [-out <dir>] [-crop x y w h] [-f x] [-debug]\n"), 1;
     const bool replay = !strcmp(argv[1], "-replay");
     if (replay && argc < 3) return printf("-replay <dir>\n"), 1;

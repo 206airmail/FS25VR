@@ -148,6 +148,7 @@ bool WriteHeader(const std::wstring& dir, const Dump& d)
     FILE* f = _wfopen((dir + L"warp.txt").c_str(), L"wb");
     if (!f) return false;
     fprintf(f, "fs25vr-warpdump 1\nformat %d\nmaxWarp %.9g\n", (int)d.format, d.maxWarp);
+    if (d.worldScale > 0) fprintf(f, "worldScale %.9g\n", d.worldScale);
     for (const Pair& p : d.pairs) {
         fprintf(f, "pair %d frame %llu seq %llu displayTime %lld dtGame %.9g dtRaw %.9g\n", p.index, (unsigned long long)p.frame,
                 (unsigned long long)p.seq, (long long)p.displayTime, p.dtGame, p.dtRaw);
@@ -158,9 +159,12 @@ bool WriteHeader(const std::wstring& dir, const Dump& d)
                     y.pose[5], y.pose[6], y.tan[0], y.tan[1], y.tan[2], y.tan[3]);
         }
     }
-    for (const Frame& r : d.frames)
-        fprintf(f, "frame %d pair %d displayTime %lld debug %d warped %d %d f %.9g %.9g\n", r.number, r.pair,
+    for (const Frame& r : d.frames) {
+        fprintf(f, "frame %d pair %d displayTime %lld debug %d warped %d %d f %.9g %.9g", r.number, r.pair,
                 (long long)r.displayTime, r.debug ? 1 : 0, r.warped[0] ? 1 : 0, r.warped[1] ? 1 : 0, r.f[0], r.f[1]);
+        const bool drawn = r.warped[0] || r.warped[1];
+        fprintf(f, " method %s prev %d\n", !drawn ? "plain" : r.interp ? "interpolated" : "extrapolated", r.interp ? r.prev : -1);
+    }
     const bool ok = !ferror(f);
     return fclose(f) == 0 && ok;
 }
@@ -181,6 +185,8 @@ bool ReadHeader(const std::wstring& dir, Dump& d)
             d.format = (DXGI_FORMAT)i;
         } else if (!strncmp(line, "maxWarp ", 8)) {
             ok = sscanf(line, "maxWarp %f", &d.maxWarp) == 1;
+        } else if (!strncmp(line, "worldScale ", 11)) {
+            ok = sscanf(line, "worldScale %f", &d.worldScale) == 1;
         } else if (!strncmp(line, "pair ", 5)) {
             Pair p;
             unsigned long long frame = 0, seq = 0;
@@ -200,6 +206,9 @@ bool ReadHeader(const std::wstring& dir, Dump& d)
             Frame r;
             ok = sscanf(line, "frame %d pair %d displayTime %lld debug %d warped %d %d f %f %f", &r.number, &r.pair, &t, &a, &b,
                         &c, &r.f[0], &r.f[1]) == 8;
+            char method[16] = {};  // (older dumps end here: extrapolated or plain)
+            const char* tail = strstr(line, " method ");
+            if (ok && tail && sscanf(tail, " method %15s prev %d", method, &r.prev) == 2) r.interp = !strcmp(method, "interpolated");
             r.displayTime = t, r.debug = a != 0, r.warped[0] = b != 0, r.warped[1] = c != 0;
             d.frames.push_back(r);
         }

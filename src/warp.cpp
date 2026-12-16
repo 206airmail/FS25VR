@@ -928,7 +928,7 @@ constexpr int kSets = warp::kSets;
 constexpr UINT kTimerSlots = 8;
 constexpr UINT kCnt = 8;              // the warp's counters (uint; 5 in use)
 constexpr UINT kCntBytes = 4 * kCnt;
-constexpr size_t kMaxRetired = 24;
+constexpr size_t kMaxRetired = 36;
 // largest displacement (uv): per game frame in the field (an absurd vector is cut down, not
 // extrapolated), in all in the warp (a held pair is never pulled a large part of the view across)
 constexpr float kMaxField = 0.08f;
@@ -1254,10 +1254,10 @@ bool EnsureField(int set, int eye, uint32_t w, uint32_t h)
         ID3D12Resource* t = MakeTexture(w, h, kSplatFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         ID3D12Resource* m = t && g_wantInterp ? MakeTexture(w, h, kSplatFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) : nullptr;
         ID3D12Resource* fw = m ? MakeTexture(w, h, kFieldFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) : nullptr;
-        if (!t || (g_wantInterp && !fw)) {
-            if (t) t->Release();
-            if (m) m->Release();
-            return false;
+        if (!t) return false;
+        if (g_wantInterp && !fw) {  // (InterpReady is false from here on: the bridge extrapolates)
+            if (m) m->Release(), m = nullptr;
+            g_wantInterp = false;
         }
         if (sp) g_retired.push_back(sp);
         if (mk) g_retired.push_back(mk);
@@ -1550,11 +1550,16 @@ bool RecordWarp(ID3D12GraphicsCommandList* cl, int set, int eye, ID3D12Resource*
 
 void WantInterp(bool on) { g_wantInterp = on; }
 
-bool CanInterp(int prev, int cur, int eye, DXGI_FORMAT srcFormat)
+bool InterpReady()
 {
-    if (!CanWarp(prev, eye, srcFormat) || !CanWarp(cur, eye, srcFormat) || prev == cur || !g_mark[eye] || !g_interpPso) return false;
     for (ID3D12PipelineState* p : g_interpCs)
         if (!p) return false;
+    return !g_failed && g_wantInterp && g_interpPso;
+}
+
+bool CanInterp(int prev, int cur, int eye, DXGI_FORMAT srcFormat)
+{
+    if (!CanWarp(prev, eye, srcFormat) || !CanWarp(cur, eye, srcFormat) || prev == cur || !g_mark[eye] || !g_flow[eye] || !InterpReady()) return false;
     const Field &a = g_field[prev][eye], &b = g_field[cur][eye];
     return a.useW == b.useW && a.useH == b.useH;
 }

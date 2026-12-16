@@ -65,7 +65,7 @@ Phase                   g_phase = kIdle;
 Job*                    g_job = nullptr;   // while armed / done (the worker owns it)
 int                     g_taken = 0;       // frames recorded (submitted or in the open list)
 bool                    g_hudTaken = false;
-bool                    g_pairOpen = false;   // the open list holds a warp pair
+int                     g_pairOpen = 0;       // warp pairs the open list holds (an interpolated frame: up to two)
 bool                    g_frameOpen = false;  // the open list holds a frame (not only the HUD)
 std::vector<int>        g_open;            // slots recorded into the list not yet submitted
 std::deque<int>         g_ready;           // submitted slots, for the worker
@@ -131,19 +131,21 @@ void CopyInto(ID3D12GraphicsCommandList* cl, ID3D12Resource* img, const Slot& s,
 
 // The headset frame's game pair for the warp dump: its index in the dump, copied now if it is new
 // (-1: not taken). Under g_m.
-int RecordPair(ID3D12GraphicsCommandList* cl, Job& j, const WarpFrame& w)
+int RecordPair(ID3D12GraphicsCommandList* cl, Job& j, const warpdump::Pair& pair, ID3D12Resource* const src[2],
+               ID3D12Resource* const field[2])
 {
+    if (!pair.seq) return -1;  // (no motion field: nothing to replay)
     std::vector<warpdump::Pair>& pairs = j.dump.pairs;
     for (const warpdump::Pair& p : pairs)
-        if (p.seq == w.pair.seq) return p.index;
+        if (p.seq == pair.seq) return p.index;
     const int n = (int)pairs.size();
     if (n >= j.maxPairs) return -1;
     Slot* s = &j.slots[j.warpSlot + 4 * n];
     for (int e = 0; e < 2; e++) {
-        const warpdump::Eye& y = w.pair.eye[e];
+        const warpdump::Eye& y = pair.eye[e];
         const Slot& f = s[2 + e];
-        if (!w.src[e] || !w.field[e] || !Fits(s[e], w.src[e]->GetDesc()) || !f.buf || !y.useW || !y.useH ||
-            y.useW > f.desc.Width || y.useH > f.desc.Height || w.field[e]->GetDesc().Format != f.desc.Format) {
+        if (!src[e] || !field[e] || !Fits(s[e], src[e]->GetDesc()) || !f.buf || !y.useW || !y.useH ||
+            y.useW > f.desc.Width || y.useH > f.desc.Height || field[e]->GetDesc().Format != f.desc.Format) {
             if (!j.pairUnfit)
                 Log("screenshot: warp dump: a game pair of other sizes than at the key press is left out (field %ux%u, then up to %llux%u)",
                     y.useW, y.useH, (unsigned long long)f.desc.Width, f.desc.Height);
@@ -151,19 +153,19 @@ int RecordPair(ID3D12GraphicsCommandList* cl, Job& j, const WarpFrame& w)
             return -1;
         }
     }
-    warpdump::Pair p = w.pair;
+    warpdump::Pair p = pair;
     p.index = n;
     for (int e = 0; e < 2; e++) {
         p.eye[e].w = (uint32_t)s[e].desc.Width, p.eye[e].h = s[e].desc.Height;
         s[e].name = warpdump::SrcName(n, e);
-        CopyInto(cl, w.src[e], s[e]);
+        CopyInto(cl, src[e], s[e]);
         s[2 + e].name = warpdump::FieldName(n, e);
         s[2 + e].useW = p.eye[e].useW, s[2 + e].useH = p.eye[e].useH;
-        CopyInto(cl, w.field[e], s[2 + e], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        CopyInto(cl, field[e], s[2 + e], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
     for (int i = 0; i < 4; i++) g_open.push_back(j.warpSlot + 4 * n + i);
     pairs.push_back(p);
-    g_pairOpen = true;
+    g_pairOpen++;
     return n;
 }
 
@@ -286,8 +288,10 @@ void Worker(Job* j)
     warpdump::Dump& d = j->dump;
     if (!d.pairs.empty()) {
         auto lost = [&](int pair) { return pair < 0 || j->pairSaved[pair] != 4; };
-        for (warpdump::Frame& f : d.frames)
+        for (warpdump::Frame& f : d.frames) {
             if (lost(f.pair)) f.pair = -1;
+            if (lost(f.prev)) f.prev = -1;
+        }
         d.pairs.erase(std::remove_if(d.pairs.begin(), d.pairs.end(), [&](const warpdump::Pair& p) { return lost(p.index); }),
                       d.pairs.end());
         if (!d.pairs.empty() && warpdump::WriteHeader(j->dir, d))
@@ -314,7 +318,7 @@ void Worker(Job* j)
         g_job = nullptr;
         g_taken = 0;
         g_hudTaken = false;
-        g_frameOpen = g_pairOpen = false;
+        g_frameOpen = false, g_pairOpen = 0;
         g_ready.clear();
         g_phase = kIdle;
         g_recording = false;
@@ -397,6 +401,7 @@ bool Start(ID3D12Device* device, bool stereo, const Target eyes[2], const Target
         j->warpSlot = (int)j->slots.size();
         j->dump.format = warp->format;
         j->dump.maxWarp = warp->maxWarp;
+        j->dump.worldScale = warp->worldScale;
         for (int p = 0; p < j->maxPairs; p++)
             for (int i = 0; i < 4; i++) {
                 Slot s;
@@ -473,16 +478,20 @@ void Record(ID3D12GraphicsCommandList* cl, ID3D12Resource* const img[4], const b
     }
     // (a pair is copied with the first headset frame of the burst, or after it, that comes from it)
     if (warp && j.maxPairs && (frame || !burst)) {
-        const int pair = RecordPair(cl, j, *warp);
+        // (an interpolated frame's older pair first: the pairs stay in order)
+        const int prev = frame && warp->interp ? RecordPair(cl, j, warp->prev, warp->prevSrc, warp->prevField) : -1;
+        const int pair = RecordPair(cl, j, warp->pair, warp->src, warp->field);
         if (frame) {
             warpdump::Frame f;
             f.number = k + 1;
             f.pair = pair;
             f.displayTime = warp->displayTime;
             f.debug = warp->debug;
-            for (int e = 0; e < 2; e++) f.warped[e] = warped[e], f.f[e] = warped[e] ? warp->f[e] : 0;
+            for (int e = 0; e < 2; e++) f.warped[e] = warped[e], f.f[e] = warped[e] || warp->interp ? warp->f[e] : 0;
+            f.interp = warp->interp;
+            f.prev = prev;
             j.dump.frames.push_back(f);
-            j.pairSeen = true;
+            if (warp->pair.seq) j.pairSeen = true;
         }
     }
     if (frame) {
@@ -515,7 +524,7 @@ void Submitted(ID3D12Fence* fence, uint64_t value)
                 g_hudTaken = false;  // not submitted: taken again with a later frame
             }
         }
-        if (!fence && g_pairOpen) j.dump.pairs.pop_back();
+        for (int i = fence ? 0 : g_pairOpen; i > 0; i--) j.dump.pairs.pop_back();
         if (!fence && g_frameOpen) {
             if (!j.dump.frames.empty() && j.dump.frames.back().number == g_taken) j.dump.frames.pop_back();
             g_taken--;
@@ -531,7 +540,7 @@ void Submitted(ID3D12Fence* fence, uint64_t value)
         }
     }
     g_open.clear();
-    g_frameOpen = g_pairOpen = false;
+    g_frameOpen = false, g_pairOpen = 0;
     g_hasOpen = false;
     g_cv.notify_one();
 }

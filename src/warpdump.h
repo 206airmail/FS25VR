@@ -37,11 +37,15 @@ struct Frame {
     bool    debug = false;    // spacewarpDebug=1: the field as colour
     bool    warped[2] = {};   // else the plain copy of the source
     float   f[2] = {};        // extrapolation in game frames (0: plain)
+    // spacewarpInterp=1: f of the way from pair 'prev' to 'pair' (f = 1, prev -1: the plain copy of 'pair')
+    bool    interp = false;
+    int     prev = -1;
 };
 
 struct Dump {
     DXGI_FORMAT        format = DXGI_FORMAT_UNKNOWN;  // the source's and the warp target's
     float              maxWarp = 0;                   // the warp's limit (warp.cpp kMaxWarp)
+    float              worldScale = 0;                // game units per metre (0: not in the file)
     std::vector<Pair>  pairs;
     std::vector<Frame> frames;
 };
