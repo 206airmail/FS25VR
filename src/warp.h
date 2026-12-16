@@ -67,6 +67,15 @@ bool CanWarp(int set, int eye, DXGI_FORMAT srcFormat);
 bool RecordWarp(ID3D12GraphicsCommandList* cl, int set, int eye, ID3D12Resource* src, DXGI_FORMAT srcFormat,
                 D3D12_CPU_DESCRIPTOR_HANDLE rtv, uint32_t w, uint32_t h, float f, bool debugView);
 
+// Compositor thread: the same between two successive game frames: set 'prev' holds frame n-1, 'cur'
+// frame n (whose field's views (FieldInputs rel, tanPrev) name n-1's). The result is seen from n's eye
+// pose, f (0..1) of the way from n-1 to n; f = 1 is n's image, f = 0 n-1's (from its own pose) exactly.
+// Not used in the game yet (docs/spacewarp.md, "Interpolation"): only after WantInterp(true) before Init.
+void WantInterp(bool on);
+bool CanInterp(int prev, int cur, int eye, DXGI_FORMAT srcFormat);
+bool RecordInterp(ID3D12GraphicsCommandList* cl, int prev, int cur, int eye, ID3D12Resource* srcPrev, ID3D12Resource* srcCur,
+                  DXGI_FORMAT srcFormat, D3D12_CPU_DESCRIPTOR_HANDLE rtv, uint32_t w, uint32_t h, float f, bool debugView);
+
 // For the warp dump (shot.h): the field of 'set' as RecordWarp reads it. tex rests in PIXEL |
 // NON_PIXEL_SHADER_RESOURCE (R16G16B16A16_FLOAT, w x h, the pass wrote useW x useH of it); maxWarp:
 // the warp's largest displacement (uv). False: no field.

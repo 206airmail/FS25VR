@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
@@ -484,17 +485,450 @@ float4 warp(V i) : SV_Target
 }
 )";
 
+// ---- interpolation between two game frames (RecordInterp): n-1 (t3 its image, t4 its field) and n
+// (t0, t1), seen from n's eye view, f of the way from n-1 to n. Positions are field texels.
+const char* kInterpShader = R"(
+Texture2D<float4> t3 : register(t3);       // the eye image of n-1
+Texture2D<float4> t4 : register(t4);       // the field of n-1 (its motion n-2 -> n-1)
+Texture2D<float4> t5 : register(t5);       // the motion n-1 -> n of n-1's texels (iflow)
+RWTexture2D<uint> markRW : register(u3);   // per texel of n-1: n's texel that shows the same (as the splat)
+RWTexture2D<float4> flowRW : register(u4); // t5 while it is written: xy that; z, w: how far n's / n-1's texel here
+                                           // keeps its shading in place (0..1, see Shading)
+
+static const float kAlike = 0.06;  // 1/distance of one surface in the two frames, relative
+
+// A field texel: motion per game frame (texels), 1/distance, flag (rim speed, 0.5 edge, 0).
+float4 Cur(int2 t)
+{
+    const float4 v = t1.Load(int3(clamp(t, 0, int2(ext) - 1), 0));
+    return all(isfinite(v)) ? float4(v.xy * ext, v.zw) : 0;
+}
+// The same of n-1: its motion to n (as iflow found it; texels), 1/distance in n-1's view, flag.
+float4 Prev(int2 t)
+{
+    const int2 c = clamp(t, 0, int2(ext) - 1);
+    return float4(t5.Load(int3(c, 0)).xy, t4.Load(int3(c, 0)).zw);
+}
+// As the field has it: the motion of the game frame before.
+float4 PrevRaw(int2 t)
+{
+    const float4 v = t4.Load(int3(clamp(t, 0, int2(ext) - 1), 0));
+    return all(isfinite(v)) ? float4(v.xy * ext, v.zw) : 0;
+}
+// Where a point that stands still relative to the head, at p in n's view, is in n-1's image.
+float2 ToPrev(float2 p, float iz)
+{
+    bool ok;
+    const float2 h = HeadFlow((p + 0.5) / ext, iz, ok);
+    return ok ? p + h * ext : p;
+}
+// The other way: from n-1's image to n's view; iz becomes the 1/distance there.
+float2 FromPrev(float2 p, inout float iz)
+{
+    const float2 uv = (p + 0.5) / ext;
+    const float z = 1.0 / max(iz, 1e-6);
+    const float3 q = float3(lerp(tanPrev.x, tanPrev.y, uv.x) * z, lerp(tanPrev.w, tanPrev.z, uv.y) * z, -z)
+                     - float3(rel0.w, rel1.w, rel2.w);
+    const float3 c = rel0.xyz * q.x + rel1.xyz * q.y + rel2.xyz * q.z;  // (a rotation: its transpose)
+    if (c.z > -1e-4) return p;
+    iz = -1 / c.z;
+    const float2 t = c.xy * iz;
+    return float2((t.x - tanCur.x) / (tanCur.y - tanCur.x), (tanCur.w - t.y) / (tanCur.w - tanCur.z)) * ext - 0.5;
+}
+uint Near(float iz) { return 1 + uint(clamp((log2(max(iz, 1e-6)) + 10) / 16, 0, 1) * 8190); }
+static const int kNearAlike = 43;  // kAlike in steps of Near
+
+// The splat: 13 bits nearness (0: nothing landed) | 1: the source texel is n's, 0: n-1's | its offset.
+uint PackI(uint near, bool cur, int2 off) { return near << 19 | (cur ? 1u << 18 : 0) | uint(off.x + 256) << 9 | uint(off.y + 256); }
+bool IsCur(uint s) { return (s >> 18 & 1) != 0; }
+
+// A splatted texel: where it is at f (xy) and its 1/distance in n's view; v: its field texel.
+float3 Land(int2 s, bool cur, out float4 v)
+{
+    if (cur) {
+        v = Cur(s);
+        return float3(s - (1 - f) * v.xy, v.z);
+    }
+    v = Prev(s);
+    float iz = v.z;
+    const float2 p = FromPrev(s, iz);
+    return float3(p + f * v.xy, iz);
+}
+
+void Put(float2 l, int2 s, uint near, bool cur)
+{
+    const int2 n = int2(ext), b = floor(l);
+    const float2 w = l - b;
+    const int2 lo = int2(w > 0.9), hi = int2(w >= 0.1);
+    [loop] for (int y = lo.y; y <= hi.y; y++)
+        [loop] for (int x = lo.x; x <= hi.x; x++) {
+            const int2 t = b + int2(x, y), off = s - t;
+            if (all(t >= 0) && all(t < n) && Fits(off)) InterlockedMax(splatRW[t], PackI(near, cur, off));
+        }
+}
+
+[numthreads(8, 8, 1)]
+void iclear(uint3 id : SV_DispatchThreadID)
+{
+    splatRW[id.xy] = 0;
+    markRW[id.xy] = 0;
+}
+
+// n's texels go back along their motion, and mark what they show in n-1.
+[numthreads(8, 8, 1)]
+void isplat(uint3 id : SV_DispatchThreadID)
+{
+    const int2 s = id.xy, n = int2(ext);
+    if (any(s >= n)) return;
+    const float4 a = Cur(s);
+    const uint near = Near(a.z);
+    Put(s - (1 - f) * a.xy, s, near, true);
+    const float2 q = ToPrev(s, a.z) - a.xy;
+    const int2 b = floor(q);
+    const float2 w = q - b;
+    const int2 lo = int2(w > 0.9), hi = int2(w >= 0.1);
+    [loop] for (int y = lo.y; y <= hi.y; y++)
+        [loop] for (int x = lo.x; x <= hi.x; x++) {
+            const int2 t = b + int2(x, y);
+            if (all(t >= 0) && all(t < n) && Fits(s - t)) InterlockedMax(markRW[t], PackI(near, true, s - t));
+        }
+}
+
+// How the motion of n-1's texel c changes from the frame before to n, from n's texel that landed there;
+// only if c moved like v at 1/distance iz (the same surface).
+bool Change(int2 c, float iz, float2 v, out float2 d)
+{
+    d = 0;
+    if (any(c < 0) || any(c >= int2(ext))) return false;
+    const uint m = markRW[c];
+    const float4 r = PrevRaw(c);
+    float zn = r.z;
+    FromPrev(c, zn);
+    if (!m || abs(int(m >> 19) - int(Near(zn))) > kNearAlike || abs(r.z - iz) > kAlike * iz) return false;
+    const float2 e = r.xy - v;
+    if (dot(e, e) > max(4, 0.1 * dot(v, v))) return false;
+    d = Cur(c + Off(m)).xy - r.xy;
+    return true;
+}
+
+float3 ImageP(float2 p) { return t3.SampleLevel(lin, saturate((p + 0.5) / ext), 0).rgb; }
+
+// Whether the two images agree along the motion of n's texel c (e.x: the difference) or rather in place
+// (e.y): a turning tube's highlight stays where it is. False: n-1 does not show it at both places.
+bool Shading(int2 c, float iz, float2 v, inout float2 e)
+{
+    if (any(c < 0) || any(c >= int2(ext))) return false;
+    const float4 a = Cur(c);
+    const float2 d = a.xy - v;
+    if (a.w != 0 || abs(a.z - iz) > kAlike * iz || dot(d, d) > max(4, 0.1 * dot(v, v))) return false;
+    const float2 h = ToPrev(c, a.z), q = h - a.xy;
+    if (any(min(h, q) < 0) || any(max(h, q) > ext - 1)) return false;
+    const float4 m = PrevRaw(int2(round(q))), s = PrevRaw(int2(round(h)));
+    if (m.w != 0 || s.w != 0 || abs(m.z - a.z) > kAlike * a.z || abs(s.z - a.z) > kAlike * a.z) return false;
+    const float3 i = Image(c), x = abs(i - ImageP(q)), y = abs(i - ImageP(h));
+    e += float2(x.r + x.g + x.b, y.r + y.g + y.b);
+    return true;
+}
+// The same over the surface (1/distance iz, motion v) around s, in n's texels or through n-1's marks.
+float Hold(int2 s, float iz, float2 v, bool cur)
+{
+    if (dot(v, v) < 1) return 0;
+    float2 e = 0;
+    int got = 0;
+    [loop] for (int i = 0; i < 10 && got < 12; i++)
+        [loop] for (int k = 0; k < 8; k++) {
+            int2 c = s + kDir[k] * kStep[i];
+            if (!cur) {
+                if (any(c < 0) || any(c >= int2(ext))) continue;
+                const uint m = markRW[c];
+                if (!m) continue;
+                c += Off(m);
+            }
+            if (Shading(c, iz, v, e)) got++;
+        }
+    // (in place only if that is clearly better, and the motion clearly wrong)
+    return got >= 4 ? smoothstep(0.3, 0.6, (e.x - e.y) / max(e.x, 1e-4)) * smoothstep(0.02, 0.05, e.x / got) : 0;
+}
+
+// The motion n-1 -> n of n-1's texels: that of the frame before, corrected by what n says about the
+// same surface around (n's texels are sparse where it got smaller); hidden in n, from further out.
+[numthreads(8, 8, 1)]
+void iflow(uint3 id : SV_DispatchThreadID)
+{
+    const int2 s = id.xy;
+    if (any(s >= int2(ext))) return;
+    const float4 a = PrevRaw(s);
+    float2 d, sum = 0;
+    float w = 0;
+    [loop] for (int k = 0; k < 25; k++) {
+        const int2 o = int2(k % 5, k / 5) - 2;
+        if (!Change(s + o, a.z, a.xy, d)) continue;
+        const float wt = exp2(-dot(o, o));
+        sum += wt * d;
+        w += wt;
+    }
+    if (w <= 0) {
+        [loop] for (int j = 0; j < 8; j++)
+            [loop] for (int i = 2; i < 12; i++)
+                if (Change(s + kDir[j] * kStep[i], a.z, a.xy, d)) {
+                    const float wt = 1.0 / (kStep[i] * kStep[i]);
+                    sum += wt * d;
+                    w += wt;
+                    break;
+                }
+    }
+    const float2 v = a.xy + (w > 0 ? sum / w : 0);
+    const float4 b = Cur(s);
+    flowRW[s] = float4(v, Hold(s, b.z, b.xy, true), Hold(s, a.z, v, false));
+}
+
+// n-1's texels go on to n: they cover what n does not show, or shows smaller.
+[numthreads(8, 8, 1)]
+void isplatp(uint3 id : SV_DispatchThreadID)
+{
+    const int2 s = id.xy;
+    if (any(s >= int2(ext))) return;
+    float4 v;
+    const float3 l = Land(s, false, v);
+    if (v.w >= 0.75) return;  // (mixed with what is in front of it)
+    Put(l.xy, s, Near(l.z), false);
+}
+
+// What neither frame shows: from the closest texel around that is the background (in its own frame
+// something nearer is where the hole would come from), else the closest. Nearness 0 marks a fill.
+[numthreads(8, 8, 1)]
+void ifill(uint3 id : SV_DispatchThreadID)
+{
+    const int2 t = id.xy, n = int2(ext);
+    if (any(t >= n) || splatRW[t] >> 19) return;
+    float best = 1e9;
+    uint src = 0;
+    [loop] for (int k = 0; k < 8; k++) {
+        [loop] for (int i = 0; i < 14; i++) {
+            const int2 c = t + kDir[k] * kStep[i];
+            if (any(c < 0) || any(c >= n)) break;
+            const uint v = splatRW[c];
+            if (!(v >> 19)) continue;
+            const int2 s = c + Off(v);
+            const bool cur = IsCur(v);
+            float4 a;
+            const float3 l = Land(s, cur, a);
+            if (a.w >= 0.75) continue;  // (a mixed colour: the next one out)
+            const int2 o = int2(round(s + (t - l.xy)));
+            const float oz = cur ? Cur(o).z : Prev(o).z;
+            float score = kStep[i] * kLen[k];
+            if (oz > a.z * 1.03) score *= a.z < oz * 0.7 ? 1.5 : 1;
+            else score += 1000;
+            if (score < best && Fits(s - t)) { best = score; src = PackI(0, cur, s - t); }
+            break;
+        }
+    }
+    splatRW[t] = src;
+}
+
+float3 Pic(bool cur, float2 p) { return cur ? Image(p) : ImageP(p); }
+
+bool Alike(float4 a, float4 b)
+{
+    const float2 d = a.xy - b.xy;
+    const float q = dot(d, d);
+    return q < 0.75 * 0.75 || (q < 2 * 2 && abs(a.z - b.z) <= 0.03 * a.z);
+}
+// One surface in the two frames: its motion may turn and change by a part of itself.
+bool AlikeP(float4 a, float4 b)
+{
+    const float2 d = a.xy - b.xy;
+    return abs(a.z - b.z) <= kAlike * a.z && dot(d, d) <= max(4, 0.1 * dot(a.xy, a.xy));
+}
+
+// Coverage of point p of a frame by a's surface (bilinear), its motion there, the gradient of the
+// coverage, and how much of the rest is nearer than it or mixed with something nearer (dirt).
+struct Cov { float c, dirt; float2 v, g; };
+Cov CoverI(bool cur, float2 p, float4 a, uniform bool other)
+{
+    const float2 b = floor(p), w = p - b;
+    float m[4];
+    Cov r;
+    r.c = r.dirt = 0;
+    r.v = 0;
+    [unroll] for (int k = 0; k < 4; k++) {
+        const int2 o = int2(k & 1, k >> 1);
+        const float4 s = cur ? Cur(int2(b) + o) : Prev(int2(b) + o);
+        const float wt = ((k & 1) ? w.x : 1 - w.x) * ((k >> 1) ? w.y : 1 - w.y);
+        m[k] = other ? AlikeP(a, s) : Alike(a, s);
+        r.c += m[k] * wt;
+        r.v += m[k] * wt * s.xy;
+        if (m[k] ? s.w >= 0.75 : s.z > a.z) r.dirt += wt;
+    }
+    r.v = r.c > 1e-4 ? r.v / r.c : a.xy;
+    r.g = float2((1 - w.y) * (m[1] - m[0]) + w.y * (m[3] - m[2]), (1 - w.x) * (m[2] - m[0]) + w.x * (m[3] - m[1]));
+    return r;
+}
+
+// The surface's share of the image's pixel at p (w) and its colour times that share: at an edge from
+// the colour between the surface's (inside) and what is beside it in that frame (see 'warp').
+float4 Edge(bool cur, float2 p, float c, float2 g)
+{
+    const float3 cs = Pic(cur, p);
+    float alpha = smoothstep(0.02, 0.3, c);
+    float3 pre = alpha * cs;
+    const float gl = length(g);
+    [branch] if (c < 0.98 && gl > 0.05) {
+        const float2 nn = g / gl;
+        const float3 fc = Pic(cur, p + nn), bc = Pic(cur, p - 1.5 * nn), fb = fc - bc;
+        const float q = dot(fb, fb);
+        if (q > 0.01) {
+            alpha = max(saturate(dot(cs - bc, fb) / q), smoothstep(0.7, 1, c));
+            pre = max(cs - (1 - alpha) * bc, 0);
+        }
+    }
+    return float4(pre, alpha);
+}
+
+// The same surface's colour at x itself, where it keeps its shading in place: from the frames that show
+// it there. r: colour times share, share (which stay the moving surface's).
+float4 InPlace(float4 r, float2 x, float4 a, float hold)
+{
+    [branch] if (hold > 0.01 && r.w > 0.02) {
+        const float2 h = ToPrev(x, a.z);
+        const Cov c = CoverI(true, x, a, true), o = CoverI(false, h, a, true);
+        const float w1 = f * saturate(1 - 4 * (1 - c.c + c.dirt)), w0 = (1 - f) * saturate(1 - 4 * (1 - o.c + o.dirt));
+        if (w0 + w1 > 0.01) r.rgb = lerp(r.rgb, r.w * (w1 * Image(x) + w0 * ImageP(h)) / (w0 + w1), hold);
+    }
+    return r;
+}
+
+// The surface of splat texel g (at t) at pixel x: colour times share, share.
+float4 Layer(float2 x, int2 t, uint g, out float4 a)
+{
+    const int2 s = t + Off(g);
+    const bool cur = IsCur(g);
+    const float3 l = Land(s, cur, a);
+    [branch] if (!cur) {
+        const float4 ap = a;
+        a.z = l.z;
+        float2 q = s + (x - l.xy);
+        Cov k = CoverI(false, q, ap, false);
+        if (k.c <= 0.02) return 0;
+        q += f * (ap.xy - k.v);
+        k = CoverI(false, q, ap, false);
+        if (k.c <= 0.02) return 0;
+        const float2 qn = x + (1 - f) * k.v;
+        const Cov m = CoverI(true, qn, float4(k.v, a.zw), true);
+        float u0 = (1 - f) * saturate(1 - 4 * k.dirt);
+        const float u1 = m.c <= 0.02 || any(qn < 0) || any(qn > ext - 1) ? 0 : f * saturate(1 - 4 * m.dirt);
+        if (u0 + u1 <= 0.01) u0 = 1;
+        float4 e = 0;
+        [branch] if (u0 > 0) e += u0 * Edge(false, q, k.c, k.g);
+        [branch] if (u1 > 0) e += u1 * Edge(true, qn, m.c, m.g);
+        return InPlace(e / (u0 + u1), x, float4(k.v, a.zw), t5.Load(int3(s, 0)).w);
+    }
+    float2 p = x + (1 - f) * a.xy;
+    Cov c = CoverI(true, p, a, false);
+    if (c.c <= 0.02) return 0;
+    p = x + (1 - f) * c.v;
+    c = CoverI(true, p, a, false);
+    if (c.c <= 0.02) return 0;
+    const float2 pp = ToPrev(p, a.z) - c.v;
+    const Cov o = CoverI(false, pp, float4(c.v, a.zw), true);
+    // a frame counts by how close it is in time, and not where something nearer covers the surface or
+    // is mixed into it (the other frame shows it clean, usually)
+    float w1 = f * saturate(1 - 4 * c.dirt);
+    float w0 = (1 - f) * saturate(1 - 4 * o.dirt);
+    const bool seen = o.c > 0.02 || dot(c.g, c.g) > 0.0025;
+    if (!seen || any(pp < 0) || any(pp > ext - 1)) w0 = 0;
+    if (w0 + w1 <= 0.01) w1 = 1;
+    float4 r = 0;
+    [branch] if (w1 > 0) r += w1 * Edge(true, p, c.c, c.g);
+    [branch] if (w0 > 0) r += w0 * Edge(false, pp, o.c, o.g);
+    return InPlace(r / (w0 + w1), x, float4(c.v, a.zw), t5.Load(int3(s, 0)).z);
+}
+
+float4 iwarp(V i) : SV_Target
+{
+    const float2 uv = i.pos.xy / size;
+    const float2 x = uv * ext - 0.5;
+    if (f >= 1) return float4(t0.SampleLevel(lin, uv, 0).rgb, 1);
+    if (f <= 0) return float4(t3.SampleLevel(lin, uv, 0).rgb, 1);
+    const int2 n = int2(ext), b = floor(x);
+    int2 t[4];
+    uint g[4];
+    [unroll] for (int k = 0; k < 4; k++) {
+        t[k] = clamp(b + int2(k & 1, k >> 1), 0, n - 1);
+        g[k] = t2.Load(int3(t[k], 0));
+    }
+    float3 col = 0;
+    float left = 1;
+    float4 last = 0, a = 0;
+    bool lastCur = false;
+    int layers = 0;
+    float2 disp = 0;
+    bool hole = false, own = false;
+    [loop] for (int it = 0; it < 4 && left > 0.02; it++) {
+        uint m = 0;
+        int mk = 0;
+        [unroll] for (int j = 0; j < 4; j++)
+            if (g[j] >> 19 && g[j] >> 18 > m) { m = g[j] >> 18; mk = j; }
+        if (!m) break;
+        const uint v = g[mk];
+        g[mk] = 0;
+        const float4 r = Layer(x, t[mk], v, a);
+        if (r.w <= 0.02 || (layers > 0 && (lastCur == IsCur(v) ? Alike(last, a) : AlikeP(last, a)))) continue;
+        col += left * r.rgb;
+        left *= 1 - r.w;
+        if (layers == 0) disp = a.xy;
+        last = a;
+        lastCur = IsCur(v);
+        layers++;
+    }
+    if (left > 0.02) {
+        // the background: a surface or a hole's fill in the 4x4 around, not the one just drawn
+        float bd = 1e9;
+        int2 bs = 0;
+        bool cur = true, found = false;
+        [loop] for (int r = 0; r < 16; r++) {
+            const int2 tt = clamp(b + int2(r & 3, r >> 2) - 1, 0, n - 1);
+            const uint v = t2.Load(int3(tt, 0));
+            if (!v) continue;
+            float4 c;
+            const float3 l = Land(tt + Off(v), IsCur(v), c);
+            if (v >> 19 && layers > 0 && (l.z > last.z || Alike(last, float4(c.xy, l.z, 0)))) continue;
+            const float2 e = x - tt;
+            const float dist = dot(e, e) + (c.w >= 0.75 ? 4 : 0);
+            if (dist < bd) { bd = dist; bs = tt + Off(v); cur = IsCur(v); found = true; hole = !(v >> 19); }
+        }
+        if (found) col += left * Pic(cur, bs);
+        else if (left < 0.9) col /= 1 - left;
+        else { col = Image(x); own = true; }
+    }
+    if (all((uint2(i.pos.xy) & 15) == 0)) {
+        cnt.InterlockedAdd(0, 1);
+        if (dot(disp, disp) >= 1) cnt.InterlockedAdd(4, 1);
+        if (hole) cnt.InterlockedAdd(8, 1);
+        if (layers > 1 || (layers == 1 && left > 0.02)) cnt.InterlockedAdd(12, 1);
+        if (own) cnt.InterlockedAdd(16, 1);
+    }
+    if (debugView != 0) {
+        // red: n-1's texels, green: n's, blue: filled
+        const uint v = t2.Load(int3(clamp(int2(round(x)), 0, n - 1), 0));
+        const float lum = 0.5 * dot(col, float3(0.3, 0.6, 0.1));
+        return float4(lum + (v >> 19 && !IsCur(v) ? 0.5 : 0), lum, lum + (v >> 19 ? 0 : 0.5), 1);
+    }
+    return float4(col, 1);
+}
+)";
+
 using PFN_D3DCompile = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR,
                                         LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
 
 constexpr UINT kConsts = 60;      // the cbuffer, in DWORDs (root constants: 64 DWORDs at most with the table and the UAV)
-constexpr UINT kTable = 4;        // descriptors per pass: t0, t1, t2, u2
-constexpr UINT kSrvSlots = 128;   // per heap (a few lists in flight use at most ~48)
+constexpr UINT kTable = 16;       // descriptors per pass: t0..t5, u2..u4, the rest unused
+constexpr UINT kSrvSlots = 512;   // per heap (a few lists in flight use at most ~192)
 constexpr int kSets = warp::kSets;
 constexpr UINT kTimerSlots = 8;
 constexpr UINT kCnt = 8;              // the warp's counters (uint; 5 in use)
 constexpr UINT kCntBytes = 4 * kCnt;
-constexpr size_t kMaxRetired = 18;
+constexpr size_t kMaxRetired = 24;
 // largest displacement (uv): per game frame in the field (an absurd vector is cut down, not
 // extrapolated), in all in the warp (a held pair is never pulled a large part of the view across)
 constexpr float kMaxField = 0.08f;
@@ -526,6 +960,7 @@ struct Field {
     ID3D12Resource* tex = nullptr;  // rests in kRead; the motion vector texture's size
     uint32_t w = 0, h = 0;          // its size
     uint32_t useW = 0, useH = 0;    // the part the newest field pass wrote (the extent's size)
+    float    view[20] = {};         // FieldInputs tanCur, tanPrev, rel: the eye views of its frame and the one before
 };
 
 ID3D12Device*         g_dev = nullptr;
@@ -537,6 +972,10 @@ ID3D12PipelineState*  g_clearPso = nullptr;  // the splat's compute passes
 ID3D12PipelineState*  g_splatPso = nullptr;
 ID3D12PipelineState*  g_rimsPso = nullptr;
 ID3D12PipelineState*  g_fillPso = nullptr;
+enum { kIClear, kISplat, kIFlow, kISplatPrev, kIFill, kICompute };
+ID3D12PipelineState*  g_interpCs[kICompute] = {};  // the interpolation's compute passes, in order
+ID3D12PipelineState*  g_interpPso = nullptr;
+bool                  g_wantInterp = false;    // WantInterp: its passes and mark textures are made
 DXGI_FORMAT           g_warpFormat = DXGI_FORMAT_UNKNOWN;
 ID3D12DescriptorHeap* g_srv[2] = {};  // per queue (each thread's own ring)
 UINT                  g_srvNext[2] = {};
@@ -547,6 +986,8 @@ Field                 g_field[kSets][2];
 // per eye, the size of the field: only used within one warp's list (written, then read; the
 // compositor's lists run one after another), so one for all staging sets; rests in kRead
 ID3D12Resource*       g_splat[2] = {};
+ID3D12Resource*       g_flow[2] = {};    // the interpolation's: the motion n-1 -> n of n-1's texels (kFieldFormat)
+ID3D12Resource*       g_mark[2] = {};    // the interpolation's: what n shows of n-1 (as g_splat)
 ID3D12Resource*       g_cnt = nullptr;  // the warp's counters (UAV, u1); rests in COMMON
 std::vector<ID3D12Resource*> g_retired;  // replaced field and splat textures (freed at Shutdown, the GPU idle)
 Timer                 g_timer[2];
@@ -559,11 +1000,11 @@ bool Once(int k)
     return true;
 }
 
-ID3DBlob* Compile(PFN_D3DCompile compile, const char* entry, const char* target)
+ID3DBlob* Compile(PFN_D3DCompile compile, const char* entry, const char* target, const std::string& src = kShader)
 {
     ID3DBlob* code = nullptr;
     ID3DBlob* err = nullptr;
-    HRESULT hr = compile(kShader, strlen(kShader), "fs25vr_warp", nullptr, nullptr, entry, target,
+    HRESULT hr = compile(src.data(), src.size(), "fs25vr_warp", nullptr, nullptr, entry, target,
                          D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
     if (FAILED(hr)) {
         Log("spacewarp: shader %s failed: %s", entry, err ? (const char*)err->GetBufferPointer() : "?");
@@ -696,19 +1137,21 @@ DXGI_FORMAT DepthReadFormat(DXGI_FORMAT family)
     }
 }
 
-// The descriptor table (t0, t1, t2, u2) in the next slots of queue q's ring; returns its GPU handle.
-// 'splat' null: t2 and u2 are null descriptors (the field pass).
+// The descriptor table in the next slots of queue q's ring; returns its GPU handle. Null resources
+// get null descriptors (the field pass uses t0 and t1 only).
 D3D12_GPU_DESCRIPTOR_HANDLE Srvs(Queue q, ID3D12Resource* r0, DXGI_FORMAT f0, ID3D12Resource* r1, DXGI_FORMAT f1,
-                                 ID3D12Resource* splat = nullptr)
+                                 ID3D12Resource* splat = nullptr, ID3D12Resource* prev = nullptr,
+                                 ID3D12Resource* prevField = nullptr, ID3D12Resource* mark = nullptr,
+                                 ID3D12Resource* flow = nullptr)
 {
     const UINT slot = (g_srvNext[q] += kTable, g_srvNext[q] - kTable) % kSrvSlots;  // (a multiple of kTable: never wraps inside a table)
     D3D12_CPU_DESCRIPTOR_HANDLE cpu = g_srv[q]->GetCPUDescriptorHandleForHeapStart();
     D3D12_GPU_DESCRIPTOR_HANDLE gpu = g_srv[q]->GetGPUDescriptorHandleForHeapStart();
     cpu.ptr += (SIZE_T)slot * g_srvInc;
     gpu.ptr += (UINT64)slot * g_srvInc;
-    ID3D12Resource* r[3] = {r0, r1, splat};
-    const DXGI_FORMAT f[3] = {f0, f1, kSplatFormat};
-    for (int i = 0; i < 3; i++) {
+    ID3D12Resource* r[6] = {r0, r1, splat, prev, prevField, flow};
+    const DXGI_FORMAT f[6] = {f0, f1, kSplatFormat, f0, kFieldFormat, kFieldFormat};
+    for (int i = 0; i < 6; i++) {
         D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
         sd.Format = f[i];
         sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -717,10 +1160,13 @@ D3D12_GPU_DESCRIPTOR_HANDLE Srvs(Queue q, ID3D12Resource* r0, DXGI_FORMAT f0, ID
         g_dev->CreateShaderResourceView(r[i], &sd, cpu);
         cpu.ptr += g_srvInc;
     }
-    D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
-    ud.Format = kSplatFormat;
-    ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    g_dev->CreateUnorderedAccessView(splat, nullptr, &ud, cpu);
+    for (ID3D12Resource* u : {splat, mark, flow}) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
+        ud.Format = u && u == flow ? kFieldFormat : kSplatFormat;
+        ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        g_dev->CreateUnorderedAccessView(u, nullptr, &ud, cpu);
+        cpu.ptr += g_srvInc;
+    }
     return gpu;
 }
 
@@ -795,19 +1241,28 @@ bool EnsureField(int set, int eye, uint32_t w, uint32_t h)
 {
     Field& fl = g_field[set][eye];
     ID3D12Resource*& sp = g_splat[eye];
-    const bool splatOk = sp && sp->GetDesc().Width == w && sp->GetDesc().Height == h;
+    ID3D12Resource*& mk = g_mark[eye];
+    const bool splatOk = sp && (mk || !g_wantInterp) && sp->GetDesc().Width == w && sp->GetDesc().Height == h;
     if (fl.tex && fl.w == w && fl.h == h && splatOk) return true;
     fl.useW = fl.useH = 0;
-    if (g_retired.size() + 2 > kMaxRetired && (fl.tex || sp)) {
+    if (g_retired.size() + 4 > kMaxRetired && (fl.tex || sp)) {
         if (Once(3)) Log("spacewarp: the motion vector size changed too often; no warp until the next session");
         return false;
     }
     // (the compositor may still have a warp with the old ones queued: kept until the GPU is idle)
     if (!splatOk) {
         ID3D12Resource* t = MakeTexture(w, h, kSplatFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        if (!t) return false;
+        ID3D12Resource* m = t && g_wantInterp ? MakeTexture(w, h, kSplatFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) : nullptr;
+        ID3D12Resource* fw = m ? MakeTexture(w, h, kFieldFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) : nullptr;
+        if (!t || (g_wantInterp && !fw)) {
+            if (t) t->Release();
+            if (m) m->Release();
+            return false;
+        }
         if (sp) g_retired.push_back(sp);
-        sp = t;
+        if (mk) g_retired.push_back(mk);
+        if (g_flow[eye]) g_retired.push_back(g_flow[eye]);
+        sp = t, mk = m, g_flow[eye] = fw;
     }
     if (fl.tex && fl.w == w && fl.h == h) return true;
     ID3D12Resource* t = MakeTexture(w, h, kFieldFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
@@ -855,12 +1310,12 @@ bool Init(ID3D12Device* device, DXGI_FORMAT chainFormat, ID3D12CommandQueue* gam
     if (!vs || !fps || !wps || !ccs || !scs || !rcs || !lcs) return drop(), false;
 
     D3D12_DESCRIPTOR_RANGE range[2] = {};
-    range[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;  // t0..t2
-    range[0].NumDescriptors = 3;
-    range[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;  // u2
-    range[1].NumDescriptors = 1;
+    range[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;  // t0..t5
+    range[0].NumDescriptors = 6;
+    range[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;  // u2..u4
+    range[1].NumDescriptors = 3;
     range[1].BaseShaderRegister = 2;
-    range[1].OffsetInDescriptorsFromTableStart = 3;
+    range[1].OffsetInDescriptorsFromTableStart = 6;
     D3D12_ROOT_PARAMETER params[3] = {};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants.Num32BitValues = kConsts;
@@ -877,7 +1332,7 @@ bool Init(ID3D12Device* device, DXGI_FORMAT chainFormat, ID3D12CommandQueue* gam
     ss.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
     ss.AddressU = ss.AddressV = ss.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
     ss.MaxLOD = D3D12_FLOAT32_MAX;
-    ss.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    ss.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     D3D12_ROOT_SIGNATURE_DESC rsd = {};
     rsd.NumParameters = 3;
     rsd.pParameters = params;
@@ -903,8 +1358,16 @@ bool Init(ID3D12Device* device, DXGI_FORMAT chainFormat, ID3D12CommandQueue* gam
     g_splatPso = MakeCompute(scs);
     g_rimsPso = MakeCompute(rcs);
     g_fillPso = MakeCompute(lcs);
+    if (!g_fieldPso || !g_warpPso || !g_clearPso || !g_splatPso || !g_rimsPso || !g_fillPso) return drop(), false;
+    // the interpolation's passes; without them the warp still extrapolates
+    if (g_wantInterp) {
+        const std::string src = std::string(kShader) + kInterpShader;
+        const char* entry[kICompute] = {"iclear", "isplat", "iflow", "isplatp", "ifill"};
+        for (int i = 0; i < kICompute; i++)
+            if (ID3DBlob* b = Compile(compile, entry[i], "cs_5_0", src)) g_interpCs[i] = MakeCompute(b), b->Release();
+        if (ID3DBlob* b = Compile(compile, "iwarp", "ps_5_0", src)) g_interpPso = MakePso(vs, b, chainFormat), b->Release();
+    }
     drop();
-    if (!g_fieldPso || !g_warpPso || !g_clearPso || !g_splatPso || !g_rimsPso || !g_fillPso) return false;
 
     D3D12_DESCRIPTOR_HEAP_DESC hd = {};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -968,6 +1431,10 @@ void Shutdown()
         t = Timer{};
     }
     for (ID3D12Resource*& t : g_splat) drop(t);
+    for (ID3D12Resource*& t : g_mark) drop(t);
+    for (ID3D12Resource*& t : g_flow) drop(t);
+    for (auto*& p : g_interpCs) drop(p);
+    drop(g_interpPso);
     drop(g_rtv);
     drop(g_cnt);
     for (auto*& h : g_srv) drop(h);
@@ -1000,6 +1467,9 @@ bool RecordField(ID3D12GraphicsCommandList* cl, int set, int eye, const FieldInp
     if (!EnsureField(set, eye, in.mvTexW, in.mvTexH)) return false;
     Field& fl = g_field[set][eye];
     fl.useW = w, fl.useH = h;
+    memcpy(fl.view, in.tanCur, 16);
+    memcpy(fl.view + 4, in.tanPrev, 16);
+    memcpy(fl.view + 8, in.rel, 48);
     ID3D12Resource* fieldTex = fl.tex;
     float c[kConsts] = {};
     memcpy(c + 0, in.tanCur, 16);
@@ -1075,6 +1545,66 @@ bool RecordWarp(ID3D12GraphicsCommandList* cl, int set, int eye, ID3D12Resource*
     Draw(cl, kComp, g_warpPso, c, table, rtv, w, h, g_cnt->GetGPUVirtualAddress());
     for (auto& x : b) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
     cl->ResourceBarrier(2, b);
+    return true;
+}
+
+void WantInterp(bool on) { g_wantInterp = on; }
+
+bool CanInterp(int prev, int cur, int eye, DXGI_FORMAT srcFormat)
+{
+    if (!CanWarp(prev, eye, srcFormat) || !CanWarp(cur, eye, srcFormat) || prev == cur || !g_mark[eye] || !g_interpPso) return false;
+    for (ID3D12PipelineState* p : g_interpCs)
+        if (!p) return false;
+    const Field &a = g_field[prev][eye], &b = g_field[cur][eye];
+    return a.useW == b.useW && a.useH == b.useH;
+}
+
+bool RecordInterp(ID3D12GraphicsCommandList* cl, int prev, int cur, int eye, ID3D12Resource* srcPrev, ID3D12Resource* srcCur,
+                  DXGI_FORMAT srcFormat, D3D12_CPU_DESCRIPTOR_HANDLE rtv, uint32_t w, uint32_t h, float f, bool debugView)
+{
+    if (!CanInterp(prev, cur, eye, srcFormat) || !srcPrev || !srcCur || !w || !h) return false;
+    const Field& fl = g_field[cur][eye];
+    float c[kConsts] = {};
+    memcpy(c, fl.view, sizeof(fl.view));
+    c[34] = (float)w;
+    c[35] = (float)h;
+    c[36] = f;
+    c[37] = debugView ? 1.0f : 0.0f;
+    c[38] = (float)fl.useW;
+    c[39] = (float)fl.useH;
+    ID3D12Resource *splat = g_splat[eye], *mark = g_mark[eye];
+    const D3D12_GPU_DESCRIPTOR_HANDLE table =
+        Srvs(kComp, srcCur, srcFormat, fl.tex, kFieldFormat, splat, srcPrev, g_field[prev][eye].tex, mark, g_flow[eye]);
+    D3D12_RESOURCE_BARRIER u[4] = {Transition(splat, kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                                   Transition(mark, kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                                   Transition(srcCur, D3D12_RESOURCE_STATE_RENDER_TARGET, kRead),  // (iflow reads them too)
+                                   Transition(srcPrev, D3D12_RESOURCE_STATE_RENDER_TARGET, kRead)};
+    cl->ResourceBarrier(4, u);
+    cl->SetComputeRootSignature(g_root);
+    cl->SetDescriptorHeaps(1, &g_srv[kComp]);
+    cl->SetComputeRoot32BitConstants(0, kConsts, c, 0);
+    cl->SetComputeRootDescriptorTable(1, table);
+    const D3D12_RESOURCE_BARRIER ub[2] = {UavBarrier(splat), UavBarrier(mark)};
+    for (int i = 0; i < kICompute; i++) {
+        D3D12_RESOURCE_BARRIER fb = Transition(g_flow[eye], kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (i == kIFlow) cl->ResourceBarrier(1, &fb);
+        cl->SetPipelineState(g_interpCs[i]);
+        cl->Dispatch((fl.useW + 7) / 8, (fl.useH + 7) / 8, 1);
+        std::swap(fb.Transition.StateBefore, fb.Transition.StateAfter);
+        if (i == kIFlow) cl->ResourceBarrier(1, &fb);
+        if (i + 1 < kICompute) cl->ResourceBarrier(2, ub);
+    }
+    D3D12_RESOURCE_BARRIER b[3] = {
+        Transition(g_cnt, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        Transition(splat, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead),
+        Transition(mark, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead)};
+    cl->ResourceBarrier(3, b);
+    Draw(cl, kComp, g_interpPso, c, table, rtv, w, h, g_cnt->GetGPUVirtualAddress());
+    const D3D12_RESOURCE_BARRIER back[3] = {
+        Transition(g_cnt, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+        Transition(srcCur, kRead, D3D12_RESOURCE_STATE_RENDER_TARGET),
+        Transition(srcPrev, kRead, D3D12_RESOURCE_STATE_RENDER_TARGET)};
+    cl->ResourceBarrier(3, back);
     return true;
 }
 

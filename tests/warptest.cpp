@@ -25,6 +25,7 @@
 #include <wincodec.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -662,6 +663,27 @@ int Time(const std::string& only)
         pr("field pass per pair", field);
         pr("warp per headset frame", wms);
     }
+    // the interpolation, between two sets with the same frame and motion
+    ID3D12Resource* image2 = MakeTex(in.w, in.h, kColour, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    Upload(image2, in.image.data(), in.w, in.h, 4, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    for (int set = 0; set < 2; set++)
+        for (int e = 0; e < 2; e++) warp::RecordField(g_cl, set, e, FieldIn(in, t));
+    Submit();
+    for (float f : {1 / 3.0f, 2 / 3.0f}) {
+        std::vector<double> ms;
+        for (int i = 0; i < 300; i++) {
+            const int tc = warp::TimerBegin(warp::kComp, g_cl);
+            for (int e = 0; e < 2; e++)
+                if (!warp::RecordInterp(g_cl, 0, 1, e, image2, t.image, kColour, t.rtv, in.w, in.h, f, false)) return printf("RecordInterp failed\n"), 2;
+            warp::TimerEnd(warp::kComp, g_cl, tc);
+            Submit(tc);
+            const warp::Stats st = warp::TakeStats();
+            if (st.warps) ms.push_back(st.warpMs / st.warps);
+        }
+        std::sort(ms.begin(), ms.end());
+        if (!ms.empty()) printf("interpolation, f = %.2f, both eyes: min %.3f ms, median %.3f ms\n", f, ms[0], ms[ms.size() / 2]);
+    }
+    image2->Release();
     Free(t);
     return 0;
 }
@@ -739,6 +761,9 @@ struct ReplayOpts {
     uint32_t    crop[4] = {};  // x y w h (w 0: all)
     float       f = -1;        // >= 0: instead of the captured one
     bool        debug = false;
+    bool        interp = false;    // Interpolate instead of Replay
+    std::string score;             // Interpolate: another method's images (see there)
+    float       worldScale = 1;    // the game's setting then (game units per metre)
 };
 
 struct Box { uint32_t x, y, w, h; };
@@ -751,7 +776,7 @@ Box CropBox(const ReplayOpts& o, uint32_t w, uint32_t h)
 
 // Within the crop (and b's mask): mean absolute difference (0..255), share (%) of pixels more than 30
 // off on average, the largest difference of a channel.
-struct Err { double mean = 0, bad = 0; int max = 0; };
+struct Err { double mean = 0, bad = 0; int max = 0; size_t count = 0; };  // (count: bad in pixels)
 
 Err Diff(const Img& a, const Img& b, const ReplayOpts& o)
 {
@@ -769,7 +794,7 @@ Err Diff(const Img& a, const Img& b, const ReplayOpts& o)
                 e.max = std::max(e.max, v);
             }
             e.mean += d / 3.0;
-            if (d > 90) e.bad++;
+            if (d > 90) e.bad++, e.count++;
             n++;
         }
     if (n) e.mean /= n, e.bad *= 100.0 / n;
@@ -790,11 +815,13 @@ void SaveSideBySide(const std::string& path, const std::vector<const Img*>& v, c
     CHECK(warpdump::WritePng(g_wic, Wide(path), w, c.h, stride, px));
 }
 
-// One dumped pair and eye on the GPU (set 0).
+// One dumped pair and eye on the GPU (its field in the staging set given to LoadPair).
 struct Replayed {
     ID3D12Resource *src = nullptr, *out = nullptr;
     D3D12_CPU_DESCRIPTOR_HANDLE rtv;
     std::vector<uint32_t> image;
+    std::vector<uint8_t> field;  // as uploaded (4 halves a texel), fieldW texels a row
+    uint32_t fieldW = 0;
 };
 
 bool LoadSource(const std::wstring& dir, const warpdump::Pair& p, int e, DXGI_FORMAT format, std::vector<uint32_t>& px)
@@ -860,7 +887,9 @@ void RimSpeeds(uint8_t* px, uint32_t pitch, uint32_t w, uint32_t h)
     }
 }
 
-bool LoadPair(const std::wstring& dir, const warpdump::Pair& p, int e, DXGI_FORMAT format, Replayed& r)
+// views: the field pass's tanCur, tanPrev, rel (the interpolation reads them), else none.
+bool LoadPair(const std::wstring& dir, const warpdump::Pair& p, int e, DXGI_FORMAT format, Replayed& r, int set = 0,
+              const warp::FieldInputs* views = nullptr)
 {
     const warpdump::Eye& y = p.eye[e];
     std::vector<uint8_t> field;
@@ -870,6 +899,7 @@ bool LoadPair(const std::wstring& dir, const warpdump::Pair& p, int e, DXGI_FORM
     r.out = MakeTex(y.w, y.h, format, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
     Upload(r.src, r.image.data(), y.w, y.h, 4, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
     r.rtv = g_rtv->GetCPUDescriptorHandleForHeapStart();
+    r.rtv.ptr += (SIZE_T)set * g_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     g_dev->CreateRenderTargetView(r.out, nullptr, r.rtv);
     // the field pass on dummies makes the field texture; then the dumped field goes into it
     Inputs in{};
@@ -879,17 +909,93 @@ bool LoadPair(const std::wstring& dir, const warpdump::Pair& p, int e, DXGI_FORM
     t.depth = MakeTex(in.fw, in.fh, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     warp::FieldInputs fi = FieldIn(in, t);
     fi.mvRect[2] = fi.depthRect[2] = y.useW, fi.mvRect[3] = fi.depthRect[3] = y.useH;
-    const bool ok = warp::RecordField(g_cl, 0, e, fi);
+    if (views) {
+        memcpy(fi.tanCur, views->tanCur, 16);
+        memcpy(fi.tanPrev, views->tanPrev, 16);
+        memcpy(fi.rel, views->rel, 48);
+    }
+    const bool ok = warp::RecordField(g_cl, set, e, fi);
     Submit();
     t.mv->Release(), t.depth->Release();
     warp::FieldView v;
-    if (!ok || !warp::GetField(0, e, v) || v.w != y.texW || v.h != y.texH) return printf("pair %d eye %d: no field texture\n", p.index, e), false;
+    if (!ok || !warp::GetField(set, e, v) || v.w != y.texW || v.h != y.texH) return printf("pair %d eye %d: no field texture\n", p.index, e), false;
     std::vector<uint8_t> all((size_t)v.w * v.h * 8);
     for (uint32_t k = 0; k < y.useH; k++) memcpy(all.data() + (size_t)k * v.w * 8, field.data() + (size_t)k * y.useW * 8, (size_t)y.useW * 8);
     RimSpeeds(all.data(), v.w, y.useW, y.useH);
     const D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     Upload(v.tex, all.data(), v.w, v.h, 8, rest, rest);
+    r.field = std::move(all), r.fieldW = v.w;
     return true;
+}
+
+// Eye 'cur's view -> eye 'prev's (warp::FieldInputs tanCur, tanPrev, rel), as xr.cpp makes it.
+warp::FieldInputs Views(const warpdump::Eye& prev, const warpdump::Eye& cur, float worldScale)
+{
+    warp::FieldInputs f;
+    const Quat qi{-prev.pose[0], -prev.pose[1], -prev.pose[2], prev.pose[3]}, qp{prev.pose[0], prev.pose[1], prev.pose[2], prev.pose[3]};
+    const Quat q = Mul(qi, {cur.pose[0], cur.pose[1], cur.pose[2], cur.pose[3]}), c{-q.x, -q.y, -q.z, q.w};
+    const Quat axis[3] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+    for (int j = 0; j < 3; j++) {
+        const Quat v = Mul(Mul(q, axis[j]), c);
+        f.rel[0][j] = v.x, f.rel[1][j] = v.y, f.rel[2][j] = v.z;
+    }
+    const Quat t = Mul(Mul(qi, {cur.pose[4] - prev.pose[4], cur.pose[5] - prev.pose[5], cur.pose[6] - prev.pose[6], 0}), qp);
+    f.rel[0][3] = t.x * worldScale, f.rel[1][3] = t.y * worldScale, f.rel[2][3] = t.z * worldScale;
+    memcpy(f.tanCur, cur.tan, 16);
+    memcpy(f.tanPrev, prev.tan, 16);
+    return f;
+}
+
+// Pair 2's field made the motion from pair 0 to pair 2, as seen from pair 2 ('two': 0 -> 2's views, 'v':
+// 1 -> 2's): its own motion plus that of pair 1's field where the point was then (the texel of the four
+// there whose distance fits best; none fits, hidden there, or not 'middle': its own motion again). What
+// is continued is scaled by the measured intervals: k2 = the gap / pair 2's, k0 = the gap / pair 0's.
+// Returns the share (%) of pair 2's texels without one in pair 1's field.
+double TwoFrames(std::vector<uint8_t>& f2, const std::vector<uint8_t>& f1, std::vector<uint8_t>& f0, uint32_t pitch,
+               uint32_t w, uint32_t h, const warp::FieldInputs& v, bool middle, float k2, float k0)
+{
+    std::atomic<size_t> alone{0};
+    auto get = [&](const std::vector<uint8_t>& f, int x, int y, float o[4]) {
+        uint16_t u[4];
+        memcpy(u, f.data() + ((size_t)y * pitch + x) * 8, 8);
+        for (int k = 0; k < 4; k++) o[k] = FromHalf(u[k]);
+    };
+    auto put = [&](std::vector<uint8_t>& f, int x, int y, const float o[4]) {
+        uint16_t u[4];
+        for (int k = 0; k < 4; k++) u[k] = Half(o[k]);
+        memcpy(f.data() + ((size_t)y * pitch + x) * 8, u, 8);
+    };
+    ParallelRows((int)h, [&](int y) {
+        for (int x = 0; x < (int)w; x++) {
+            float a[4], b[4];
+            get(f0, x, y, b);
+            b[0] *= k0, b[1] *= k0;
+            if (b[3] >= 0.75f) b[3] *= k0;
+            put(f0, x, y, b);
+            get(f2, x, y, a);
+            const float ux = (x + 0.5f) / w, uy = (y + 0.5f) / h, z = 1 / std::max(a[2], 1e-6f);
+            const float p[4] = {(v.tanCur[0] + (v.tanCur[1] - v.tanCur[0]) * ux) * z, (v.tanCur[3] + (v.tanCur[2] - v.tanCur[3]) * uy) * z, -z, 1};
+            float q[3] = {}, m[2] = {a[0] * (k2 - 1), a[1] * (k2 - 1)}, best = 0.06f;
+            for (int i = 0; i < 3; i++)
+                for (int j = 0; j < 4; j++) q[i] += v.rel[i][j] * p[j];
+            if (middle && q[2] < -1e-4f) {
+                const float px = ((q[0] / -q[2] - v.tanPrev[0]) / (v.tanPrev[1] - v.tanPrev[0]) - a[0]) * w - 0.5f;
+                const float py = ((v.tanPrev[3] - q[1] / -q[2]) / (v.tanPrev[3] - v.tanPrev[2]) - a[1]) * h - 0.5f;
+                for (int k = 0; k < 4; k++) {
+                    const int sx = (int)floorf(px) + (k & 1), sy = (int)floorf(py) + (k >> 1);
+                    if (sx < 0 || sy < 0 || sx >= (int)w || sy >= (int)h) continue;
+                    get(f1, sx, sy, b);
+                    const float d = fabsf(b[2] * -q[2] - 1);
+                    if (d < best) best = d, m[0] = b[0], m[1] = b[1];
+                }
+            }
+            if (best == 0.06f) alone++;
+            a[0] += m[0], a[1] += m[1];
+            if (a[3] >= 0.75f) a[3] *= k2;
+            put(f2, x, y, a);
+        }
+    });
+    return 100.0 * alone / ((double)w * h);
 }
 
 // Every captured frame and pair of the dump. worst: the largest difference between a captured image and
@@ -994,6 +1100,129 @@ int Replay(const ReplayOpts& o, int* worst)
         else printf("reproduced up to %d / 255\n", *worst);
     }
     return *worst < 0 ? 2 : 0;
+}
+
+// -interp: the interpolation between two game frames, left out of the game so far, on the dump.
+// 1. Pair 1 is the truth ("middle"): what pairs 0 and 2 give at its time, and pair 0 extrapolated to it, are
+//    turned to pair 1's orientation (its image is not resampled) and compared with it. The gap is twice
+//    the one in play: the hard case. Another method is scored the same way: its images in
+//    <score>\\middle_<left|right>.png, the size of the source images, as seen from pair 1's eye.
+// 2. As in play: between pairs n-1 and n at the headset frames' steps, next to the present warp of n-1
+//    by as much. There is no truth for these; f = 0 and 1 must be the two images exactly.
+int Interpolate(const ReplayOpts& o)
+{
+    const std::wstring dir = Wide(o.dir) + L"\\";
+    warpdump::Dump d;
+    if (!warpdump::ReadHeader(dir, d)) return printf("no readable warp.txt in %s\n", o.dir.c_str()), 2;
+    if (d.pairs.size() < 3 || d.pairs[1].frame != d.pairs[0].frame + 1 || d.pairs[2].frame != d.pairs[1].frame + 1)
+        return printf("needs three successive pairs\n"), 2;
+    warp::WantInterp(true);
+    if (!warp::Init(g_dev, d.format, g_q, g_q)) return 2;
+    CreateDirectoryA(o.out.c_str(), nullptr);
+    auto pr = [](const char* what, const Err& e) { printf("    %-34s %8.3f %7.3f%% %4d\n", what, e.mean, e.bad, e.max); };
+    printf("worldScale %.3f (not in the dump: -worldscale)\n", o.worldScale);
+    bool exact = true;
+    for (int e = 0; e < 2; e++) {
+        const std::string eye = e ? "right" : "left";
+        const warpdump::Eye& y = d.pairs[1].eye[e];
+        Replayed r[3];
+        bool ok = true;
+        for (int i = 0; i < 3 && ok; i++) {
+            const warp::FieldInputs v = Views(d.pairs[i ? i - 1 : 0].eye[e], d.pairs[i].eye[e], o.worldScale);
+            ok = LoadPair(dir, d.pairs[i], e, d.format, r[i], i, &v) && d.pairs[i].eye[e].w == y.w && d.pairs[i].eye[e].h == y.h;
+        }
+        auto done = [&] {
+            for (Replayed& x : r) {
+                if (x.src) x.src->Release();
+                if (x.out) x.out->Release();
+            }
+        };
+        if (!ok) return done(), printf("%s: pairs missing or of different sizes\n", eye.c_str()), 2;
+        Img src[3];
+        for (int i = 0; i < 3; i++) src[i] = Show(r[i].image, y.w, y.h, d.format);
+        auto show = [&] { return Submit(), Show(Download(r[0].out, y.w, y.h), y.w, y.h, d.format); };
+        auto extra = [&](int i, float f) {
+            if (!warp::RecordWarp(g_cl, i, e, r[i].src, d.format, r[0].rtv, y.w, y.h, f, false)) printf("RecordWarp failed\n"), exit(2);
+            return show();
+        };
+        auto inter = [&](int a, int b, float f) {
+            if (!warp::RecordInterp(g_cl, a, b, e, r[a].src, r[b].src, d.format, r[0].rtv, y.w, y.h, f, o.debug)) printf("RecordInterp failed\n"), exit(2);
+            return show();
+        };
+        printf("%s: errors: mean (0..255), %% of pixels more than 30 off, largest\n", eye.c_str());
+        for (int n = 1; n < 3; n++) {
+            const Err e0 = Diff(inter(n - 1, n, 0), src[n - 1], o), e1 = Diff(inter(n - 1, n, 1), src[n], o);
+            if (!o.debug && (e0.max || e1.max)) exact = false;
+            pr(("pairs " + std::to_string(n - 1) + ", " + std::to_string(n) + ": f = 0 / the first").c_str(), e0);
+            pr("              f = 1 / the second", e1);
+            const int steps = d.pairs[n].dtRaw > 0.0275f ? 3 : 2;
+            std::vector<Img> im;
+            for (int k = 1; k < steps; k++) {
+                const float f = o.f >= 0 ? o.f : (float)k / steps;
+                im.push_back(extra(n - 1, f));
+                im.push_back(inter(n - 1, n, f));
+            }
+            std::vector<const Img*> panels = {&src[n - 1]};
+            for (size_t k = 0; k < im.size(); k += 2) panels.push_back(&im[k]);
+            for (size_t k = 1; k < im.size(); k += 2) panels.push_back(&im[k]);
+            panels.push_back(&src[n]);
+            SaveSideBySide(o.out + "\\play" + std::to_string(n - 1) + std::to_string(n) + "_" + eye + "_first_extrapolated_interpolated_second.png", panels, o);
+        }
+        // the middle: pair 1's image is the truth
+        const float t1 = (float)d.pairs[1].dtRaw, t2 = (float)d.pairs[2].dtRaw, f = t1 / (t1 + t2);
+        const Img ex = Reproject(extra(0, t1 / (float)d.pairs[0].dtRaw), d.pairs[0].eye[e], y);
+        const warp::FieldInputs v12 = Views(y, d.pairs[2].eye[e], o.worldScale), v02 = Views(d.pairs[0].eye[e], d.pairs[2].eye[e], o.worldScale);
+        // The first run has the whole motion 0 -> 2, as the engine would give it for a gap this long: the chord,
+        // as in play. The second has only pair 2's field, continued: it reads nothing of pair 1, but half of
+        // it is where pair 2's texels truly were then, so it has no chord error: an optimistic bound.
+        const std::vector<uint8_t> f0 = r[0].field, f2 = r[2].field;
+        Img in[2];
+        for (int k = 0; k < 2; k++) {
+            r[0].field = f0, r[2].field = f2;
+            const double alone = TwoFrames(r[2].field, r[1].field, r[0].field, r[0].fieldW, y.useW, y.useH, v12, k == 0, (t1 + t2) / t2, (t1 + t2) / (float)d.pairs[0].dtRaw);
+            if (k == 0) printf("  fields 2 + 1: %.1f%% of the texels have no match in pair 1's field (hidden there): pair 2's continued\n", alone);
+            Replayed two;
+            if (!LoadPair(dir, d.pairs[2], e, d.format, two, 2, &v02)) return done(), 2;  // (the field again, with these views)
+            two.src->Release(), two.out->Release();
+            for (int i : {0, 2}) {
+                warp::FieldView v;
+                warp::GetField(i, e, v);
+                const D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                Upload(v.tex, r[i].field.data(), v.w, v.h, 8, rest, rest);
+            }
+            in[k] = Reproject(inter(0, 2, f), d.pairs[2].eye[e], y);
+        }
+        Img blend = Reproject(src[0], d.pairs[0].eye[e], y);
+        Img last = Reproject(src[2], d.pairs[2].eye[e], y);
+        for (size_t k = 0; k < blend.px.size() && k < last.px.size(); k++) blend.px[k] = (uint8_t)((blend.px[k] + last.px[k] + 1) / 2);
+        // every method is scored over the pixels that pairs 0 and 2 both see
+        std::vector<uint8_t> both((size_t)y.w * y.h, 1);
+        for (const auto* m : {&blend.mask, &last.mask})
+            for (size_t k = 0; k < m->size(); k++) both[k] &= (*m)[k];
+        auto score = [&](Img i) { return i.mask = both, Diff(src[1], i, o); };
+        printf("  middle (pair 1 from pairs 0 and 2, f = %.3f):\n", f);
+        auto prc = [&](const char* what, const Err& e) { printf("    %-34s %8.3f %7.3f%% %4d  (%zu pixels)\n", what, e.mean, e.bad, e.max, e.count); };
+        prc("pair 0 not warped", score(Reproject(src[0], d.pairs[0].eye[e], y)));
+        prc("pairs 0 and 2 blended 50/50", score(blend));
+        prc("extrapolated from pair 0", score(ex));
+        prc("interpolated, fields 2 + 1", score(in[0]));
+        prc("interpolated, field 2 continued", score(in[1]));
+        std::vector<const Img*> panels = {&src[1], &blend, &ex, &in[0], &in[1]};
+        Img other;
+        if (!o.score.empty()) {
+            if (LoadPng(Wide(o.score) + L"\\middle_" + Wide(eye) + L".png", other) && other.w == y.w && other.h == y.h) {
+                prc("the other method", score(other));
+                panels.push_back(&other);
+            } else {
+                printf("    no middle_%s.png of %u x %u in %s\n", eye.c_str(), y.w, y.h, o.score.c_str());
+            }
+        }
+        SaveSideBySide(o.out + "\\middle_" + eye + "_truth_blended_extrapolated_interpolated_continued" + (other.w ? "_other" : "") + ".png", panels, o);
+        done();
+    }
+    if (!o.debug) printf(exact ? "f = 0 and f = 1 are the two images exactly\n" : "f = 0 or f = 1 is NOT its image\n");
+    warp::Shutdown();
+    return exact ? 0 : 1;
 }
 
 // Head rotation in Reproject: turned left by 10 degrees, what is straight ahead is at tan 10 deg right.
@@ -1148,7 +1377,7 @@ int DumpTest(const std::string& dir)
 
 int main(int argc, char** argv)
 {
-    if (argc < 2) return printf("warptest <out dir> [-only <text>] [-debug] [-d3ddebug] [-time | -dumptest]\nwarptest -replay <dir> [-out <dir>] [-crop x y w h] [-f x] [-debug] [-d3ddebug]\n"), 1;
+    if (argc < 2) return printf("warptest <out dir> [-only <text>] [-debug] [-d3ddebug] [-time | -dumptest]\nwarptest -replay <dir> [-out <dir>] [-crop x y w h] [-f x] [-debug] [-d3ddebug]\nwarptest -replay <dir> -interp [-score <dir>] [-worldscale x] [-out <dir>] [-crop x y w h] [-f x] [-debug]\n"), 1;
     const bool replay = !strcmp(argv[1], "-replay");
     if (replay && argc < 3) return printf("-replay <dir>\n"), 1;
     const std::string dir = argv[replay ? 2 : 1];
@@ -1164,6 +1393,9 @@ int main(int argc, char** argv)
         else if (a == "-d3ddebug") d3dDebug = true;
         else if (a == "-time") time = true;
         else if (a == "-dumptest") dumpTest = true;
+        else if (a == "-interp") ro.interp = true;
+        else if (a == "-score" && i + 1 < argc) ro.score = argv[++i];
+        else if (a == "-worldscale" && i + 1 < argc) ro.worldScale = (float)atof(argv[++i]);
         else if (a == "-out" && i + 1 < argc) ro.out = argv[++i];
         else if (a == "-f" && i + 1 < argc) ro.f = (float)atof(argv[++i]);
         else if (a == "-crop" && i + 4 < argc) {
@@ -1177,9 +1409,10 @@ int main(int argc, char** argv)
     if (replay) {
         int worst = 0;
         ro.debug = debugView;
-        return Replay(ro, &worst);
+        return ro.interp ? Interpolate(ro) : Replay(ro, &worst);
     }
     if (dumpTest) return DumpTest(dir);
+    warp::WantInterp(time);
     if (!warp::Init(g_dev, kColour, g_q, g_q)) return 2;
     if (time) return Time(only);
     printf("%-18s %8s %8s %8s   (error 0..255: whole image; where the truth differs from the plain image; %% of pixels\n"

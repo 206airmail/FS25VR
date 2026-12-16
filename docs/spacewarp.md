@@ -459,3 +459,49 @@ ms. Field pass 0.08 ms per pair (before: 0.17 ms).
 Issue #62 (g_retired pushed without g_mtx in mvec.cpp `Record`): not a race; the `lock_guard` taken
 before the guards in `Record` is held to the end of the function and covers those pushes. A comment
 there now says so.
+
+### Interpolation between two game frames (offline only, 2026-12-15)
+
+`warp::RecordInterp` (src/warp.cpp, `kInterpShader`) makes the image between game frames n-1 and n instead of
+pushing one on. It is not wired into the game: its passes and textures are made only after
+`warp::WantInterp(true)`, which only warptest calls.
+
+- View: n's eye pose for 0 < f <= 1 (f = 0 returns n-1's image, which needs n-1's pose). The field is relative to the head, so in n's view a point of n at `p` is
+  at `p - (1 - f) v`: the cab (v = 0) stays put, the world moves by its own motion, and the image would be
+  submitted with n's render pose (the runtime corrects the head from there). In n-1's image the point is at
+  `p + HeadFlow(p) - v`, which is the engine's own vector (the head terms cancel).
+- `isplat`: n's texels go back along their motion, and mark which texel of n-1 they are. `iflow`: the
+  motion n-1 -> n of n-1's texels, its own of the frame before corrected by the marks around it. `isplatp`:
+  n-1's texels go on with it: what n hides, or shows smaller. `ifill`: what neither shows.
+- `iwarp`: the layers as in `warp`, each sampled in both images and blended by time; an image counts less the
+  more of something nearer covers the surface there or is mixed into it.
+- Shading in place: a turning tube's highlight does not turn with its surface. `iflow` compares the two
+  images along the motion and in place, over the surface around the texel (also where one frame hides it);
+  where in place fits clearly better, the colour is taken at the pixel itself, the outline still moves.
+
+`build\warptest.exe -replay <dir> -interp [-score <dir>] [-worldscale x] [-out <dir>] [-crop x y w h]` compares:
+- `middle_*`: truth | 50/50 blend of pairs 0 and 2 (the floor) | pair 0 extrapolated | interpolated | interpolated
+  with pair 2's field continued. Pair 1's image is the truth, its orientation the view (the head's translation is
+  not taken out). "Fields 2 + 1" composes the motion 0 -> 2 from the fields of pairs 2 and 1, the chord the engine
+  would give for a gap this long: the analogue of play (texels hidden in pair 1 have pair 2's motion continued; the
+  share is printed). "Field 2 continued" scales pair 2's field to the gap and uses nothing of pair 1, but its
+  half is where pair 2's texels truly were then: no chord error, so an optimistic bound. Both continue pair 0's
+  field for what pair 2 hides. The gap is twice as long as in play, and the extrapolation bridges only one game
+  frame. All are scored over the pixels both pairs see. A motion over 255 texels over the gap gets no mark.
+  `-score <dir>` scores another method's `middle_left.png` / `middle_right.png` (source image size, seen from pair 1's
+  eye) in the same way.
+- `play01_*`, `play12_*`: first | extrapolated | interpolated | second at the headset frames' steps (no truth).
+- f = 0 and f = 1 must be the two images exactly (the shader returns them as they are).
+
+Result (reel crops, left eye, middle: mean error / pixels more than 30 off):
+
+| dump | blend | extrapolated | fields 2 + 1 | field 2 continued |
+|---|---|---|---|---|
+| 202815 | 13.4 / 16.8% | 11.2 / 10.3% | 7.0 / 4.7% | 7.1 / 4.7% |
+| 202730 | 23.2 / 26.5% | 14.0 / 12.4% | 6.6 / 4.0% | 6.2 / 3.6% |
+| 202746 | 19.5 / 23.7% | 9.8 / 7.6% | 5.3 / 2.1% | 5.4 / 2.1% |
+
+The flecks, torn tines and smeared ground are mostly gone. Left: short dashes beside a sharp highlight on a dark
+tube, ragged tine edges where a tine turns end-on within the frame. Cost (`-time`, RTX 5080, both eyes, the fastest of
+300 runs, not optimized): 3.6 ms (bars over the tube) and 4.2 ms (thin bars), against 1.0 to 1.1 and 0.7 to 0.8 ms
+for the extrapolation.
