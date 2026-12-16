@@ -474,8 +474,10 @@ and textures are made only then (`warp::WantInterp(true)`). 0: the extrapolation
 - `isplat`: n's texels go back along their motion, and mark which texel of n-1 they are. `iflow`: the
   motion n-1 -> n of n-1's texels, its own of the frame before corrected by the marks around it. `isplatp`:
   n-1's texels go on with it: what n hides, or shows smaller. `ifill`: what neither shows.
-- `iwarp`: the layers as in `warp`, each sampled in both images and blended by time; an image counts less the
-  more of something nearer covers the surface there or is mixed into it.
+- `iplan`: for every texel of the view, where its surface is in the two images and which of them shows it there: not the
+  one where something nearer covers it or is mixed into it. `iwarp`, the only pass at display resolution, reads no
+  field: if the four texels around a pixel move alike (within a texel) and both images show them, it samples each image
+  once, else it blends the four texels' own colours by their closeness. All decisions are at render resolution.
 - `icurve`: the way between the two ends. The change of n's motion over the surface around a texel says how it turns
   in the image from n-1 to n; the texel then goes along that arc (`Back`), both ends exact, instead of the chord, on
   which the rim of a steering wheel shrinks (25 to 30 degrees a game frame in 20261215-202709). 0 (straight) where the
@@ -484,9 +486,12 @@ and textures are made only then (`warp::WantInterp(true)`). 0: the extrapolation
   placed the surface elsewhere) and it would be drawn twice: the broken second rim outside the wheel.
 - With the interpolation the field's limit is 0.25 uv per game frame instead of 0.08 (both ends are known; the rim moves
   up to 0.15). Dumps made before have the rim's motion cut at 0.08: their replays show a dent in it.
-- Shading in place: a turning tube's highlight does not turn with its surface. `iflow` compares the two
-  images along the motion and in place, over the surface around the texel (also where one frame hides it);
-  where in place fits clearly better, the colour is taken at the pixel itself, the outline still moves.
+- Shading in place: a turning tube's highlight does not turn with its surface. `iclear` compares the two images at every
+  moving texel of n along the motion and in place, `icurve` sums that over the surface around it;
+  where in place fits clearly better, the colour is taken at the texel itself, the outline still moves.
+- The searches of `icurve` and `iflow` (texels n hides) are made once per surface in a block of 4x4 texels and shared out
+  over the group's threads, one direction each. The cost was waiting for texture reads that depend on each other in
+  the few threads that had to search, not the number of reads.
 
 `build\warptest.exe -replay <dir> -interp [-score <dir>] [-worldscale x] [-out <dir>] [-crop x y w h]` compares:
 - `middle_*`: truth | 50/50 blend of pairs 0 and 2 (the floor) | pair 0 extrapolated | interpolated | interpolated
@@ -506,15 +511,17 @@ Result (reel crops, left eye, middle: mean error / pixels more than 30 off):
 
 | dump | blend | extrapolated | fields 2 + 1 | field 2 continued |
 |---|---|---|---|---|
-| 202815 | 13.4 / 16.8% | 11.2 / 10.3% | 7.1 / 4.9% | 6.9 / 4.5% |
-| 202730 | 23.2 / 26.5% | 14.0 / 12.4% | 6.4 / 3.7% | 5.8 / 2.9% |
-| 202746 | 19.5 / 23.7% | 9.8 / 7.6% | 5.3 / 2.1% | 5.4 / 2.1% |
-| 202709, steering wheel | 20.5 / 22.8% | 48.1 / 43.4% | 18.0 / 15.5% | 27.5 / 24.3% |
-| 202700, steering wheel | 24.6 / 29.0% | 35.0 / 30.5% | 11.0 / 9.3% | 17.4 / 14.2% |
+| 202815 | 13.4 / 16.8% | 11.2 / 10.3% | 7.0 / 4.8% | 6.8 / 4.3% |
+| 202730 | 23.2 / 26.5% | 14.0 / 12.4% | 6.5 / 3.9% | 5.8 / 2.6% |
+| 202746 | 19.5 / 23.7% | 9.8 / 7.6% | 5.3 / 2.1% | 5.3 / 2.0% |
+| 202709, steering wheel | 20.5 / 22.8% | 48.1 / 43.4% | 17.7 / 15.4% | 27.4 / 24.2% |
+| 202700, steering wheel | 24.6 / 29.0% | 35.0 / 30.5% | 10.8 / 9.1% | 18.0 / 14.8% |
 
 (The wheel turns 50 to 60 degrees over the doubled gap; "continued" is a guess along the tangent there. `warptest <out
 dir> -wheel` compares a drawn wheel at 20, 40 and 60 degrees per game frame, steady, starting and stopping, with the
-exact picture: 0.1 to 1.5 mean error, at most 1.2% of pixels more than 30 off; the 50/50 blend 4.3 to 7.3, up to 5.1%.)
+exact picture: 0.1 to 1.5 mean error, at most 1.2% of pixels more than 30 off; the 50/50 blend 4.3 to 7.3, up to 5.1%.
+`-head`: only the head moves, past bars close by, where all motion is 0 and only the distance tells what hid what:
+0.1 to 0.2 mean error, the blend 3.5 to 12.5.)
 
 In the game (src/xr.cpp `PlanInterp`, `warp::InterpAt`; `warptest - -timeline` checks the timing without a game):
 - Timeline: when n is due, its first headset frames show n-1 + 1/3, + 2/3, n at 30 fps, n-1 + 1/2, n at 45 fps (90 Hz).
@@ -532,8 +539,8 @@ In the game (src/xr.cpp `PlanInterp`, `warp::InterpAt`; `warptest - -timeline` c
   last steps). Should the game draw over n-1 anyway, n is shown
   plain from there on ("drawn over"); a set is never read after that: the choice, the recording and the submit are
   under the state lock, and each queue waits for the other's fence (the copy marks both pairs' sets as read).
-  Video memory at 3048x2544 with 2032x1696 fields: 62 MB of images, 55 MB of fields, 110 MB for the passes' own
-  textures, 28 MB of depth with submitDepth: 227 to 255 MB more.
+  Video memory at 3048x2544 with 2032x1696 fields: 62 MB of images, 55 MB of fields, 83 MB for the passes' own
+  textures (one set for both eyes), 28 MB of depth with submitDepth: 200 to 228 MB more.
 - Shown plain, at once, with the reason in the 10 s lines: the first pair after a start, menu, camera cut, history reset or
   recentre and the one after it (n-1 has no field), pairs that are not successive game frames, the HUD changing
   between its layer and the eyes, fields of two sizes. Both eyes always go the same way.
@@ -546,6 +553,8 @@ In the game (src/xr.cpp `PlanInterp`, `warp::InterpAt`; `warptest - -timeline` c
   `-interp` repeats such frames from both pairs.
 
 The flecks, torn tines and smeared ground are mostly gone. Left: short dashes beside a sharp highlight on a dark
-tube, ragged tine edges where a tine turns end-on within the frame. Cost (`-time`, RTX 5080, both eyes, the fastest of
-300 runs, not optimized): 3.9 ms (bars over the tube; 3.6 before `icurve`), against 1.0 to 1.1 ms
+tube, ragged tine edges where a tine turns end-on within the frame, dotted outlines where a part has left a bright
+background for a dark one. Cost (`-time`, RTX 5080, both eyes at 3048x2544 with 2032x1696 fields, the fastest of 300
+runs): 1.0 ms (bars over the tube) to 1.4 ms (g1); on the dumps 1.1 ms (202815) to 1.5 ms (202709), of which 0.9 ms
+are spent also when nothing moves; against 1.0 to 1.1 ms
 for the extrapolation.

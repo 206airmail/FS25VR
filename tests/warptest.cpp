@@ -8,7 +8,9 @@
 //   warptest <out dir> -debug       the debug view instead of the warped image
 //   warptest <out dir> -d3ddebug    with the D3D12 debug layer (its messages are printed)
 //   warptest <out dir> -time        GPU time of both eyes at 2032x1696 -> 3048x2544
+//   warptest -replay <dir> -interp -time  GPU time of the interpolation on a warp dump, for each eye, pass by pass
 //   warptest <out dir> -wheel       the interpolation of a fast turning steering wheel against the exact picture
+//   warptest <out dir> -head        the interpolation while only the head moves, past things close by
 //   warptest - -timeline            which step between which frames the headset shows (warp::InterpAt), with checks
 //   warptest <out dir> -dumptest    the screenshot key's warp dump, written by src/shot.cpp from synthetic
 //                                   frames, replayed: must be bit-equal
@@ -627,6 +629,63 @@ void Compare(const std::vector<uint32_t>& a, const std::vector<uint32_t>& truth,
     out[0] = s / a.size(), out[1] = nm ? sm / nm : 0, out[2] = 100.0 * nb / a.size();
 }
 
+// GPU time of RecordInterp, pass by pass (the fastest of 300 runs each, so the sum can be under the whole's fastest).
+struct PassTimes {
+    static constexpr UINT kMax = 64;
+    ID3D12QueryHeap* heap = nullptr;
+    ID3D12Resource*  rb = nullptr;
+    double msPerTick = 0;
+    UINT n = 0;
+    std::vector<const char*> names;  // of the marks of one list
+    std::vector<double> best;
+    double all = 0;                  // the fastest whole
+} g_pass;
+
+void TimeInterp(const char* what, const std::function<void()>& record)
+{
+    PassTimes& p = g_pass;
+    if (!p.heap) {
+        D3D12_QUERY_HEAP_DESC qd = {D3D12_QUERY_HEAP_TYPE_TIMESTAMP, PassTimes::kMax, 0};
+        g_dev->CreateQueryHeap(&qd, IID_PPV_ARGS(&p.heap));
+        D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_READBACK};
+        D3D12_RESOURCE_DESC bd = {D3D12_RESOURCE_DIMENSION_BUFFER, 0, PassTimes::kMax * 8, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+        g_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&p.rb));
+        UINT64 hz = 1;
+        g_q->GetTimestampFrequency(&hz);
+        p.msPerTick = 1000.0 / hz;
+    }
+    p.best.clear();
+    std::vector<double> whole;
+    warp::g_onPass = [](ID3D12GraphicsCommandList* cl, const char* name) {
+        if (g_pass.n < PassTimes::kMax) cl->EndQuery(g_pass.heap, D3D12_QUERY_TYPE_TIMESTAMP, g_pass.n++), g_pass.names.push_back(name);
+    };
+    for (int i = 0; i < 300; i++) {
+        p.n = 0, p.names.clear();
+        record();
+        g_cl->ResolveQueryData(p.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, p.n, p.rb, 0);
+        Submit();
+        const UINT64* t = nullptr;
+        p.rb->Map(0, nullptr, (void**)&t);
+        p.best.resize(p.n, 1e9);
+        for (UINT k = 0; k + 1 < p.n; k++) p.best[k] = std::min(p.best[k], (t[k + 1] - t[k]) * p.msPerTick);
+        whole.push_back((t[p.n - 1] - t[0]) * p.msPerTick);
+        p.rb->Unmap(0, nullptr);
+    }
+    warp::g_onPass = nullptr;
+    std::sort(whole.begin(), whole.end());
+    printf("%s: min %.3f ms, median %.3f ms (", what, whole[0], whole[whole.size() / 2]);
+    for (size_t k = 0; k < p.names.size(); k++) {  // (a pass that runs for each eye: the sum)
+        if (!p.names[k]) continue;
+        double sum = 0;
+        bool first = true;
+        for (size_t j = 0; j < p.names.size(); j++)
+            if (p.names[j] && !strcmp(p.names[j], p.names[k])) sum += p.best[j], first = first && j >= k;
+        if (first) printf("%s%s %.3f", k ? ", " : "", p.names[k], sum);
+    }
+    printf(")\n");
+    fflush(stdout);
+}
+
 // Case 'only' (default a1) tiled to the real sizes, both eyes per headset frame. The tiles' seams
 // are invalid motion borders, harmless for timing.
 int Time(const std::string& only)
@@ -677,18 +736,12 @@ int Time(const std::string& only)
         for (int e = 0; e < 2; e++) warp::RecordField(g_cl, set, e, FieldIn(in, t));
     Submit();
     for (float f : {1 / 3.0f, 2 / 3.0f}) {
-        std::vector<double> ms;
-        for (int i = 0; i < 300; i++) {
-            const int tc = warp::TimerBegin(warp::kComp, g_cl);
+        char what[80];
+        snprintf(what, sizeof(what), "interpolation, f = %.2f, both eyes", f);
+        TimeInterp(what, [&] {
             for (int e = 0; e < 2; e++)
-                if (!warp::RecordInterp(g_cl, 0, 1, e, image2, t.image, kColour, t.rtv, in.w, in.h, f, false)) return printf("RecordInterp failed\n"), 2;
-            warp::TimerEnd(warp::kComp, g_cl, tc);
-            Submit(tc);
-            const warp::Stats st = warp::TakeStats();
-            if (st.warps) ms.push_back(st.warpMs / st.warps);
-        }
-        std::sort(ms.begin(), ms.end());
-        if (!ms.empty()) printf("interpolation, f = %.2f, both eyes: min %.3f ms, median %.3f ms\n", f, ms[0], ms[ms.size() / 2]);
+                if (!warp::RecordInterp(g_cl, 0, 1, e, image2, t.image, kColour, t.rtv, in.w, in.h, f, false)) printf("RecordInterp failed\n"), exit(2);
+        });
     }
     image2->Release();
     Free(t);
@@ -769,6 +822,7 @@ struct ReplayOpts {
     float       f = -1;        // >= 0: instead of the captured one
     bool        debug = false;
     bool        interp = false;    // Interpolate instead of Replay
+    bool        time = false;      // Interpolate: only the GPU time of each eye
     std::string score;             // Interpolate: another method's images (see there)
     float       worldScale = 1;    // the game's setting then (game units per metre)
 };
@@ -1185,6 +1239,18 @@ int Interpolate(const ReplayOpts& o)
             if (!warp::RecordInterp(g_cl, a, b, e, r[a].src, r[b].src, d.format, r[0].rtv, y.w, y.h, f, o.debug)) printf("RecordInterp failed\n"), exit(2);
             return show();
         };
+        if (o.time) {  // this eye alone (the two eyes' times add up)
+            for (int n = 1; n < 3; n++)
+                for (float f : {1 / 3.0f, 2 / 3.0f}) {
+                    char what[80];
+                    snprintf(what, sizeof(what), "%s eye, pairs %d-%d, f = %.2f", eye.c_str(), n - 1, n, f);
+                    TimeInterp(what, [&] {
+                        if (!warp::RecordInterp(g_cl, n - 1, n, e, r[n - 1].src, r[n].src, d.format, r[0].rtv, y.w, y.h, f, false)) printf("RecordInterp failed\n"), exit(2);
+                    });
+                }
+            done();
+            continue;
+        }
         printf("%s: errors: mean (0..255), %% of pixels more than 30 off, largest\n", eye.c_str());
         for (int n = 1; n < 3; n++) {
             const Err e0 = Diff(inter(n - 1, n, 0), src[n - 1], o), e1 = Diff(inter(n - 1, n, 1), src[n], o);
@@ -1256,7 +1322,7 @@ int Interpolate(const ReplayOpts& o)
         SaveSideBySide(o.out + "\\middle_" + eye + "_truth_blended_extrapolated_interpolated_continued" + (other.w ? "_other" : "") + ".png", panels, o);
         done();
     }
-    if (!o.debug) printf(exact ? "f = 0 and f = 1 are the two images exactly\n" : "f = 0 or f = 1 is NOT its image\n");
+    if (!o.debug && !o.time) printf(exact ? "f = 0 and f = 1 are the two images exactly\n" : "f = 0 or f = 1 is NOT its image\n");
     warp::Shutdown();
     return exact ? 0 : 1;
 }
@@ -1543,10 +1609,59 @@ int Wheel(const std::string& dir)
     return bad ? 1 : 0;
 }
 
+// Nothing moves but the head, sideways, past bars close by: every image is n's, as it is seen from there. What the bars
+// hid in n-1 must come from n alone.
+int Head(const std::string& dir)
+{
+    warp::WantInterp(true);
+    if (!warp::Init(g_dev, kColour, g_q, g_q)) return 2;
+    CreateDirectoryA(dir.c_str(), nullptr);
+    printf("error (0..255) and %% of pixels more than 30 off, over the case: interpolated | 50/50 blend\n");
+    int bad = 0;
+    for (float step : {0.005f, 0.02f}) {  // (m per game frame)
+        auto vel = [&](float iz) { return V2{-step * iz * kW / 2, 0}; };
+        Layer w;
+        w.inside = [](V2 p) { return fabsf(fmodf(p.x + 1000, 160) - 80) < 24; };
+        w.colour = [](V2) { return V3{0.9f, 0.1f, 0.1f}; };
+        w.iz = [](V2) { return 2.0f; };
+        w.pos0 = {300, 225};
+        w.vel = vel(2);
+        const Scene s{"head", 1, {GroundLayer(0.2f, vel(0.2f)), w}};
+        Textures t[2];
+        for (int i = 0; i < 2; i++) {
+            const Inputs in = MakeInputs(s, kW, kH, kW * 2 / 3, kH * 2 / 3, 1 + i, (float)i);
+            t[i] = MakeTextures(in, kColour, i);
+            warp::FieldInputs v = FieldIn(in, t[i]);
+            v.rel[0][3] = step;
+            if (!warp::RecordField(g_cl, i, 0, v)) return printf("RecordField failed\n"), 2;
+            Submit();
+        }
+        const auto a = Render(s, kW, kH, 0), b = Render(s, kW, kH, 1);
+        auto blend = a;
+        for (size_t i = 0; i < blend.size(); i++) blend[i] = ((a[i] >> 1) & 0x7f7f7f7f) + ((b[i] >> 1) & 0x7f7f7f7f);
+        printf("%2.0f mm:", step * 1000);
+        for (float f : {1 / 3.0f, 0.5f, 2 / 3.0f}) {
+            if (!warp::RecordInterp(g_cl, 0, 1, 0, t[0].image, t[1].image, kColour, t[1].rtv, kW, kH, f, false)) return printf("RecordInterp failed\n"), 2;
+            Submit();
+            const auto res = Crop(Download(t[1].out, kW, kH)), truth = Crop(b);
+            double e[3], m[3];
+            Compare(res, truth, truth, e);
+            Compare(Crop(blend), truth, truth, m);
+            printf("   f %.2f: %5.2f %5.2f%% | %5.2f %5.2f%%", f, e[0], e[2], m[0], m[2]);
+            if (e[0] > 2 || e[2] > 1) bad++;
+            SavePng(dir + "\\head" + std::to_string((int)(step * 1000)) + "_" + std::to_string((int)(f * 100)) + ".png", res, kCropW, kCropH);
+        }
+        printf("\n");
+        for (Textures& x : t) Free(x);
+    }
+    printf(bad ? "head: FAILED (%d pictures too far off)\n" : "head: OK\n", bad);
+    return bad ? 1 : 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc > 2 && !strcmp(argv[2], "-timeline")) return Timeline();
-    if (argc < 2) return printf("warptest <out dir> [-only <text>] [-debug] [-d3ddebug] [-time | -dumptest | -wheel]\nwarptest -replay <dir> [-out <dir>] [-crop x y w h] [-f x] [-debug] [-d3ddebug]\nwarptest -replay <dir> -interp [-score <dir>] [-worldscale x] [-out <dir>] [-crop x y w h] [-f x] [-debug]\n"), 1;
+    if (argc < 2) return printf("warptest <out dir> [-only <text>] [-debug] [-d3ddebug] [-time | -dumptest | -wheel | -head]\nwarptest -replay <dir> [-out <dir>] [-crop x y w h] [-f x] [-debug] [-d3ddebug]\nwarptest -replay <dir> -interp [-score <dir>] [-worldscale x] [-out <dir>] [-crop x y w h] [-f x] [-debug]\n"), 1;
     const bool replay = !strcmp(argv[1], "-replay");
     if (replay && argc < 3) return printf("-replay <dir>\n"), 1;
     const std::string dir = argv[replay ? 2 : 1];
@@ -1554,15 +1669,16 @@ int main(int argc, char** argv)
     ro.dir = dir;
     ro.out = dir + "\\replay";
     std::string only;
-    bool debugView = false, d3dDebug = false, time = false, dumpTest = false, wheel = false;
+    bool debugView = false, d3dDebug = false, time = false, dumpTest = false, wheel = false, head = false;
     for (int i = replay ? 3 : 2; i < argc; i++) {
         const std::string a = argv[i];
         if (a == "-only" && i + 1 < argc) only = argv[++i];
         else if (a == "-debug") debugView = true;
         else if (a == "-d3ddebug") d3dDebug = true;
-        else if (a == "-time") time = true;
+        else if (a == "-time") time = ro.time = true;
         else if (a == "-dumptest") dumpTest = true;
         else if (a == "-wheel") wheel = true;
+        else if (a == "-head") head = true;
         else if (a == "-interp") ro.interp = true;
         else if (a == "-score" && i + 1 < argc) ro.score = argv[++i];
         else if (a == "-worldscale" && i + 1 < argc) ro.worldScale = (float)atof(argv[++i]);
@@ -1583,6 +1699,7 @@ int main(int argc, char** argv)
     }
     if (dumpTest) return DumpTest(dir);
     if (wheel) return Wheel(dir);
+    if (head) return Head(dir);
     warp::WantInterp(time);
     if (!warp::Init(g_dev, kColour, g_q, g_q)) return 2;
     if (time) return Time(only);

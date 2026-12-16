@@ -19,6 +19,8 @@
 //    b) resolve (a full-screen draw into the swapchain image, display resolution): the surfaces the
 //       splat has around the pixel are sampled from the staging image at their refined source point,
 //       nearest first, blended by how far that point belongs to them; the rest is the background.
+//       (RecordInterp: compute passes at render resolution decide where every texel's surface is in the two
+//       images and which of them shows it; the draw only blends the colours of the four texels around a pixel.)
 // All calls are made under the bridge's state lock (xr.cpp), which serializes the two threads.
 namespace warp {
 
@@ -77,6 +79,9 @@ bool InterpReady();
 bool CanInterp(int prev, int cur, int eye, DXGI_FORMAT srcFormat);
 bool RecordInterp(ID3D12GraphicsCommandList* cl, int prev, int cur, int eye, ID3D12Resource* srcPrev, ID3D12Resource* srcCur,
                   DXGI_FORMAT srcFormat, D3D12_CPU_DESCRIPTOR_HANDLE rtv, uint32_t w, uint32_t h, float f, bool debugView);
+
+// For warptest -time: called before every pass of RecordInterp with its name, and at the end with null.
+extern void (*g_onPass)(ID3D12GraphicsCommandList* cl, const char* pass);
 
 // When the interpolation shows what (xr.cpp PlanInterp; warptest -timeline). The world runs 'delay' behind the
 // display: frame n is due (f = 1) one headset frame before the frame after it. Times in ns: since: the
