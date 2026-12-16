@@ -41,6 +41,7 @@
 #include "config.h"
 #include "hooks.h"
 #include "log.h"
+#include "passprofile.h"
 #include "xr.h"
 
 #include <windows.h>
@@ -980,6 +981,7 @@ static BYTE* Hook_AddPass(void* graph, void* node, uint64_t id, uint64_t flags, 
 {
     BYTE* view = o_AddPass(graph, node, id, flags, jitter, a6, name, cull);
     BYTE* elem = view - 0x20;
+    if (g_config.passProfile) passprof::NotePass(elem, (uint32_t)id, name);
     BYTE* owner = *(BYTE**)(elem + 8);  // the culling view the engine found in this frame's list, or null
     if (!owner) return view;
     void* own = *(void**)(owner + g_cullLightOff);

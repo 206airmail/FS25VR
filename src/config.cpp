@@ -84,6 +84,7 @@ const Key kKeys[] = {
     {L"startInVr", kBool, &C.startInVr, 0, 1, true},
     {L"flatDisplay", kInt, &C.flatDisplay, 0, 2, true, kLive},  // read at each VR / flat switch
     {L"profile", kBool, &C.profile, 0, 1, false},
+    {L"passProfile", kBool, &C.passProfile, 0, 1, false},  // expert, ini only (restart)
     {L"forceRender", kBool, &C.forceRender, 0, 1, false},
     {L"debugEyeCant", kFloat, &C.debugEyeCant, -30.0f, 30.0f, false},
     {L"deferPatches", kBool, &C.deferPatches, 0, 1, false},

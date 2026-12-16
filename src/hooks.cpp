@@ -6,6 +6,7 @@
 #include "game.h"
 #include "display.h"
 #include "upscaler.h"
+#include "passprofile.h"
 #include "sync.h"
 
 #include <windows.h>
@@ -163,6 +164,7 @@ void LateGameInit()
     InstallGamePatches(true);
     InstallEyeSync(true);
     InstallDisplayPlanes(true);
+    passprof::Install();
     InstallUpscalerHooks(true);
     InstallUpscalerTargetWatch(true);
     CheckProfileDir();

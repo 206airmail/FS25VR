@@ -31,6 +31,7 @@ add_library(dinput8 SHARED
     src/display.cpp
     src/upscaler.cpp
     src/profile.cpp
+    src/passprofile.cpp
     src/foveation.cpp
     src/depth.cpp
     src/mvec.cpp

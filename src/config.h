@@ -49,6 +49,7 @@ struct Config {
     bool  submitDepth     = false;  // each eye's scene depth (the DLSS depth input) goes to the runtime with the eyes (XR_KHR_composition_layer_depth, depth.h)
     int   turnReprojection = 1;     // headset smooths turns: 0 off, 1 on foot, 2 also vehicles/other cameras
     bool  profile         = false;  // GPU timestamps + per-frame CSV
+    bool  passProfile     = false;  // expert: GPU time of each engine render pass, logged every 10 s (passprofile.h)
     bool  forceRender     = false;  // debug: do the full VR copy even when the headset is idle
     int   displayPlanes   = 0;      // experimental: 1 = IDisplay pass-through probe, 2 = two planes side by side, 3 = 2 + plane origin offset,
                                     // 4 = headset: both eyes in one frame (falls back to alternating eyes)
