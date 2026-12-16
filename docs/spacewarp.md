@@ -476,6 +476,14 @@ and textures are made only then (`warp::WantInterp(true)`). 0: the extrapolation
   n-1's texels go on with it: what n hides, or shows smaller. `ifill`: what neither shows.
 - `iwarp`: the layers as in `warp`, each sampled in both images and blended by time; an image counts less the
   more of something nearer covers the surface there or is mixed into it.
+- `icurve`: the way between the two ends. The change of n's motion over the surface around a texel says how it turns
+  in the image from n-1 to n; the texel then goes along that arc (`Back`), both ends exact, instead of the chord, on
+  which the rim of a steering wheel shrinks (25 to 30 degrees a game frame in 20261215-202709). 0 (straight) where the
+  change does not fit a turn or the arc would be under half a texel off.
+- A texel of n-1 goes on only if n shows it or something nearer at the end of its way. Else its motion was not found (n
+  placed the surface elsewhere) and it would be drawn twice: the broken second rim outside the wheel.
+- With the interpolation the field's limit is 0.25 uv per game frame instead of 0.08 (both ends are known; the rim moves
+  up to 0.15). Dumps made before have the rim's motion cut at 0.08: their replays show a dent in it.
 - Shading in place: a turning tube's highlight does not turn with its surface. `iflow` compares the two
   images along the motion and in place, over the surface around the texel (also where one frame hides it);
   where in place fits clearly better, the colour is taken at the pixel itself, the outline still moves.
@@ -488,7 +496,7 @@ and textures are made only then (`warp::WantInterp(true)`). 0: the extrapolation
   share is printed). "Field 2 continued" scales pair 2's field to the gap and uses nothing of pair 1, but its
   half is where pair 2's texels truly were then: no chord error, so an optimistic bound. Both continue pair 0's
   field for what pair 2 hides. The gap is twice as long as in play, and the extrapolation bridges only one game
-  frame. All are scored over the pixels both pairs see. A motion over 255 texels over the gap gets no mark.
+  frame. All are scored over the pixels both pairs see. A motion over 511 texels over the gap gets no mark.
   `-score <dir>` scores another method's `middle_left.png` / `middle_right.png` (source image size, seen from pair 1's
   eye) in the same way.
 - `play01_*`, `play12_*`: first | extrapolated | interpolated | second at the headset frames' steps (no truth).
@@ -498,9 +506,15 @@ Result (reel crops, left eye, middle: mean error / pixels more than 30 off):
 
 | dump | blend | extrapolated | fields 2 + 1 | field 2 continued |
 |---|---|---|---|---|
-| 202815 | 13.4 / 16.8% | 11.2 / 10.3% | 7.0 / 4.7% | 7.1 / 4.7% |
-| 202730 | 23.2 / 26.5% | 14.0 / 12.4% | 6.6 / 4.0% | 6.2 / 3.6% |
+| 202815 | 13.4 / 16.8% | 11.2 / 10.3% | 7.1 / 4.9% | 6.9 / 4.5% |
+| 202730 | 23.2 / 26.5% | 14.0 / 12.4% | 6.4 / 3.7% | 5.8 / 2.9% |
 | 202746 | 19.5 / 23.7% | 9.8 / 7.6% | 5.3 / 2.1% | 5.4 / 2.1% |
+| 202709, steering wheel | 20.5 / 22.8% | 48.1 / 43.4% | 18.0 / 15.5% | 27.5 / 24.3% |
+| 202700, steering wheel | 24.6 / 29.0% | 35.0 / 30.5% | 11.0 / 9.3% | 17.4 / 14.2% |
+
+(The wheel turns 50 to 60 degrees over the doubled gap; "continued" is a guess along the tangent there. `warptest <out
+dir> -wheel` compares a drawn wheel at 20, 40 and 60 degrees per game frame, steady, starting and stopping, with the
+exact picture: 0.1 to 1.5 mean error, at most 1.2% of pixels more than 30 off; the 50/50 blend 4.3 to 7.3, up to 5.1%.)
 
 In the game (src/xr.cpp `PlanInterp`, `warp::InterpAt`; `warptest - -timeline` checks the timing without a game):
 - Timeline: when n is due, its first headset frames show n-1 + 1/3, + 2/3, n at 30 fps, n-1 + 1/2, n at 45 fps (90 Hz).
@@ -518,8 +532,8 @@ In the game (src/xr.cpp `PlanInterp`, `warp::InterpAt`; `warptest - -timeline` c
   last steps). Should the game draw over n-1 anyway, n is shown
   plain from there on ("drawn over"); a set is never read after that: the choice, the recording and the submit are
   under the state lock, and each queue waits for the other's fence (the copy marks both pairs' sets as read).
-  Video memory at 3048x2544 with 2032x1696 fields: 62 MB of images, 55 MB of fields, 83 MB for the passes' own
-  textures, 28 MB of depth with submitDepth: 200 to 228 MB more.
+  Video memory at 3048x2544 with 2032x1696 fields: 62 MB of images, 55 MB of fields, 110 MB for the passes' own
+  textures, 28 MB of depth with submitDepth: 227 to 255 MB more.
 - Shown plain, at once, with the reason in the 10 s lines: the first pair after a start, menu, camera cut, history reset or
   recentre and the one after it (n-1 has no field), pairs that are not successive game frames, the HUD changing
   between its layer and the eyes, fields of two sizes. Both eyes always go the same way.
@@ -532,5 +546,5 @@ In the game (src/xr.cpp `PlanInterp`, `warp::InterpAt`; `warptest - -timeline` c
 
 The flecks, torn tines and smeared ground are mostly gone. Left: short dashes beside a sharp highlight on a dark
 tube, ragged tine edges where a tine turns end-on within the frame. Cost (`-time`, RTX 5080, both eyes, the fastest of
-300 runs, not optimized): 3.6 ms (bars over the tube) and 4.2 ms (thin bars), against 1.0 to 1.1 and 0.7 to 0.8 ms
+300 runs, not optimized): 3.9 ms (bars over the tube; 3.6 before `icurve`), against 1.0 to 1.1 ms
 for the extrapolation.

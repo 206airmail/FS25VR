@@ -8,6 +8,7 @@
 //   warptest <out dir> -debug       the debug view instead of the warped image
 //   warptest <out dir> -d3ddebug    with the D3D12 debug layer (its messages are printed)
 //   warptest <out dir> -time        GPU time of both eyes at 2032x1696 -> 3048x2544
+//   warptest <out dir> -wheel       the interpolation of a fast turning steering wheel against the exact picture
 //   warptest - -timeline            which step between which frames the headset shows (warp::InterpAt), with checks
 //   warptest <out dir> -dumptest    the screenshot key's warp dump, written by src/shot.cpp from synthetic
 //                                   frames, replayed: must be bit-equal
@@ -92,17 +93,22 @@ struct Layer {
     V2    pos0{}, vel{};              // at t = 0, per game frame
     float rot0 = 0, omega = 0;        // radians, per game frame
     float growth = 0;                 // scale(t) = 1 + growth * t
+    float before = 1;                 // the rotation before t = 0: this much of omega (starts, stops)
+    float squash = 1;                 // seen at a slant: y on the screen by this much
+
+    float Angle(float t) const { return rot0 + omega * (t < 0 ? before : 1) * t; }
 
     V2 ToLocal(V2 p, float t) const
     {
-        const float a = -(rot0 + omega * t), s = 1 + growth * t;
-        const V2 q = p - V2{pos0.x + vel.x * t, pos0.y + vel.y * t};
+        const float a = -Angle(t), s = 1 + growth * t;
+        V2 q = p - V2{pos0.x + vel.x * t, pos0.y + vel.y * t};
+        q.y /= squash;
         return {(cosf(a) * q.x - sinf(a) * q.y) / s, (sinf(a) * q.x + cosf(a) * q.y) / s};
     }
     V2 ToScreen(V2 l, float t) const
     {
-        const float a = rot0 + omega * t, s = 1 + growth * t;
-        return V2{pos0.x + vel.x * t, pos0.y + vel.y * t} + V2{(cosf(a) * l.x - sinf(a) * l.y) * s, (sinf(a) * l.x + cosf(a) * l.y) * s};
+        const float a = Angle(t), s = 1 + growth * t;
+        return V2{pos0.x + vel.x * t, pos0.y + vel.y * t} + V2{(cosf(a) * l.x - sinf(a) * l.y) * s, (sinf(a) * l.x + cosf(a) * l.y) * s * squash};
     }
 };
 
@@ -976,7 +982,10 @@ double TwoFrames(std::vector<uint8_t>& f2, const std::vector<uint8_t>& f1, std::
             get(f2, x, y, a);
             const float ux = (x + 0.5f) / w, uy = (y + 0.5f) / h, z = 1 / std::max(a[2], 1e-6f);
             const float p[4] = {(v.tanCur[0] + (v.tanCur[1] - v.tanCur[0]) * ux) * z, (v.tanCur[3] + (v.tanCur[2] - v.tanCur[3]) * uy) * z, -z, 1};
-            float q[3] = {}, m[2] = {a[0] * (k2 - 1), a[1] * (k2 - 1)}, best = 0.06f;
+            float q[3] = {}, m[2] = {a[0] * (k2 - 1), a[1] * (k2 - 1)};
+            // (what moves fast across the view may as fast come closer: a turning wheel's rim)
+            const float most = std::min(0.06f + hypotf(a[0] * (v.tanCur[1] - v.tanCur[0]), a[1] * (v.tanCur[3] - v.tanCur[2])), 0.3f);
+            float best = most;
             for (int i = 0; i < 3; i++)
                 for (int j = 0; j < 4; j++) q[i] += v.rel[i][j] * p[j];
             if (middle && q[2] < -1e-4f) {
@@ -987,10 +996,11 @@ double TwoFrames(std::vector<uint8_t>& f2, const std::vector<uint8_t>& f1, std::
                     if (sx < 0 || sy < 0 || sx >= (int)w || sy >= (int)h) continue;
                     get(f1, sx, sy, b);
                     const float d = fabsf(b[2] * -q[2] - 1);
+                    if (d >= 0.06f && hypotf(b[0] - a[0], b[1] - a[1]) > 0.6f * hypotf(a[0], a[1])) continue;
                     if (d < best) best = d, m[0] = b[0], m[1] = b[1];
                 }
             }
-            if (best == 0.06f) alone++;
+            if (best == most) alone++;
             a[0] += m[0], a[1] += m[1];
             if (a[3] >= 0.75f) a[3] *= k2;
             put(f2, x, y, a);
@@ -1465,10 +1475,78 @@ int Timeline()
     return bad ? 1 : 0;
 }
 
+// A steering wheel (rim, three spokes, a hub with a mark) over moving ground, interpolated against the exact
+// picture: turning steadily, starting and stopping within one game frame, as at the steering stops.
+int Wheel(const std::string& dir)
+{
+    warp::WantInterp(true);
+    if (!warp::Init(g_dev, kColour, g_q, g_q)) return 2;
+    CreateDirectoryA(dir.c_str(), nullptr);
+    printf("error (0..255) and %% of pixels more than 30 off, over the case: interpolated | 50/50 blend\n");
+    int bad = 0;
+    const struct { const char* name; float before, now; } kinds[] = {{"steady", 1, 1}, {"starts", 0, 1}, {"stops", 1, 0}};
+    for (float deg : {20.0f, 40.0f, 60.0f})
+        for (const auto& kind : kinds) {
+            Layer w;
+            w.inside = [](V2 p) {
+                const float r = hypotf(p.x, p.y);
+                if (r < 42 || (r > 148 && r < 168)) return true;
+                if (r >= 168) return false;
+                for (int k = 0; k < 3; k++) {
+                    const float a = 0.5f + k * 2.0944f;
+                    if (p.x * cosf(a) + p.y * sinf(a) > 0 && fabsf(-p.x * sinf(a) + p.y * cosf(a)) < 8) return true;
+                }
+                return false;
+            };
+            w.colour = [](V2 p) {
+                const float r = hypotf(p.x, p.y);
+                if (r < 34) return p.x > 4 && fabsf(p.y) < 9 ? V3{0.05f, 0.05f, 0.05f} : V3{0.65f, 0.7f, 0.75f};
+                return V3{0.04f, 0.04f, 0.05f};
+            };
+            w.iz = [](V2) { return 1.6f; };
+            w.pos0 = {300, 225};
+            w.rot0 = 0.3f;
+            w.squash = 0.88f;
+            // omega: the motion n-1 -> n (t 0 -> 1); before: that of the game frame before, in parts of it
+            const float turn = deg / 57.29578f;
+            w.omega = kind.now ? turn : 1e-6f;
+            w.before = kind.now ? kind.before : turn / 1e-6f;
+            const Scene s{"wheel", 1, {GroundLayer(0.2f, {9, 3}), w}};
+            Textures t[2];
+            for (int i = 0; i < 2; i++) {
+                const Inputs in = MakeInputs(s, kW, kH, kW * 2 / 3, kH * 2 / 3, 1 + i, (float)i);
+                t[i] = MakeTextures(in, kColour, i);
+                if (!warp::RecordField(g_cl, i, 0, FieldIn(in, t[i]))) return printf("RecordField failed\n"), 2;
+                Submit();
+            }
+            const auto a = Render(s, kW, kH, 0), b = Render(s, kW, kH, 1);
+            auto blend = a;
+            for (size_t i = 0; i < blend.size(); i++) blend[i] = ((a[i] >> 1) & 0x7f7f7f7f) + ((b[i] >> 1) & 0x7f7f7f7f);
+            printf("%2.0f degrees, %s:", deg, kind.name);
+            for (float f : {1 / 3.0f, 0.5f, 2 / 3.0f}) {
+                if (!warp::RecordInterp(g_cl, 0, 1, 0, t[0].image, t[1].image, kColour, t[1].rtv, kW, kH, f, false)) return printf("RecordInterp failed\n"), 2;
+                Submit();
+                const auto res = Crop(Download(t[1].out, kW, kH)), truth = Crop(Render(s, kW, kH, f));
+                double e[3], m[3];
+                Compare(res, truth, truth, e);
+                Compare(Crop(blend), truth, truth, m);
+                printf("   f %.2f: %5.2f %5.2f%% | %5.2f %5.2f%%", f, e[0], e[2], m[0], m[2]);
+                if (e[0] > 2 || e[2] > 1.5) bad++;
+                const std::string name = dir + "\\wheel" + std::to_string((int)deg) + "_" + kind.name + "_" + std::to_string((int)(f * 100));
+                SavePng(name + "_truth.png", truth, kCropW, kCropH);
+                SavePng(name + "_interpolated.png", res, kCropW, kCropH);
+            }
+            printf("\n");
+            for (Textures& x : t) Free(x);
+        }
+    printf(bad ? "wheel: FAILED (%d pictures too far off)\n" : "wheel: OK\n", bad);
+    return bad ? 1 : 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc > 2 && !strcmp(argv[2], "-timeline")) return Timeline();
-    if (argc < 2) return printf("warptest <out dir> [-only <text>] [-debug] [-d3ddebug] [-time | -dumptest]\nwarptest -replay <dir> [-out <dir>] [-crop x y w h] [-f x] [-debug] [-d3ddebug]\nwarptest -replay <dir> -interp [-score <dir>] [-worldscale x] [-out <dir>] [-crop x y w h] [-f x] [-debug]\n"), 1;
+    if (argc < 2) return printf("warptest <out dir> [-only <text>] [-debug] [-d3ddebug] [-time | -dumptest | -wheel]\nwarptest -replay <dir> [-out <dir>] [-crop x y w h] [-f x] [-debug] [-d3ddebug]\nwarptest -replay <dir> -interp [-score <dir>] [-worldscale x] [-out <dir>] [-crop x y w h] [-f x] [-debug]\n"), 1;
     const bool replay = !strcmp(argv[1], "-replay");
     if (replay && argc < 3) return printf("-replay <dir>\n"), 1;
     const std::string dir = argv[replay ? 2 : 1];
@@ -1476,7 +1554,7 @@ int main(int argc, char** argv)
     ro.dir = dir;
     ro.out = dir + "\\replay";
     std::string only;
-    bool debugView = false, d3dDebug = false, time = false, dumpTest = false;
+    bool debugView = false, d3dDebug = false, time = false, dumpTest = false, wheel = false;
     for (int i = replay ? 3 : 2; i < argc; i++) {
         const std::string a = argv[i];
         if (a == "-only" && i + 1 < argc) only = argv[++i];
@@ -1484,6 +1562,7 @@ int main(int argc, char** argv)
         else if (a == "-d3ddebug") d3dDebug = true;
         else if (a == "-time") time = true;
         else if (a == "-dumptest") dumpTest = true;
+        else if (a == "-wheel") wheel = true;
         else if (a == "-interp") ro.interp = true;
         else if (a == "-score" && i + 1 < argc) ro.score = argv[++i];
         else if (a == "-worldscale" && i + 1 < argc) ro.worldScale = (float)atof(argv[++i]);
@@ -1503,6 +1582,7 @@ int main(int argc, char** argv)
         return ro.interp ? Interpolate(ro) : Replay(ro, &worst);
     }
     if (dumpTest) return DumpTest(dir);
+    if (wheel) return Wheel(dir);
     warp::WantInterp(time);
     if (!warp::Init(g_dev, kColour, g_q, g_q)) return 2;
     if (time) return Time(only);
