@@ -31,6 +31,7 @@ VRMod.KEY_ACTIONS = {
     FS25VR_SSAO = "onSsaoAction",
     FS25VR_PROJECTION = "onProjectionAction",
     FS25VR_SETTINGS = "onSettingsAction",
+    FS25VR_SCREENSHOT = "onScreenshotAction",
 }
 -- With both eyes in one frame the bridge shows the HUD on its own panel in front of you (hudLayer
 -- in fs25vr.ini; api.hudLayer()). Otherwise the HUD is drawn flat into each eye's image, at the
@@ -1715,6 +1716,19 @@ function VRMod:onRecenterAction()
     if self.api ~= nil then
         self.api.recenter()
         self:showMessage("VR view recentred")
+    end
+end
+
+-- Saves the next few headset frames exactly as the headset gets them (both eyes, spacewarp frames
+-- included) as PNG files; the bridge logs the folder. No message on success: it would be in the shots.
+function VRMod:onScreenshotAction()
+    if self.api ~= nil and self.api.screenshot ~= nil then
+        local ok, msg = self.api.screenshot()
+        if ok then
+            log("VR screenshot: %s", tostring(msg))
+        else
+            self:showMessage("VR screenshot not taken: " .. tostring(msg))
+        end
     end
 end
 

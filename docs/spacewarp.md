@@ -2,10 +2,11 @@
 
 ## Status: works
 
-The gather warp (section 2, "Built so far" below; src/warp.cpp, the spacewarp parts of src/xr.cpp,
-the captures in src/mvec.cpp and src/depth.cpp) works in the user's tests: the world moves smoothly
-between game frames in vehicles, the cab stays put, no smear, thin parts are not doubled and a reel's
-cut-outs stay closed. The forward splat is not built.
+The warp is a forward splat (section 2, "How it is built" below; src/warp.cpp, the spacewarp parts of
+src/xr.cpp, the captures in src/mvec.cpp and src/depth.cpp). Before it a backward search (gather) was
+in use; in the user's tests it moved the world smoothly between game frames, kept the cab put and thin
+railings single, but lost, doubled and tore the parts of a turning reel. The splat is checked offline
+(tests/warptest.cpp, "Offline test"); not yet in the game.
 
 Settings:
 - `spacewarp`: a player setting, default 2 (on), on the VR settings screen as Spacewarp Off / On
@@ -33,13 +34,15 @@ Known limits:
   every pair without new vectors and depth for both planes or with unusable ones is not warped (`SpacewarpField`'s
   reason in the `spacewarp:` lines) and is submitted as without spacewarp (depth layer, turn
   correction), a lasting reason at once.
-- A thin fast part (a reel's tines) may lag slightly behind its place: a hole is never filled from
-  far behind the part, it keeps the part as rendered (see "White boxes" and "Thin parts" below).
-- The trailing edge of a part moving over a far background is stretched by its disocclusion width.
+- A disocclusion wider than a few pixels is a stretched copy of the background beside it.
+- A part that rotates fast is moved along its linear vectors (it grows by the second-order term); the
+  image's antialiased edge pixels go with the part, so a one-pixel fringe of the old background can
+  show around it. The depth and vectors are jittered by up to half a texel against the DLSS image, not
+  corrected for.
 - The game's Volumetric Fog Quality 'High' corrupts the left eye with or without spacewarp (#57).
 
 Logs: the 10 s stats block has a `spacewarp:` line (pairs and headset frames warped, GPU cost of
-the field pass and the warp) and the search line; with `spacewarp=1` or `2` an `mvec:` summary per
+the field pass and the warp) and the splat line; with `spacewarp=1` or `2` an `mvec:` summary per
 plane about every 10 s.
 
 ## The problem
@@ -125,30 +128,19 @@ slots x the headset period; free-running: their own predicted times), not a cons
 ### 2. The warp (forward extrapolation)
 
 Displacement at the headset frame: `d(p) = v(p) * dt`, `dt = displayTime(headset frame) -
-displayTime(the frame was rendered for)`, clamped to ~0..60 ms (beyond that a hitch is better shown
-as a hitch). Forward extrapolation is a scatter problem (each source pixel goes somewhere);
-a plain gather of `v` at the destination smears edges. Proposed, all at render resolution for the
-field and display resolution only for the final fetch:
+displayTime(the frame was rendered for)`, clamped to 0..60 ms (beyond that a hitch is better shown as a
+hitch). Forward extrapolation is a scatter: each source pixel goes somewhere. A backward search (p with
+p + d(p) = uv, from p0 = uv) cannot replace it: on a static pixel p0 is a solution, so a part that
+arrives there is never tried (its leading half, or a whole bar thinner than its displacement, is
+lost), and behind it the old part is kept (doubled). So the field is splatted, at render resolution,
+and the image is fetched at display resolution from what the splat has around each pixel:
 
-1. Splat (compute, render res, one thread per source pixel): target `q = p + d(p)`; write
-   `InterlockedMax(packed(depth(p), p))` into a uint64 buffer at `q` (with depthInverted = 1, which
-   the game uses, the larger depth is nearer, so the nearest source wins: depth orders occlusion;
-   standard Z would use InterlockedMin). A uint32 cannot hold depth plus a 22-bit pixel index, so
-   this needs 64-bit typed UAV atomics (SM 6.6, check device support) or two passes (depth max,
-   then the index of the sample matching it). Optionally 2x2 splat to avoid cracks.
-2. Fill (compute, render res): empty targets are disocclusions (the world revealed behind the
-   railing on its trailing side). Fill from the neighbour (small search, e.g. 8 taps in a ring) with
-   the FARTHEST depth (background), not the nearest, so the railing is not stretched into the hole.
-   Result: a backward offset field `src(q) - q`.
-3. Resolve (pixel shader, display res, one full-screen pass per eye): sample the eye image (the DLSS
-   output in the staging texture) at `q + offset(q * renderScale) / renderScale`, bilinear. This pass
-   replaces the plain staging -> swapchain `CopyResource` for the eye chains.
+1. Splat (compute): each field texel goes to the (up to four) target texels around its landing point,
+   `InterlockedMax(nearness 14 bits | source offset 18 bits)` into an R32_UINT texture, nearest wins.
+2. Rims and fill (compute): target texels nothing (clean) landed on get a source texel to fill from.
+3. Resolve (pixel shader, one full-screen draw per eye; replaces the plain staging -> swapchain copy).
 
-Cheaper fallback if the splat is too costly: gather with 2-3 fixed-point iterations
-(`q0 = q - v(q) dt`, `q1 = q - v(q0) dt`, ...) plus a depth-nearest 3x3 dilation of `v`. Fewer passes,
-no atomics, more edge artefacts. Start with the gather to prove the pipeline, then add the splat.
-
-`dt == 0` (the headset frame the image was made for) skips the field passes and is the plain copy.
+`dt == 0` (the headset frame the image was made for) is the plain copy.
 
 ### 3. Where it runs
 
@@ -164,7 +156,7 @@ warp of a held pair reads the vectors of that pair, not of the frame the game is
 
 Swapchain images are handed out as render targets, so the resolve is a full-screen draw into the
 image's RTV (like src/blit.cpp), not a UAV write; the splat/fill buffers are our own UAV textures.
-The pass needs the compositor thread to have a root signature / PSO / descriptor heap of its own
+The passes need the compositor thread to have a root signature / PSO / descriptor heap of its own
 (today it only records copies).
 
 ### 4. Interactions
@@ -196,7 +188,7 @@ Render res ~2032x1696 = 3.4 Mpx per eye; display (DLSS output) ~3048x2544 = 7.8 
 - resolve: 7.8 Mpx per eye, one bilinear fetch + one field fetch: ~0.15 ms per eye (it replaces a
   copy of the same size, ~0.05 ms).
 Total ~1-1.5 ms of GPU per headset frame (~10-15% of an 11.1 ms frame), on the compositor's queue,
-competing with the game. The gather fallback is about half. Memory: per staging set and eye one
+competing with the game. (Measured: "Offline test" below.) Memory: per staging set and eye one
 R16G16F vector copy (14 MB) and one depth copy (already there), plus two render-res field buffers.
 
 ### 6. Open risks
@@ -220,39 +212,85 @@ R16G16F vector copy (14 MB) and one depth copy (already there), plus two render-
    worst). Phase 2's per-staging-set copies must be ordered by fences (the game fence the eye
    staging already uses), never by time.
 
-## Built so far (phase 2, first version: gather)
+## How it is built
 
 Run-1 findings it relies on (spacewarp=1 log, 2026-11-30): R16G16_FLOAT vectors at render size,
 mvecScale = 1/size (pixels), cameraMotionIncluded 1, not jittered or dilated, depthInverted 1, the
 measured centre motion matches clipToPrevClip in the row-vector form, direction current -> previous
 (`uv_prev = uv + mv * mvecScale`), and no sign of the other eye's camera being used as "previous".
 
-- Field pass (game queue, at Present, per pair and eye, render resolution; `warp::RecordField`):
-  in a 3x3 neighbourhood the nearest texel by depth (1/distance, so either depth direction works),
-  then `field = headFlow - mv * mvecScale` (uv per game frame, previous -> current, relative to the
-  head), clamped to 0.08 uv; non-finite, invalid-value or absurd (> 0.5 uv) vectors give 0.
-  `headFlow` reprojects the texel's view position (depth + the plane's tangents) with the relative
-  eye pose current -> previous (the previous two-plane frame's `eyePose`, translation x worldScale)
-  and the previous frame's tangents. Written into a per-staging-set, per-eye R16G16_FLOAT texture,
-  ordered by the game fence (`Published::warpWritten`, also in `PairDone`).
-- Warp (compositor queue, every headset frame, per eye; `warp::RecordWarp`): a full-screen draw into
-  the swapchain image instead of the copy, `f = clamp(displayTime(headset frame) - displayTime(pair),
-  0, 60 ms) / dtGame` (at most 3), three fixed-point steps `d = f * field(uv - d)` (|d| at most
-  0.06 uv), then the image at `uv - d` (bilinear, clamped to the image). f < 0.01 is the plain copy. When no new pair is due the shown pair is warped again
-  into a fresh swapchain image (`SwRewarpSet`), so held / resubmitted frames move.
+- Field pass (game queue, at Present, per pair and eye, render resolution; `warp::RecordField`): per
+  texel `field = headFlow - mv * mvecScale` (uv per game frame, previous -> current, relative to the
+  head), clamped to 0.08 uv; non-finite, invalid-value or absurd (> 0.5 uv) vectors give 0. `headFlow`
+  reprojects the texel's view position (depth + the plane's tangents) with the relative eye pose current
+  -> previous (the previous two-plane frame's `eyePose`, translation x worldScale) and the previous
+  frame's tangents. Not dilated: a splat must move exactly the texels of a part. Written into a
+  per-staging-set, per-eye R16G16B16A16_FLOAT texture (motion, 1/distance, flag), ordered by the game
+  fence (`Published::warpWritten`, also in `PairDone`). The flag: rim = beside (3x3) a nearer texel
+  that moves differently relative to the head (as the warp moves both; over 0.75 texel per game
+  frame; when under 2 texels, only if 3% nearer: a rotating part's own rows are a little nearer each
+  and move a little differently, and taking them for
+  rims cut serrations into the reel's tines' leading edges, 191800), stored as that speed (texels per game frame,
+  the largest of them; so >= 0.75); 0.5 = edge, beside one far behind it (1/distance under 90%); 0 =
+  clean. The warp counts a rim as one only once f x its speed passes half a texel (the part has moved
+  off it); before, it is a mixed texel (0.5) that shows what is there, so f = 0 is the image exactly.
+  The image's antialiased edge reaches into both, so their colour
+  is mixed with another surface's.
+- Warp (compositor queue, every headset frame, per eye; `warp::RecordWarp`): `f = clamp(displayTime(headset
+  frame) - displayTime(pair), 0, 60 ms) / dtGame` (at most 3); f < 0.01 is the plain copy. When no new
+  pair is due the shown pair is warped again into a fresh swapchain image (`SwRewarpSet`), so held /
+  resubmitted frames move. Total displacement at most 0.06 uv. The lists are direct ones, so the compute
+  passes sit in the same list before the draw; the splat texture (one per eye, R32_UINT, the vector
+  texture's size) is cleared, written and read within it.
+  - `splat`: see section 2. A moving surface that goes on behind something nearer and narrow (a bar behind
+    a tine: seen again within 14 texels on its other side) is also splatted where its hidden part comes out, as a rim
+    texel with the colour of its edge: else the static ground lands there and cuts the bar (191721). A rim texel keeps its place in depth (it hides what is behind it) but is
+    marked (bit 18 clear) and not shown as it is: a clean texel of the same surface close by replaces it
+    (`rims`), else it stays. Without this the outline of every part stays behind when it moves away
+    (measured offline: g 2.5 -> 6% bad pixels).
+  - Edges (`warp`, per surface): where the coverage is partial, the share of the image's pixel that is the
+    surface is taken from its colour between the surface's (one texel in, across the coverage's
+    gradient) and what was behind it in the source (1.5 texels out); the pixel minus that background
+    share goes with the surface and the rest is the new background. So the antialiased edge moves with
+    the part at display resolution instead of a texel-sized staircase of the coverage; with too little
+    contrast (squared colour difference under 0.01) the coverage fade below is kept. The share is at
+    least smoothstep(0.7, 1, coverage); a bound from above by the coverage (within 0.35, or 4 x
+    coverage, or smoothstep(0, 0.5, coverage)) measured worse on the dumps.
+  - A surface that lands around the pixel but does not cover it is not taken as its background (the
+    stretched edge of a moving tine left dark specks behind it; also one the edge share drops when it is the nearest, with nothing drawn yet), unless
+    nothing else is around (no surface covers the pixel in part either); a stretched hole fill is sampled only
+    where its bilinear footprint is that surface and no rim texel, else at the fill texel itself.
+  - `fill`: for a hole, in eight directions (up to 50 texels) the first texel something landed on. A
+    candidate whose surface, followed back to the source, is hidden by something nearer is the
+    background uncovered; one that just ends there is the part itself and only the last resort. The
+    closest wins, with a surface far behind what hid it (under 70% of its 1/distance) at 1.5 times its
+    distance, so a tine or bar leaving the reel's tube does not uncover the ground. A candidate whose
+    source point is its own mixed edge texel (flag 0.5; not a rim, which says the surface goes on behind
+    something nearer) ends there too (a hole ahead of a tine's leading
+    edge, where the next tine was, took the tine's edge). A mixed texel
+    decides the surface but not the colour (the closest clean one of that surface).
+  - `warp`: the solid splat texels of the 2x2 around the pixel, nearest first: source point `p = x -
+    d`, d refined by a bilinear read of the field texels that move with that surface (`Cover`, twice:
+    the second read from the first's point); the
+    share of them is the coverage, and 0.02..0.3 of it is faded, so an edge is at display resolution
+    and takes the image's antialiased pixels with it (wider or narrower fades, and sampling drawn into
+    the part, were worse offline on thin tines). What is left uncovered is the fill of a hole or rim
+    texel beside the pixel, or another surface in the 4x4 around it: the source point where the surface
+    is seen there, else its boundary stretched (`FillColour`; mirroring was worse).
+  - "moves alike" (`Same`): displacement within 0.75 texel, or within 2 texels at 1/distance within 3%
+    (strong gradients: ground close by, a rotation).
 - Warped pairs are submitted with the plain eye pose (no turnReprojection yaw) and without depth
   (the submitted depth would be the unwarped image's). The HUD / menu layers are untouched.
 - Not warped (shown exactly as without spacewarp, reason logged on change as `spacewarp: not
   warping: ...`): no new vectors or depth for both planes, constants unreadable, `reset`, no camera
   motion in the vectors, 3D / orthographic vectors, no mvecScale, no previous two-plane frame (the
-  frame before must be the previous one), recentred, game frame interval outside 4..100 ms, head
+  frame before must be the previous one), recentred, game frame interval outside 4..150 ms, head
   pose jump (> 20 deg or 25 cm between frames), field pass not recordable.
 - 10 s line `  spacewarp: N pairs warped, M not (last reason), headset frames warped (re-warps of a
   held pair), GPU field pass / warp ms` (timestamp queries on both queues).
 
-Known limits of this version: gather artefacts at depth edges (the railing's trailing edge smears
-a little instead of revealing the world behind it; the splat + fill of section 2 is the fix); a HUD
-drawn into the eye images (hudLayer off) is warped with the scene behind it; no acceleration term.
+A HUD drawn into the eye images (hudLayer off) is warped with the scene behind it; there is no
+acceleration term.
 
 ### Second revision (after the first user test, 2026-11-30)
 
@@ -281,7 +319,8 @@ cab structures still smearing on turns. Changes:
 - Expert `spacewarpDebug=1` (fs25vr.ini only): the eyes show the field instead of the warped image:
   red = sideways, green = up/down motion per game frame relative to the head (full at 1/50 of the
   view), over a dim grey copy of the image; black = no motion. The cab should be black, the world
-  coloured while driving or turning, the sky coloured only while the vehicle turns.
+  coloured while driving or turning, the sky coloured only while the vehicle turns. Blue = a hole filled
+  from the background, magenta = nothing found (the pixel's own source).
 
 The acquire -> release paths were audited for black flashes: every released eye image is written in
 that headset frame (a warp, or the copy it falls back to); an image that nothing is recorded into is
@@ -327,75 +366,195 @@ frame. With spacewarp=1 or 2 the vectors are read back (9 rows) for the summary 
 quarter of the extent is logged about a second later as `mvec: GUARD implausible vectors: plane N ...`
 (60 at most): garbage vectors fed to DLSS at the time of a flash show up there.
 
-### Thin parts doubled on turns (user test, 2026-11-30): depth-ordered backward search
+### What the warp must keep (user tests)
 
-Symptom: in turns, thin vehicle parts (railings, the tines of a combine header) showed twice, side
-by side; thick cab parts were fine. Cause: not a missing dilation (the field pass already takes the
-nearest texel's vector in 3x3), but the warp's plain fixed point `d = f * field(uv - d)`. Beside a
-thin part that does not move (field ~0) in front of a world that does (D = f x its motion), the
-output pixels from D to D + width past the part are a disocclusion: the world they should show was
-behind the part. There the iteration flips between the background (d = D) and the part (d = 0), and
-after an odd number of steps it fetched the part: a second copy of it D away. A bilinear fetch of
-the field also blended the part's motion with the background's at its edges.
+- Thin static parts (railings) in front of a moving world are shown once (0011290's case: offline d).
+- No see-through box in a thin part or the tube behind it (3d083ab's case: offline e).
+- A reel's bars, clamps and tines whole and single over the tube and over far ground, in both
+  directions, and no slits at the rims of its end cap (offline a, b, c, g).
 
-Fix (warp pass only; the gather was kept rather than the splat of section 2 because it needs no
-atomics, no compute pass and no extra buffers per eye, and the failure is in the search, not in
-the gather as such):
-- The field texture is R16G16B16A16_FLOAT: xy the motion as before, z = 1/distance of the (dilated)
-  nearest texel. The warp reads it at the nearest texel (no blending across depth edges).
-- Backward search: candidates p_0 = uv, p_k+1 = uv - f * field(p_k), five of them. A candidate is a
-  solution when p + f * field(p) lands within 0.75 field texel + 15% of its displacement of uv.
-  Depth decides only between layers more than 5% apart in z: a nearer layer's solution wins (a part
-  in front keeps its place); within a layer the later (better converged) solution wins, so smooth
-  surfaces warp as with the plain fixed point.
-- No solution and the candidates span two layers: a disocclusion. It is filled with the source pixel
-  of the farthest candidate (the background side), i.e. the background next to the part; unless
-  that lies far behind uv's own surface (see "White boxes at a fast reel's tines": uv keeps its own
-  pixel). No solution on one surface: the last candidate (the plain fixed point).
-- The field is read at the nearest texel, so the displacement steps at field texel edges (sub-pixel
-  at the usual turn rates; bilinear within a layer would be the next refinement).
-- spacewarpDebug=1 adds blue where a hole was filled (magenta: a hole that kept its own pixel).
-- 10 s line `  spacewarp search (every 256th display pixel, N sampled): moved X%, holes filled from the
-  background Y%, nearest-depth pick differs from the plain fixed point Z%` (counters in the warp
-  pass, read back with the compositor's GPU timer). Z > 0 while turning is the new path changing
-  pixels the old one got wrong; holes should be a small share, near thin parts only.
-- The turn line reads `turn correction: off for warped frames (N headset frames)` when pairs were
-  warped (they are submitted with the plain pose and bypass TurnCorrectedPose).
+10 s line: `spacewarp splat (every 256th display pixel, N sampled): moved X%, a surface blended at
+its edge Y%, holes filled from the background Z%, nothing found (the pixel's own source) W%` (counters in
+the warp pass, read back with the compositor's GPU timer). W should be ~0.
 
-Memory: the field textures double (8 bytes per render-res texel, 6 textures).
+The limits (0.08 uv per game frame, 0.06 uv in all: 183 x 153 pixels of a 3048 x 2544 eye) do not
+explain the lost bars: offline, displacements of 24 pixels at a limit of 72 x 54 lose them with the
+search and keep them with the splat.
 
-### White boxes at a fast reel's tines (user test of 0011290, 2026-11-30): holes held at their own source
+### Offline test
 
-Symptom: where a combine reel's tines (rotating fast, close to the user) cross, a small bright box
-flashed near the tine tips. Log: holes 3.4-5.5% of the sampled pixels (1-2.5% before), so the hole
-fill was busy there. (The "N sampled" count is right: 3048x2544 per eye / 256 x 2 eyes x 615 warped
-headset frames per 10 s = 37 M.)
+tests/warptest.cpp runs the field and warp passes of src/warp.cpp (compiled in as it is) on analytic
+scenes a..g (bars over a tube, both ways, end cap, railing, cut-out, plate, thin bars over far ground) at
+f = 1 and 1.7 with jittered depth and vectors, writes source / truth / result PNGs and error numbers, and
+times both eyes at 2032x1696 -> 3048x2544 (`-time`). Not built by default and not shipped:
+`cmake --build build --target warptest`, then `build\warptest.exe <out dir>`. Another warp.cpp can be
+put under the same test with `-DWARPTEST_SRC=<file>`.
 
-Cause (likely, from the shader; not seen in a capture): in the trailing disocclusion of a moving thin
-part (where the tine was in the source and no longer is) the candidates are p_0 = uv (the tine), p_1 =
-uv - f x the tine's motion (the background past it), p_2 = uv again. The farthest candidate is p_1, a
-whole tine displacement away (tens of pixels at the tips), and the fill fetched its pixel: whatever
-lies there, often the bright sky past the reel, as a box the size of the hole. The static-railing
-case of the previous fix does not do this: there the farthest candidate is uv itself.
+### Replay of in-game captures
 
-A first fix (1728e7c) walked from uv toward the farthest candidate and filled from the first point
-under 95% of the front's 1/distance: no help. A frozen frame (SteamVR overlay, photographed) showed
-it: where the tines rise in front of the reel's centre tube, small rectangles showed the grass far
-behind, through both the tine and the tube (gone with spacewarp=1). The tube is within 5% of the
-tines' 1/distance, so both counted as the front layer and any fill from "behind the front" reached
-the ground: a thin part that should stay visible became a see-through hole.
+With spacewarp running, the screenshot key (Left Alt + P) also dumps what the warp read (src/shot.cpp,
+src/warpdump.cpp), next to the PNG burst in the same folder:
+- `warp.txt`: the header (below).
+- `pair<p>_<left/right>_src.png`: the source (staging) image of game pair p, 24 bit, the stored 8-bit values
+  (not converted; the shaders do not read alpha).
+- `pair<p>_<left/right>_field.f16`: its motion field, the only other thing the warp reads: useW x useH texels,
+  rows from the top, tightly packed, 4 little-endian halves each: forward motion per game frame with the
+  head's own taken out (image uv, x right, y down), 1 / distance (game units), rim flag (rim speed,
+  0.5 edge, 0; dumps made before the speed have 1 for a rim: the replay puts in the speed from the
+  field's own (head-relative) motion around it, `RimSpeeds`, as the field pass does (up to the
+  clamp to the largest shift); a rim that the field pass's present gate (a surface's own gradient)
+  would not make gets its edge flag back; dumps that hold speeds from before that gate, or from the
+  engine's vectors (before the field pass took them relative to the head: they differ by the head's
+  parallax), are not corrected).
+The first 3 game pairs the burst shows, each copied with the first headset frame that comes from it (plain
+or warped); pairs still missing after the burst's last frame come from the next headset frames (at most
+16). Where three fields would pass 200 MB (above about 2400x1700 texels: DLAA), 2 pairs. A burst frame
+from a pair beyond these is listed with pair -1; a pair of larger fields than at the key press (a DLSS mode
+or dynamic resolution change during the burst) is left out and logged. About 115 MB of readback memory and GPU copy per pair at
+3048x2544 with 2032x1696 fields, once per pair, on the compositor's queue; nothing is made or copied
+without the key. On disk about 28 MB per field, 10 to 15 MB per image: some 300 to 350 MB a burst.
 
-Fix (1728e7c's walk removed): a hole never fills from a surface far behind uv's own (the farthest
-candidate's 1/distance under 70% of uv's, i.e. at least ~43% farther; a tighter ratio would catch a
-single receding surface such as grazing ground, where a held patch tears against its warped
-neighbours): such a pixel keeps its own source, the part as rendered. A thin part lags a little
-behind its extrapolated place instead of turning into a hole; the price is that the trailing edge of
-any part moving over a far background (another vehicle, a tree trunk against far terrain on a turn)
-is stretched by its disocclusion width instead of filled with the background. Holes whose
-farthest candidate is on uv's own surface fill from it as before; beside a static railing that is uv
-itself, so the thin-static fix is unchanged. Chosen over "the nearest surface behind, by an absolute
-depth step": the field carries one depth per texel (the 3x3 nearest), so the tube under a tine is
-not reliably visible to the search, and a wrong guess is a hole; holding never shows what is not
-there. spacewarpDebug=1 shows these pixels in magenta; the search line reports them as "(of them X% not
-filled: a moving part kept its own pixel)"; near 100% of the holes while driving past things would
-mean the rule is too general. The counter buffer is now 8 uints (5 in use).
+`warp.txt`, text, one record per line, in this order:
+```
+fs25vr-warpdump 1
+format <DXGI_FORMAT of the source and the warp target>
+maxWarp <largest displacement, uv (warp.cpp kMaxWarp)>
+worldScale <game units per metre> (newer dumps)
+pair <p> frame <game frame number> seq <n> displayTime <XrTime ns> dtGame <s> dtRaw <s>
+eye <p> <0 left, 1 right> use <useW useH> tex <field texture w h> image <w h> pose <orientation xyzw, position xyz (m)> tan <left right bottom top>
+frame <k> pair <p> displayTime <XrTime ns> debug <0/1> warped <left right> f <left right> method <name> prev <p>
+```
+displayTime of a pair: what it was rendered for; of a frame: the headset frame's predicted one. f =
+(frame's - pair's) / dtGame, limited as in xr.cpp; the other constants of the warp are the image size,
+use and maxWarp. dtGame is the game frame interval before the pair (camera placement to camera placement,
+QPC), smoothed; dtRaw the same as measured. pose: the raw LOCAL-space eye pose the pair was rendered from.
+
+What f = 1 means against the next pair (frame number + 1): the field is the motion of the interval
+before its pair, so f = 1 is that motion once more. The next pair is the true image at f = its dtRaw / this
+pair's dtRaw (the replay prints it): exactly 1 only with even frame times and steady motion (the
+simulation's own step is not measured). And the field has no head motion: the warped image is seen from
+pair N's eye pose, pair N+1's from its own. The replay turns the truth into N's orientation and
+frustum (bilinear; the part outside is black and not counted); the head's translation is only
+printed: far surfaces are right, the cab is off by translation / distance. A still head needs neither.
+
+`build\warptest.exe -replay <dir> [-out <dir>] [-crop x y w h] [-f x] [-debug]` runs the real passes on it
+and writes side by side, per pair and eye, source | warped to f = 1 (or x) | truth, and, per burst frame
+and eye, source | in game | replay | truth (default out: `<dir>\replay`). It prints per image the mean
+difference, the share of pixels more than 30 off and the largest difference, within the crop: the
+pair at f = 0 against its own image, at f = 1 against the truth (and the unwarped image against it),
+each burst frame against the captured PNG (at its own f: 0 on the same GPU and driver when the dump is
+complete; the last line
+sums it up and says how many images were compared) and against the truth (meaningful at f near 1). `-f` replaces the
+captured f, `-debug` draws the field as colour. A test of a changed warp.cpp: -DWARPTEST_SRC (it needs
+`warp::GetField`).
+
+`build\warptest.exe <dir> -dumptest` writes dumps of synthetic frames through the same code (shot.cpp, with lists
+that were not submitted between) in three swapchain formats and replays them: bit-equal. Only in the game: the
+xr.cpp side (the copies on the real queues, the real field and image formats, consecutive pairs under
+the frame lock, the poses and times in the header, how late the burst makes headset frames).
+
+Cost (RTX 5080, offline, both eyes, f = 1.7): warp 0.60 ms (end cap), 0.65 ms (railing), 0.82 ms (bars over
+the tube), 0.90 ms (thin bars), each scene tiled over the whole eye, a worst case; the search took 0.55
+ms. Field pass 0.08 ms per pair (before: 0.17 ms).
+
+Issue #62 (g_retired pushed without g_mtx in mvec.cpp `Record`): not a race; the `lock_guard` taken
+before the guards in `Record` is held to the end of the function and covers those pushes. A comment
+there now says so.
+
+### Interpolation between two game frames (`spacewarpInterp`, 2026-12-15)
+
+`warp::RecordInterp` (src/warp.cpp, `kInterpShader`) makes the image between game frames n-1 and n instead of
+pushing one on. With `spacewarpInterp=1` (expert, fs25vr.ini only, default, restart) the bridge shows it; its passes
+and textures are made only then (`warp::WantInterp(true)`). 0: the extrapolation above, nothing else made.
+
+- View: n's eye pose for 0 < f <= 1 (f = 0 returns n-1's image, which needs n-1's pose). The field is relative to the head, so in n's view a point of n at `p` is
+  at `p - (1 - f) v`: the cab (v = 0) stays put, the world moves by its own motion, and the image would be
+  submitted with n's render pose (the runtime corrects the head from there). In n-1's image the point is at
+  `p + HeadFlow(p) - v`, which is the engine's own vector (the head terms cancel).
+- `isplat`: n's texels go back along their motion, and mark which texel of n-1 they are. `iflow`: the
+  motion n-1 -> n of n-1's texels, its own of the frame before corrected by the marks around it. `isplatp`:
+  n-1's texels go on with it: what n hides, or shows smaller. `ifill`: what neither shows.
+- `iplan`: for every texel of the view, where its surface is in the two images and which of them shows it there: not the
+  one where something nearer covers it or is mixed into it. `iwarp`, the only pass at display resolution, reads no
+  field: if the four texels around a pixel move alike (within a texel) and both images show them, it samples each image
+  once, else it blends the four texels' own colours by their closeness. All decisions are at render resolution.
+- `icurve`: the way between the two ends. The change of n's motion over the surface around a texel says how it turns
+  in the image from n-1 to n; the texel then goes along that arc (`Back`), both ends exact, instead of the chord, on
+  which the rim of a steering wheel shrinks (25 to 30 degrees a game frame in 20261215-202709). 0 (straight) where the
+  change does not fit a turn or the arc would be under half a texel off.
+- A texel of n-1 goes on only if n shows it or something nearer at the end of its way. Else its motion was not found (n
+  placed the surface elsewhere) and it would be drawn twice: the broken second rim outside the wheel.
+- With the interpolation the field's limit is 0.25 uv per game frame instead of 0.08 (both ends are known; the rim moves
+  up to 0.15). Dumps made before have the rim's motion cut at 0.08: their replays show a dent in it.
+- Shading in place: a turning tube's highlight does not turn with its surface. `iclear` compares the two images at every
+  moving texel of n along the motion and in place, `icurve` sums that over the surface around it;
+  where in place fits clearly better, the colour is taken at the texel itself, the outline still moves.
+- The searches of `icurve` and `iflow` (texels n hides) are made once per surface in a block of 4x4 texels and shared out
+  over the group's threads, one direction each. The cost was waiting for texture reads that depend on each other in
+  the few threads that had to search, not the number of reads.
+
+`build\warptest.exe -replay <dir> -interp [-score <dir>] [-worldscale x] [-out <dir>] [-crop x y w h]` compares:
+- `middle_*`: truth | 50/50 blend of pairs 0 and 2 (the floor) | pair 0 extrapolated | interpolated | interpolated
+  with pair 2's field continued. Pair 1's image is the truth, its orientation the view (the head's translation is
+  not taken out). "Fields 2 + 1" composes the motion 0 -> 2 from the fields of pairs 2 and 1, the chord the engine
+  would give for a gap this long: the analogue of play (texels hidden in pair 1 have pair 2's motion continued; the
+  share is printed). "Field 2 continued" scales pair 2's field to the gap and uses nothing of pair 1, but its
+  half is where pair 2's texels truly were then: no chord error, so an optimistic bound. Both continue pair 0's
+  field for what pair 2 hides. The gap is twice as long as in play, and the extrapolation bridges only one game
+  frame. All are scored over the pixels both pairs see. A motion over 511 texels over the gap gets no mark.
+  `-score <dir>` scores another method's `middle_left.png` / `middle_right.png` (source image size, seen from pair 1's
+  eye) in the same way.
+- `play01_*`, `play12_*`: first | extrapolated | interpolated | second at the headset frames' steps (no truth).
+- f = 0 and f = 1 must be the two images exactly (the shader returns them as they are).
+
+Result (reel crops, left eye, middle: mean error / pixels more than 30 off):
+
+| dump | blend | extrapolated | fields 2 + 1 | field 2 continued |
+|---|---|---|---|---|
+| 202815 | 13.4 / 16.8% | 11.2 / 10.3% | 7.0 / 4.8% | 6.8 / 4.3% |
+| 202730 | 23.2 / 26.5% | 14.0 / 12.4% | 6.5 / 3.9% | 5.8 / 2.6% |
+| 202746 | 19.5 / 23.7% | 9.8 / 7.6% | 5.3 / 2.1% | 5.3 / 2.0% |
+| 202709, steering wheel | 20.5 / 22.8% | 48.1 / 43.4% | 17.7 / 15.4% | 27.4 / 24.2% |
+| 202700, steering wheel | 24.6 / 29.0% | 35.0 / 30.5% | 10.8 / 9.1% | 18.0 / 14.8% |
+
+(The wheel turns 50 to 60 degrees over the doubled gap; "continued" is a guess along the tangent there. `warptest <out
+dir> -wheel` compares a drawn wheel at 20, 40 and 60 degrees per game frame, steady, starting and stopping, with the
+exact picture: 0.1 to 1.5 mean error, at most 1.2% of pixels more than 30 off; the 50/50 blend 4.3 to 7.3, up to 5.1%.
+`-head`: only the head moves, past bars close by, where all motion is 0 and only the distance tells what hid what:
+0.1 to 0.2 mean error, the blend 3.5 to 12.5.)
+
+In the game (src/xr.cpp `PlanInterp`, `warp::InterpAt`; `warptest - -timeline` checks the timing without a game):
+- Timeline: when n is due, its first headset frames show n-1 + 1/3, + 2/3, n at 30 fps, n-1 + 1/2, n at 45 fps (90 Hz).
+  The world is shown N - 1 headset frames later than without (N: headset frames per game frame): 22 ms at 30 fps, 11 ms
+  at 45, none at 90. f = 1 - (time n was rendered for + delay - display time) / (n's slot - n-1's slot), so a
+  missed headset frame or a late pair skips ahead and the steps stay even. Without the frame lock the interval is the
+  measured one, and what pairs are usually shown late by is added (smoothed). f = 1 is n's own image by the plain copy,
+  once; then it is held until the next pair, never pushed on. f = 0 does not occur (n-1's own image was up before).
+- Pose: every image is in n's eye view and submitted with n's render pose, predicted for the headset frame n is first
+  shown at, as before: head latency does not change. The cab has no motion in that view and stays put.
+- Staging sets: four instead of three (images, fields, depth). Pair n-1 is last read D + 2N - 2 headset frames after its
+  game frame started (D: the frame lock's image age), and K sets are drawn over K N after it at the earliest: 4 do for
+  D <= 2N + 1. The lock's limits for D stay those of three sets (3N - 1: within the bound for N <= 2, one over for
+  N = 3, where the game frame's own time before its Present covers it; at N = 4 and more the oldest allowed pairs can lose their
+  last steps). Should the game draw over n-1 anyway, n is shown
+  plain from there on ("drawn over"); a set is never read after that: the choice, the recording and the submit are
+  under the state lock, and each queue waits for the other's fence (the copy marks both pairs' sets as read).
+  Video memory at 3048x2544 with 2032x1696 fields: 62 MB of images, 55 MB of fields, 83 MB for the passes' own
+  textures (one set for both eyes), 28 MB of depth with submitDepth: 200 to 228 MB more.
+- Shown plain, at once, with the reason in the 10 s lines: the first pair after a start, menu, camera cut, history reset or
+  recentre and the one after it (n-1 has no field), pairs that are not successive game frames, the HUD changing
+  between its layer and the eyes, fields of two sizes. Both eyes always go the same way.
+- `  spacewarp interpolation:` in fs25vr.log (every 10 s): headset frames interpolated / the real frame / held / plain,
+  and the GPU time. The frame lock lines' image age includes the N - 1; the controller's own line when it changes D,
+  "first image age", does not (D alone: to the first image made from a pair).
+- The screenshot key's warp dump: `frame` lines end in ` method <plain|extrapolated|interpolated> prev <p>`: f is then
+  of the way from pair prev to pair (plain: f 1, the pair's own image; pair -1: it has no field). A first
+  frame that is interpolated brings both its pairs into the dump (so with 2 pairs, DLAA, later ones may lack theirs). `worldScale` is in the header. `-replay` without
+  `-interp` repeats such frames from both pairs.
+
+The flecks, torn tines and smeared ground are mostly gone. Left: short dashes beside a sharp highlight on a dark
+tube, ragged tine edges where a tine turns end-on within the frame, dotted outlines where a part has left a bright
+background for a dark one. Cost (`-time`, RTX 5080, both eyes at 3048x2544 with 2032x1696 fields, the fastest of 300
+runs): 1.0 ms (bars over the tube) to 1.4 ms (g1); on the dumps 1.1 ms (202815) to 1.5 ms (202709), of which 0.9 ms
+are spent also when nothing moves; against 1.0 to 1.1 ms
+for the extrapolation.
