@@ -92,6 +92,8 @@ const Key kKeys[] = {
     {L"dashboardHold", kInt, &C.dashboardHold, 0, 3, false},  // experiment; read per game frame
     {L"spacewarpDebug", kInt, &C.spacewarpDebug, 0, 1, false},  // expert, ini only; read per headset frame
     {L"spacewarpIsolate", kInt, &C.spacewarpIsolate, 0, 2, false},  // expert test, ini only; read per pair / headset frame
+    {L"spacewarpInterp", kBool, &C.spacewarpInterp, 0, 1, false},  // expert, ini only; read when the session starts
+    {L"screenshotFrames", kInt, &C.screenshotFrames, 1, 16, false},  // expert, ini only; read at each screenshot key
     {L"shadowPlaneFix", kBool, &C.shadowPlaneFix, 0, 1, false},  // expert, ini only (restart)
     {L"dlssPreset", kInt, &C.dlssPreset, 0, 13, false},  // expert, ini only (restart); checked in LoadConfig
     {L"aoProjectionFix", kBool, &C.aoProjectionFix, 0, 1, false},  // expert, ini only (restart)
@@ -489,10 +491,10 @@ void LoadConfig()
     Log("config: dlssPreset=%d aoProjectionFix=%d depthOfField=%d lensFlare=%d", C.dlssPreset, C.aoProjectionFix,
         C.depthOfField, C.lensFlare);
     Log("config: menu screen %.2fm away, %.1f deg = %.2fm wide", C.menuDistance, C.menuSize, C.menuWidth);
-    Log("config: enabled=%d forceNoVsync=%d presentLag=%d worldScale=%.2f menu=%.1fm/%.1fm fitWindow=%d syncEyes=%d/%d eyeOrder=%d symmetric=%d async=%d turn=%d displayPlanes=%d dlssStereo=%d frameLock=%d dashboardFps=%d dashboardHold=%d spacewarp=%d eyeCant=%.1f debug=%d",
+    Log("config: enabled=%d forceNoVsync=%d presentLag=%d worldScale=%.2f menu=%.1fm/%.1fm fitWindow=%d syncEyes=%d/%d eyeOrder=%d symmetric=%d async=%d turn=%d displayPlanes=%d dlssStereo=%d frameLock=%d dashboardFps=%d dashboardHold=%d spacewarp=%d spacewarpInterp=%d eyeCant=%.1f debug=%d",
         C.enabled, C.forceNoVsync, C.presentLag, C.worldScale, C.menuDistance, C.menuWidth, C.fitWindow, C.syncEyes,
         C.syncPhase, C.eyeOrder, C.symmetricFrustum, C.asyncSubmit, C.turnReprojection, C.displayPlanes, C.dlssStereo,
-        C.frameLock, C.dashboardFps, C.dashboardHold, C.spacewarp, C.debugEyeCant, C.debugLog);
+        C.frameLock, C.dashboardFps, C.dashboardHold, C.spacewarp, C.spacewarpInterp, C.debugEyeCant, C.debugLog);
 }
 
 int SettingIdCount()

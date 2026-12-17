@@ -21,6 +21,7 @@
 #include "profile.h"
 #include "passprofile.h"
 #include "rendermodels.h"
+#include "shot.h"
 #include "window.h"
 
 #include <dxgi1_4.h>
@@ -101,6 +102,7 @@ struct FrameRecord {
     StereoFrame planes{};        // what the display planes were given (backbuffer rectangles)
     EyeView  headView{};         // what GetView handed out for it
     int64_t  slot = -1;          // frame lock: headset frame the game frame placing its camera started at
+    int      slotN = 0;          // frame lock: the headset frames per game frame 'slot' was chosen with (S.slotN then)
     int64_t  target = -1;        // frame lock: headset frame its display time was predicted for
     XrTime   displayTime = 0;    // two-plane frame: the display time its views were located for
     XrPosef  recenter{};         // two-plane frame: S.recenter when its camera was placed (GetHeadView)
@@ -137,11 +139,27 @@ struct Published {
     XrTime   displayTime = 0;
     float    dtGame = 0;
     UINT64   warpWritten = 0;
+    // spacewarpInterp (PlanInterp): headset frames from the previous game frame's slot to its own and
+    // between game frames then (0: not paced), what it was shown late by (ns, not paced; -1: not shown yet),
+    // and why it has no motion field
+    int      slotSpan = 0, slotN = 0;
+    double   showLag = -1;
+    const char* noField = nullptr;
+    // for the screenshot key's warp dump (shot.h): its game frame, the interval as measured, the tangents
+    uint64_t frame = 0;
+    double   dtRaw = 0;
+    float    tan[2][4]{};
 };
 using framelock::kMaxAge;  // frame lock: largest image age tracked (headset frames)
 // Staging sets per eye chain (async mode): the compositor can hold a pair back while the game draws
 // the next two, so a pair may wait up to three game frames (a slow frame is shown late, not dropped).
-constexpr int kSets = 3;
+constexpr int kLockSets = 3;
+// spacewarpInterp needs the pair before the shown one too, for N - 2 more headset frames after the next
+// pair is due: a set is last read D + 2N - 2 headset frames after its game frame started (a game frame every
+// N, shown D after its start) and drawn over K N after it at the earliest, so K = 4 sets do for D <= 2N + 1
+// (docs/spacewarp.md). Past that the game draws over the older pair and the newer is shown plain.
+constexpr int kSets = 4;      // (S.sets of them are in use)
+constexpr UINT kHudRtv = 24 + 2 * kSets + 1;  // RTV heap: 3 x 8 images, the eyes' staging textures, the menu's, then the HUD's
 static_assert(warp::kSets == kSets, "warp.h keeps a motion field per staging set");
 
 // Turning by mouse, stick or vehicle (the camera anchor's heading in the game world) is invisible
@@ -161,6 +179,7 @@ struct SwPrev {
     XrTime   time = 0;
     XrPosef  recenter{};
     LARGE_INTEGER placed{};
+    int64_t  slot = -1;
 };
 constexpr int kTurnSamples = 16;
 
@@ -175,15 +194,15 @@ struct Chain {
     uint32_t                                 w = 0, h = 0;
 
     // Async mode: the game thread draws into a staging texture (never touching the OpenXR
-    // swapchain); the compositor thread copies it into a swapchain image. Eye chains have kSets, so
+    // swapchain); the compositor thread copies it into a swapchain image. Eye chains have S.sets, so
     // the game can draw the next stereo pairs while the compositor still holds an earlier one.
-    ID3D12Resource*                          staging[3] = {};     // rest in RENDER_TARGET (kSets)
-    D3D12_CPU_DESCRIPTOR_HANDLE              stagingRtv[3]{};
+    ID3D12Resource*                          staging[kSets] = {};  // rest in RENDER_TARGET (S.sets)
+    D3D12_CPU_DESCRIPTOR_HANDLE              stagingRtv[kSets]{};
     int                                      writeSet = 0;        // staging texture the game draws into
     // Async mode, per staging texture: S.fence value of the game-queue draw into it, and S.cFence
     // value of the last compositor copy out of it (the two queues GPU-wait on each other's values)
-    UINT64                                   stagingWritten[3] = {};
-    UINT64                                   stagingRead[3] = {};
+    UINT64                                   stagingWritten[kSets] = {};
+    UINT64                                   stagingRead[kSets] = {};
     bool                                    staged = false;      // menu screen: new image not yet copied
     // Swapchain image checked out across calls: acquired but not yet waited on (the wait timed
     // out or failed: wait on the same image again, never release it or acquire another), or
@@ -357,6 +376,18 @@ struct State {
     bool           swWhyPassing = false;  // the newest pair's reason is a passing one (head jump, cut, interval)
     double         swDtSum = 0, swDispSum = 0;
     uint64_t       swDtN = 0, swPlainOnly = 0, swCannot = 0;
+    // spacewarpInterp (PlanInterp): this session interpolates (else swCan extrapolates); staging sets in
+    // use; the shown pair's own image is up (nothing more to draw from it), and why without interpolation
+    // (null: its turn came); what unpaced pairs are shown late by (ns, smoothed); the 10 s line's headset
+    // frames: interpolated, the real frame, held, plain with the last reason; the planned delays (ns)
+    bool           interp = false;
+    int            sets = kLockSets;
+    bool           swFull = false;
+    const char*    swPlainWhy = nullptr;
+    double         swShowLag = 0;
+    uint64_t       inInterp = 0, inReal = 0, inHeld = 0, inPlain = 0;
+    const char*    inWhy = nullptr;
+    double         inDelaySum = 0;
 
     // Frame lock (displayPlanes=4, see OnPostPresent): the game starts a frame just after every Nth
     // headset frame begins, and each pair is shown exactly D headset frames after its game frame
@@ -368,6 +399,7 @@ struct State {
     int            periodOdd = 0;        // consecutive intervals far from it (a new rate after enough)
     bool           lockOn = false;       // the current game frame is paced
     int64_t        slot = -1;            // headset frame the current game frame started at
+    int            slotN = 1;            // headset frames between game frames it was chosen with (the dashboard's cap included)
     framelock::Controller pace;          // N and D: a game frame every N headset frames, shown D after its start
     prof::Totals   paceGpu{};            // GPU time totals up to the last frame it was told of (profile=1)
     uint64_t       statOnTime = 0, statLate = 0, statDropped = 0, statOverrun = 0, statLockFrames = 0;
@@ -565,6 +597,10 @@ void PublishPair(int set, const XrPosef pose[2], const XrFovf fov[2], const floa
     p.firstDone = -1;
     p.warp = p.plain = false;  // (spacewarp=2: set by the caller)
     p.warpWritten = 0;
+    p.frame = 0;
+    p.slotSpan = p.slotN = 0;
+    p.showLag = -1;
+    p.noField = nullptr;
     for (int e = 0; e < 2; e++) {
         p.pose[e] = pose[e];
         p.fov[e] = fov[e];
@@ -606,6 +642,22 @@ void LockSample(const Published& p, int64_t tick)
 // or was not only for a passing reason (camera cut)
 bool SpacewarpActive() { return S.swCan && (!S.swWhy || S.swWhyPassing); }
 
+// What spacewarpInterp adds to the image age (headset frames): the world is shown that much later.
+int InterpDelayTicks() { return S.interp && S.swShownSet >= 0 && !S.swPlainWhy ? std::max(0, S.pace.N() - 1) : 0; }
+
+// "image age 4 headset frames (44.4 ms)", with the interpolation's planned delay in it
+std::string AgeText()
+{
+    const int d = InterpDelayTicks(), all = S.pace.D() + d;
+    char b[160];
+    if (d)
+        snprintf(b, sizeof(b), "image age %d headset frames (%.1f ms: %d to the first image made from a pair, %d planned for the interpolation)",
+                 all, all * S.tickPeriod / 1e6, S.pace.D(), d);
+    else
+        snprintf(b, sizeof(b), "image age %d headset frames (%.1f ms)", all, all * S.tickPeriod / 1e6);
+    return b;
+}
+
 // Every headset frame: the controller sees the frames and pairs since the last one (framelock.cpp)
 void LockControl(int64_t tick)
 {
@@ -613,7 +665,7 @@ void LockControl(int64_t tick)
         S.pace.Restart(tick, false);
         return;
     }
-    S.pace.Update(tick, S.tickPeriod, kSets + S.lag, SpacewarpActive());
+    S.pace.Update(tick, S.tickPeriod, kLockSets + S.lag, SpacewarpActive());
 }
 
 // a new headset rate (SteamVR throttling on or off): the controller starts over
@@ -936,6 +988,9 @@ void DestroyChains(bool eyes, bool quad, bool drained = false, bool hud = false)
         S.pairMask = 0;
         S.eyeWarp = false;
         S.swShownSet = -1;
+        S.swFull = false;
+        S.swPlainWhy = nullptr;
+        S.swShowLag = 0;
         S.swPrev.valid = false;
         S.swPlainLeft = 0;
         S.swDtSmooth = 0;
@@ -986,7 +1041,8 @@ void DestroySession()
     S.depthFailFormat = DXGI_FORMAT_UNKNOWN;
     depth::SetWanted(false);
     mvec::SetWanted(false);
-    S.swCan = false;
+    S.swCan = S.interp = false;
+    S.sets = kLockSets;
     depth::ReleaseRetired();  // (DestroySwapchains waited for the GPU)
     mvec::ReleaseRetired();
     warp::Shutdown();  // (the GPU drained above)
@@ -1407,20 +1463,29 @@ bool InitSession()
     // InstallUpscalerHooks; both restart-only): otherwise no captures and no shaders, the eyes go plain
     const bool swCan = g_config.spacewarp == 2 && S.async && g_config.displayPlanes == 4 && g_config.dlssStereo > 0;
     S.swCan = swCan;
+    S.interp = false;
+    warp::WantInterp(swCan && g_config.spacewarpInterp);
     mvec::SetWanted(g_config.spacewarp == 1 || swCan);
     if (g_config.spacewarp == 2) {
         if (swCan && !S.hasDepth) depth::SetWanted(true);  // the warp needs the depth copies, submitDepth or not
         // the shaders now, not at the first warped pair (that would hold the state lock in game play)
-        if (swCan) warp::Init(S.device, S.chainFormat, S.queue, S.cQueue);
+        if (swCan) S.interp = warp::Init(S.device, S.chainFormat, S.queue, S.cQueue) && warp::InterpReady();
+        warp::WantInterp(S.interp);  // (passes that failed: no textures for them either)
         Log(swCan    ? "spacewarp: 2: each two-plane pair is warped to every headset frame while DLSS / DLAA motion vectors "
                        "and depth come with it (\"spacewarp:\" lines follow)"
             : S.async ? "spacewarp: 2 needs displayPlanes=4 with dlssStereo 1 or 2; not warping (the eyes go plain)"
                       : "spacewarp: 2 needs asyncSubmit=1; not warping");
+        if (swCan)
+            Log(S.interp ? "spacewarp: spacewarpInterp=1: the headset frames between two game frames are made from both (the world is shown "
+                           "up to one game frame less one headset frame later; nothing is pushed on past the newest game frame)"
+                : g_config.spacewarpInterp ? "spacewarp: the interpolation is not available: extrapolating, as with spacewarpInterp=0"
+                                           : "spacewarp: spacewarpInterp=0: each game frame is pushed on until the next one");
         if (g_config.spacewarpIsolate == 1)
             Log("spacewarp: spacewarpIsolate=1 (test): the field pass runs at Present, the headset gets plain copies (no warp draw)");
         else if (g_config.spacewarpIsolate == 2)
             Log("spacewarp: spacewarpIsolate=2 (test): no field pass, nothing warped (only the captures are taken)");
     }
+    S.sets = S.interp ? kSets : kLockSets;  // (before the chains are made; they go with the session)
     // (a failure is logged: no controllers / gaze / controller models then)
     ctl::InitSession(S.instance, S.session, S.async, eyeGaze, S.hasRenderModels);
     return true;
@@ -1504,7 +1569,7 @@ bool EnsureSwapchains(UINT w, UINT h, UINT eyeW)
     if (!S.rtvHeap) {
         D3D12_DESCRIPTOR_HEAP_DESC hd = {};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-        hd.NumDescriptors = 41;  // 4 chains x 8 swapchain images + 3+3+1+2 staging textures (HUD: 31..38, 39..40)
+        hd.NumDescriptors = kHudRtv + 10;  // 4 chains x 8 swapchain images + the staging textures (eyes, menu, HUD: 2)
         if (FAILED(S.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&S.rtvHeap)))) return false;
         S.rtvInc = S.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     }
@@ -1513,15 +1578,15 @@ bool EnsureSwapchains(UINT w, UINT h, UINT eyeW)
     const bool destroyEyes = !eyesOk && (S.eyes[0].handle || S.eyes[1].handle);
     const bool destroyQuad = !quadOk && S.quad.handle;
     if ((destroyEyes || destroyQuad) && !WaitGpuIdle()) return false;
-    int sets = S.async ? kSets : 0;
+    int sets = S.async ? S.sets : 0;
     bool ok = true;
     if (!eyesOk) {
         if (destroyEyes) DestroyChains(true, false, true);
-        ok = CreateChain(S.eyes[0], eyeW, h, 0, 24, sets) && CreateChain(S.eyes[1], eyeW, h, 8, 27, sets);
+        ok = CreateChain(S.eyes[0], eyeW, h, 0, 24, sets) && CreateChain(S.eyes[1], eyeW, h, 8, 24 + kSets, sets);
     }
     if (ok && !quadOk) {
         if (destroyQuad) DestroyChains(false, true, true);
-        ok = CreateChain(S.quad, w, h, 16, 30, S.async ? 1 : 0);
+        ok = CreateChain(S.quad, w, h, 16, kHudRtv - 1, S.async ? 1 : 0);
     }
     if (!ok) {
         Log("could not create the OpenXR swapchains %ux%u (eyes %ux%u)", w, h, eyeW, h);
@@ -1552,7 +1617,7 @@ bool EnsureHudChain(UINT w, UINT h, UINT copies)
         if (!WaitGpuIdle()) return false;
         DestroyChains(false, false, true, true);
     }
-    if (!CreateChain(S.hud, w, h * copies, 31, 39, 2)) {
+    if (!CreateChain(S.hud, w, h * copies, kHudRtv, kHudRtv + 8, 2)) {
         Log("could not create the OpenXR HUD swapchain %ux%u; HUD stays in the eye images", w, h * copies);
         // Never used and never seen by the compositor (built and dropped under this one lock hold):
         // dropped without bumping chainGen, which would blank the compositor's current frame.
@@ -1583,14 +1648,14 @@ DXGI_FORMAT DepthSwapFormat(DXGI_FORMAT staging)
     }
 }
 
-// A depth chain: the swapchain (written by copies) and kSets staging textures like 'sd' (in COPY_SOURCE).
+// A depth chain: the swapchain (written by copies) and S.sets staging textures like 'sd' (in COPY_SOURCE).
 bool CreateDepthChain(Chain& c, DXGI_FORMAT swapFormat, const D3D12_RESOURCE_DESC& sd)
 {
     c.isDepth = true;
     c.format = swapFormat;
     c.stagingFormat = sd.Format;
     D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
-    for (int i = 0; i < kSets; i++)
+    for (int i = 0; i < S.sets; i++)
         if (FAILED(S.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &sd, D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr,
                                                      IID_PPV_ARGS(&c.staging[i]))))
             return false;
@@ -1730,9 +1795,9 @@ bool SameDevice(ID3D12Resource* r)
 // eye's field pass (the plane's DLSS motion vectors minus the motion the head alone caused, from the
 // plane's depth and this and the previous frame's eye poses). False (the pair is shown as without
 // spacewarp: turnReprojection, depth) when an input is missing or implausible; why is logged when
-// it changes. dtGame: the game frame interval (s); written: the field pass's game-queue fence value.
+// it changes. dtGame: the game frame interval (s), dtRaw: the same as measured; written: the field pass's game-queue fence value.
 bool SpacewarpField(int set, const FrameRecord& rec, const mvec::Capture mc[2], const bool mhave[2],
-                    const depth::Capture dc[2], const bool dhave[2], float& dtGame, UINT64& written)
+                    const depth::Capture dc[2], const bool dhave[2], float& dtGame, double& dtRaw, UINT64& written)
 {
     const SwPrev prev = S.swPrev;
     SwPrev& cur = S.swPrev;  // this frame is the next one's previous camera
@@ -1741,11 +1806,13 @@ bool SpacewarpField(int set, const FrameRecord& rec, const mvec::Capture mc[2], 
     cur.time = rec.displayTime;
     cur.recenter = rec.recenter;  // (the one its camera was placed with: S.recenter may have changed since)
     cur.placed = rec.placed;
+    cur.slot = rec.slot;
     for (int e = 0; e < 2; e++) {
         cur.pose[e] = rec.eyePose[e];
         memcpy(cur.tan[e], rec.planes.plane[e].tan, sizeof(cur.tan[e]));
     }
     dtGame = 0;
+    dtRaw = 0;
     written = 0;
     auto scaleOk = [](const mvec::Capture& c) {
         return std::isfinite(c.scale[0]) && std::isfinite(c.scale[1]) && c.scale[0] != 0 && c.scale[1] != 0;
@@ -1782,6 +1849,7 @@ bool SpacewarpField(int set, const FrameRecord& rec, const mvec::Capture mc[2], 
         } else {
             const double sm = S.swDtSmooth > 0 ? S.swDtSmooth : raw;
             dtGame = (float)(0.75 * raw + 0.25 * sm);
+            dtRaw = raw;
             S.swDtSmooth = 0.8 * sm + 0.2 * raw;
             S.swDtSum += raw;
             S.swDispSum += (double)(rec.displayTime - prev.time) * 1e-9;
@@ -1832,6 +1900,9 @@ bool SpacewarpField(int set, const FrameRecord& rec, const mvec::Capture mc[2], 
         memcpy(f.tanPrev, prev.tan[e], sizeof(f.tanPrev));
     }
     if (!why && !warp::Init(S.device, S.chainFormat, S.queue, S.cQueue)) why = "the warp passes are not available";
+    // after several size changes (projection, DLSS quality): warps are recorded and submitted under one hold of
+    // this lock, so with both queues idle nothing reads the replaced textures any more
+    if (!why && warp::RetiredFull() && WaitGpuIdle()) warp::ReleaseRetired();
     if (!why) {
         int a = S.allocIndex;
         S.allocIndex = (S.allocIndex + 1) % kAllocs;
@@ -1860,7 +1931,7 @@ bool SpacewarpField(int set, const FrameRecord& rec, const mvec::Capture mc[2], 
                 if (!fieldLogged) {
                     fieldLogged = true;
                     // what this list touches: only our copies (rest in COPY_SOURCE, read as PIXEL_SHADER_RESOURCE
-                    // and put back) and our field textures (PIXEL_SHADER_RESOURCE -> RENDER_TARGET -> back);
+                    // and put back) and our field textures (shader read -> RENDER_TARGET -> back);
                     // no engine resource, recorded on our own list after the eye copies at Present
                     Log("spacewarp: field pass (game queue, own list at Present after the eye copies, set %d): plane 0 reads "
                         "vectors %p + depth %p, plane 1 vectors %p + depth %p (our copies: COPY_SOURCE -> PIXEL_SHADER_RESOURCE "
@@ -1905,8 +1976,57 @@ bool SpacewarpField(int set, const FrameRecord& rec, const mvec::Capture mc[2], 
 int SwRewarpSet()
 {
     if (g_config.spacewarp != 2 || S.swShownSet < 0 || !S.showStereo) return -1;
+    if (S.interp && S.swFull && g_config.spacewarpDebug != 1) return -1;  // (its own image is up: held until the next)
     const Published& p = S.pub[S.swShownSet];
     return p.valid && p.warp && p.seq == S.shownSeq ? S.swShownSet : -1;
+}
+
+// spacewarpInterp: what the headset frame displayed at 't' shows of the pair in 'set' (game frame n): the
+// image f of the way from n-1 (in set 'prev') to n, or n's own (f = 1; why: no interpolation, for that reason).
+struct InterpPlan {
+    float       f = 1;
+    int         prev = -1;
+    const char* why = nullptr;
+    double      delay = 0;  // the planned one (ns)
+};
+
+// Compositor, under the lock. f comes from display times (warp::InterpAt), so the steps are even in time
+// also where a headset frame is missed or a pair is late.
+InterpPlan PlanInterp(int set, XrTime t)
+{
+    InterpPlan o;
+    Published& n = S.pub[set];
+    if (!n.warp) {
+        o.why = n.noField ? n.noField : "no motion field";
+        return o;
+    }
+    for (int s = 0; s < S.sets; s++)
+        if (s != set && S.pub[s].valid && S.pub[s].seq + 1 == n.seq && S.pub[s].frame + 1 == n.frame) o.prev = s;
+    if (g_config.spacewarpIsolate == 1) o.why = "spacewarpIsolate=1 (test: no draw)";
+    else if (o.prev < 0) o.why = "the game frame before is not there (not shown as a pair, or drawn over)";
+    else if (!S.pub[o.prev].warp) o.why = "the game frame before has no motion field (start, camera cut, history reset)";
+    else if (S.pub[o.prev].hud != n.hud) o.why = "the HUD moved between the eyes and its own layer";
+    else if (!warp::CanInterp(o.prev, set, 0, S.chainFormat) || !warp::CanInterp(o.prev, set, 1, S.chainFormat))
+        o.why = "the two motion fields do not match";
+    if (o.why) {
+        o.prev = -1;
+        return o;
+    }
+    const double period = S.tickPeriod > 0 ? S.tickPeriod : 1e9 / 90;
+    const bool paced = n.slotSpan > 0;
+    // from n-1 to n: between their slots when paced, else as measured between the camera placements
+    const double span = paced ? n.slotSpan * period : (double)n.dtGame * 1e9;
+    if (!paced && n.showLag < 0) {  // shown as soon as it is ready: late by more or less the same each time
+        const double late = std::clamp((double)(t - n.displayTime), 0.0, 1e8);
+        S.swShowLag += (S.swShowLag > 0 ? 0.1 : 1.0) * (late - S.swShowLag);
+        n.showLag = S.swShowLag;
+    }
+    const warp::InterpStep st = warp::InterpAt((double)(t - n.displayTime) - (paced ? 0.0 : n.showLag), span,
+                                               paced ? n.slotN * period : 0.0, period);
+    o.f = st.f;
+    o.delay = st.delay;
+    if (st.own) o.prev = -1;
+    return o;
 }
 
 void BeginFrame()
@@ -2457,6 +2577,7 @@ bool GetHeadView(uint64_t target, EyeView& out)
     rec.frame = target;
     rec.both = true;
     rec.slot = paced ? S.slot : -1;
+    rec.slotN = paced ? S.slotN : 0;
     rec.target = lockTarget;
     rec.displayTime = li.displayTime;
     rec.recenter = S.recenter;
@@ -3133,8 +3254,14 @@ void CopyFrame(IDXGISwapChain* swap)
                 for (int e = 0; e < 2 && dok; e++) dok = CopyDepth(e, set, dcap[e], dn[e], df[e], dr[e]);
                 // spacewarp=2: the pair's motion field (warp.h)
                 float swDt = 0;
+                double swDtRaw = 0;
                 UINT64 swWritten = 0;
-                const bool sw = S.swCan && SpacewarpField(set, rec, mcap, mhave, dcap, dhave, swDt, swWritten);
+                const int64_t slotPrev = S.swPrev.slot;
+                const bool sw = S.swCan && SpacewarpField(set, rec, mcap, mhave, dcap, dhave, swDt, swDtRaw, swWritten);
+                if (S.interp && sw && !warp::InterpReady()) {  // (the staging sets stay)
+                    S.interp = false;
+                    Log("spacewarp: no textures for the interpolation: extrapolating from here on, as with spacewarpInterp=0");
+                }
                 PublishPair(set, rec.eyePose, rec.eyeFov, yaw, hasYaw, gen, rec.slot, rec.target, rec.hud != nullptr);
                 Published& pd = S.pub[set];
                 pd.depth = dok;
@@ -3146,8 +3273,14 @@ void CopyFrame(IDXGISwapChain* swap)
                 pd.displayTime = rec.displayTime;
                 pd.dtGame = swDt;
                 pd.warpWritten = swWritten;
+                pd.noField = sw ? nullptr : S.swWhy;
+                if (rec.slot >= 0 && slotPrev >= 0 && rec.slot > slotPrev && rec.slot - slotPrev <= kMaxAge)
+                    pd.slotSpan = (int)(rec.slot - slotPrev), pd.slotN = rec.slotN;
+                pd.frame = rec.frame;
+                pd.dtRaw = swDtRaw;
+                for (int e = 0; e < 2; e++) memcpy(pd.tan[e], rec.planes.plane[e].tan, sizeof(pd.tan[e]));
                 for (int e = 0; e < 2; e++) pd.depthNear[e] = dn[e], pd.depthFar[e] = df[e], pd.depthRect[e] = dr[e];
-                for (int e = 0; e < 2; e++) S.eyes[e].writeSet = (set + 1) % kSets;  // the next pair goes into the next textures
+                for (int e = 0; e < 2; e++) S.eyes[e].writeSet = (set + 1) % S.sets;  // the next pair goes into the next textures
             } else if (ok) {
                 for (int e = 0; e < 2; e++) {
                     S.eyeValid[e] = true;
@@ -3243,7 +3376,7 @@ void CopyFrame(IDXGISwapChain* swap)
                             for (int e = 0; e < 2; e++)
                                 pd.depthNear[e] = S.pairDepthNear[e], pd.depthFar[e] = S.pairDepthFar[e],
                                 pd.depthRect[e] = S.pairDepthRect[e];
-                            for (int e = 0; e < 2; e++) S.eyes[e].writeSet = (set + 1) % kSets;  // the next pair goes into the next textures
+                            for (int e = 0; e < 2; e++) S.eyes[e].writeSet = (set + 1) % S.sets;  // the next pair goes into the next textures
                         }
                         S.pairMask = 0;
                     }
@@ -3371,9 +3504,12 @@ bool PrepareStagingCopies(ID3D12Device* device)
 constexpr int kChains = 6;  // compositor copies: both eyes, the menu quad, the HUD, both eyes' depth
 
 // spacewarp=2: warpF[e] > 0 draws eye e warped by that many game frames (warp.h) instead of the copy;
-// warpWait: the game-queue fence value of its motion field.
+// warpWait: the game-queue fence value of its motion field. prevSet >= 0: warpF[e] of the way from the pair
+// in that set to the one in set[e] instead (RecordInterp; warpWait covers both fields). dump (null: none): the eyes' pair, for the
+// screenshot key's warp dump (its images and fields are filled in here).
 int RecordStagingCopies(Chain* chains[kChains], const bool copy[kChains], const uint32_t idx[kChains],
-                        const int set[kChains], const float* warpF = nullptr, UINT64 warpWait = 0, bool debugView = false)
+                        const int set[kChains], const float* warpF = nullptr, UINT64 warpWait = 0, bool debugView = false,
+                        shot::WarpFrame* dump = nullptr, int prevSet = -1)
 {
     int a = S.cIndex;
     S.cIndex = (S.cIndex + 1) % 3;
@@ -3383,6 +3519,10 @@ int RecordStagingCopies(Chain* chains[kChains], const bool copy[kChains], const 
     UINT64 written = 0;
     bool timing = false, warped = false, ended = false;
     int timer = -1;
+    // the screenshot key: the images as submitted (left, right, HUD, menu screen) and which eyes were warped
+    ID3D12Resource* shotImg[4] = {};
+    bool shotWarped[2] = {};
+    constexpr int kShotOf[kChains] = {0, 1, 3, 2, -1, -1};
     for (int i = 0; i < kChains; i++) {
         if (!copy[i]) continue;
         written = std::max(written, chains[i]->stagingWritten[set[i]]);
@@ -3393,9 +3533,15 @@ int RecordStagingCopies(Chain* chains[kChains], const bool copy[kChains], const 
             if (!timing) timer = warp::TimerBegin(warp::kComp, S.cList), timing = true;
             D3D12_CPU_DESCRIPTOR_HANDLE rtv = chains[i]->rtvBase;
             rtv.ptr += (SIZE_T)idx[i] * S.rtvInc;
-            if (warp::RecordWarp(S.cList, set[i], i, src, S.chainFormat, rtv, chains[i]->w, chains[i]->h, warpF[i], debugView)) {
+            const bool drawn =
+                prevSet >= 0 ? warp::RecordInterp(S.cList, prevSet, set[i], i, chains[i]->staging[prevSet], src, S.chainFormat, rtv,
+                                                  chains[i]->w, chains[i]->h, warpF[i], debugView)
+                             : warp::RecordWarp(S.cList, set[i], i, src, S.chainFormat, rtv, chains[i]->w, chains[i]->h, warpF[i], debugView);
+            if (drawn) {
+                if (prevSet >= 0) written = std::max(written, chains[i]->stagingWritten[prevSet]);
                 written = std::max(written, warpWait);
                 warped = true;
+                shotImg[i] = img, shotWarped[i] = true;
                 n++;
                 if (i == 1 || !copy[1]) warp::TimerEnd(warp::kComp, S.cList, timer), timing = false, ended = true;
                 continue;
@@ -3421,19 +3567,45 @@ int RecordStagingCopies(Chain* chains[kChains], const bool copy[kChains], const 
         std::swap(b[0].Transition.StateBefore, b[0].Transition.StateAfter);
         std::swap(b[1].Transition.StateBefore, b[1].Transition.StateAfter);
         S.cList->ResourceBarrier(nb, b);
+        if (kShotOf[i] >= 0) shotImg[kShotOf[i]] = img;
         n++;
     }
     if (timing) warp::TimerEnd(warp::kComp, S.cList, timer), ended = true;  // (a warp fell back to the copy)
-    if (FAILED(S.cList->Close())) return 0;  // recording failed (device lost): nothing copied
+    if (shot::Recording()) {
+        auto take = [&](int e, int from, warpdump::Pair& pair, ID3D12Resource** srcs, ID3D12Resource** fields) {
+            warp::FieldView v;
+            if (!shotImg[e] || !warp::GetField(from, e, v)) return false;
+            srcs[e] = chains[e]->staging[from];
+            fields[e] = v.tex;
+            warpdump::Eye& y = pair.eye[e];
+            y.useW = v.useW, y.useH = v.useH;
+            y.texW = v.w, y.texH = v.h;
+            return true;
+        };
+        for (int e = 0; e < 2 && dump; e++)
+            if (dump->pair.seq && (!take(e, set[e], dump->pair, dump->src, dump->field) ||
+                                   (prevSet >= 0 && !take(e, prevSet, dump->prev, dump->prevSrc, dump->prevField))))
+                dump = nullptr;
+        if (dump) written = std::max(written, warpWait);  // (a plain pair's field is read too)
+        shot::Record(S.cList, shotImg, shotWarped, dump);
+    }
+    if (FAILED(S.cList->Close())) {  // recording failed (device lost): nothing copied
+        shot::Submitted(nullptr, 0);
+        return 0;
+    }
     if (written) S.cQueue->Wait(S.fence, written);
     ID3D12CommandList* lists[] = {S.cList};
     S.cQueue->ExecuteCommandLists(1, lists);
     S.cAllocFence[a] = ++S.cFenceValue;
     S.cQueue->Signal(S.cFence, S.cAllocFence[a]);
+    shot::Submitted(S.cFence, S.cAllocFence[a]);
     if (ended) warp::TimerSubmitted(warp::kComp, timer, S.cFence, S.cAllocFence[a]);
     if (warped) S.swFrames++;
     for (int i = 0; i < kChains; i++)
-        if (copy[i]) chains[i]->stagingRead[set[i]] = S.cAllocFence[a];
+        if (copy[i]) {
+            chains[i]->stagingRead[set[i]] = S.cAllocFence[a];
+            if (i < 2 && prevSet >= 0) chains[i]->stagingRead[prevSet] = S.cAllocFence[a];
+        }
     return n;
 }
 
@@ -3601,11 +3773,11 @@ void CompositorFrame()
         const bool pair = pp >= 0;
         // spacewarp=2: with no new pair due, the shown pair is warped again to this headset frame
         const bool eyeImages = pair || SwRewarpSet() >= 0;
-        for (int i = 0; i < 2; i++) copy[i] = eyeImages && chains[i]->handle && chains[i]->staging[kSets - 1];
+        for (int i = 0; i < 2; i++) copy[i] = eyeImages && chains[i]->handle && chains[i]->staging[S.sets - 1];
         // the pair's depth, when it has some (submitDepth)
         // (not for a pair that is warped: its depth is not submitted)
         for (int i = 4; i < 6; i++)
-            copy[i] = pair && S.pub[pp].depth && !S.pub[pp].plain && chains[i]->handle && chains[i]->staging[kSets - 1];
+            copy[i] = pair && S.pub[pp].depth && !S.pub[pp].plain && chains[i]->handle && chains[i]->staging[S.sets - 1];
         copy[2] = chains[2]->staged && chains[2]->handle && chains[2]->staging[0];
         copy[3] = chains[3]->handle && chains[3]->staging[1] && PickHudSet() >= 0;
     }
@@ -3675,15 +3847,61 @@ void CompositorFrame()
         float warpF[2] = {};
         UINT64 warpWait = 0;
         bool eyesOk = true;
+        shot::WarpFrame shotWarp;
+        bool haveShotWarp = false;
         const bool swDebug = g_config.spacewarpDebug == 1;
-        if (es >= 0 && S.pub[es].warp) {
+        // the screenshot key's warp dump: the pair's header
+        auto shotPair = [](const Published& wp, warpdump::Pair& d) {
+            d.frame = wp.frame;
+            d.seq = wp.seq;
+            d.displayTime = wp.displayTime;
+            d.dtGame = wp.dtGame;
+            d.dtRaw = wp.dtRaw;
+            for (int e = 0; e < 2; e++) {
+                const XrPosef& o = wp.pose[e];
+                const float pose[7] = {o.orientation.x, o.orientation.y, o.orientation.z, o.orientation.w,
+                                       o.position.x,    o.position.y,    o.position.z};
+                memcpy(d.eye[e].pose, pose, sizeof(pose));
+                memcpy(d.eye[e].tan, wp.tan[e], sizeof(d.eye[e].tan));
+            }
+        };
+        // spacewarpInterp: between the pair before and this one, seen from this one's eyes (its pose is
+        // submitted), or this one's own image by the plain copy; both eyes alike. (spacewarpDebug=1 draws
+        // the field by the path below)
+        const bool interp = S.interp && !swDebug;
+        InterpPlan plan;
+        if (interp && es >= 0) {
+            plan = PlanInterp(es, fs.predictedDisplayTime);
+            const Published& wp = S.pub[es];
+            warpWait = wp.warpWritten;
+            if (plan.prev >= 0) {
+                warpF[0] = warpF[1] = plan.f;
+                warpWait = std::max(warpWait, S.pub[plan.prev].warpWritten);
+            }
+            if (shot::Recording()) {
+                haveShotWarp = true;
+                shotWarp.displayTime = fs.predictedDisplayTime;
+                shotWarp.interp = true;
+                shotWarp.f[0] = shotWarp.f[1] = plan.f;
+                if (wp.warp) shotPair(wp, shotWarp.pair);
+                if (plan.prev >= 0) shotPair(S.pub[plan.prev], shotWarp.prev);
+            }
+        } else if (es >= 0 && S.pub[es].warp) {
             const Published& wp = S.pub[es];
             const bool can = warp::CanWarp(es, 0, S.chainFormat) && warp::CanWarp(es, 1, S.chainFormat);
             const double dt = std::clamp((double)(fs.predictedDisplayTime - wp.displayTime) * 1e-9, 0.0, kSwMaxExtrap);
             const float f = std::min((float)(dt / wp.dtGame), kSwMaxF);
             // (spacewarpIsolate=1, a test: the field is made at Present, but the eyes are plain copies)
             if (can && (f > 0.01f || swDebug) && g_config.spacewarpIsolate != 1)
-                warpF[0] = warpF[1] = std::max(f, 0.001f), warpWait = wp.warpWritten;
+                warpF[0] = warpF[1] = std::max(f, 0.001f);
+            warpWait = wp.warpWritten;
+            if (can && shot::Recording()) {
+                haveShotWarp = true;
+                shotWarp.displayTime = fs.predictedDisplayTime;
+                shotWarp.debug = swDebug;
+                shotPair(wp, shotWarp.pair);
+                for (int e = 0; e < 2; e++) shotWarp.f[e] = warpF[e];
+            }
             if (!can) {
                 S.swCannot++;
                 if (rewarp) eyesOk = false;
@@ -3698,11 +3916,12 @@ void CompositorFrame()
         bool record[kChains] = {copy[0] && es >= 0 && eyesOk, copy[1] && es >= 0 && eyesOk, copy[2], copy[3] && hs >= 0,
                                 copy[4] && pd, copy[5] && pd};
         const int set[kChains] = {std::max(es, 0), std::max(es, 0), 0, std::max(hs, 0), std::max(ps, 0), std::max(ps, 0)};
-        if (canRecord) copied = RecordStagingCopies(chains, record, idx, set, warpF, warpWait, swDebug);
+        if (canRecord) copied = RecordStagingCopies(chains, record, idx, set, warpF, warpWait, swDebug,
+                                                    haveShotWarp ? &shotWarp : nullptr, plan.prev);
         // nothing recorded (GPU wait gave up, or no pair to show after all): the images stay
         // checked out unwritten (step 4) and the previous images and poses stay in use
         for (int i = 0; i < kChains; i++) written[i] = record[i] && copied > 0;
-        if (rewarp && (written[0] || written[1])) S.swRewarps++;
+        if (rewarp && (written[0] || written[1]) && (!interp || plan.prev >= 0)) S.swRewarps++;
         if ((written[0] || written[1]) && !rewarp) {
             const Published& p = S.pub[ps];
             for (int e = 0; e < 2; e++) {
@@ -3727,6 +3946,16 @@ void CompositorFrame()
             S.shownSeq = p.seq;
             S.swShownSet = ps;
             S.eyeWarp = p.plain;
+        }
+        if (S.interp && (written[0] || written[1])) {
+            S.swFull = interp && plan.prev < 0;
+            S.swPlainWhy = plan.why;
+        }
+        if (interp && S.showStereo && S.eyeValid[0] && S.eyeValid[1]) {  // what this headset frame shows
+            const bool wrote = written[0] || written[1];
+            if (wrote && plan.prev >= 0) S.inInterp++, S.inDelaySum += plan.delay;
+            else if (S.swPlainWhy) S.inPlain++, S.inWhy = S.swPlainWhy;
+            else (wrote ? S.inReal : S.inHeld)++;
         }
         LockControl(tick);
         if (written[2]) {
@@ -4223,13 +4452,23 @@ void LogStats()
                 (unsigned long long)S.swCannot, S.swDtN ? S.swDtSum / S.swDtN * 1000.0 : 0.0,
                 S.swDtN ? S.swDispSum / S.swDtN * 1000.0 : 0.0, ws.fields ? ws.fieldMs / ws.fields : 0.0,
                 ws.warps ? ws.warpMs / ws.warps : 0.0, g_config.spacewarpDebug == 1 ? "; DEBUG VIEW (spacewarpDebug=1)" : "");
+            if (S.interp) {
+                const uint64_t all = S.inInterp + S.inReal + S.inHeld + S.inPlain;
+                Log("  spacewarp interpolation: %llu headset frames: %llu interpolated, %llu the real game frame, %llu held (the next one "
+                    "late), %llu plain (last reason: %s); shown %.1f ms later for it; GPU %.3f ms per headset frame (%.3f ms per interpolated one, both eyes)",
+                    (unsigned long long)all, (unsigned long long)S.inInterp, (unsigned long long)S.inReal, (unsigned long long)S.inHeld,
+                    (unsigned long long)S.inPlain, S.inWhy ? S.inWhy : "-", S.inInterp ? S.inDelaySum / S.inInterp / 1e6 : 0.0,
+                    ws.warps && all ? ws.warpMs / ws.warps * S.inInterp / all : 0.0, ws.warps ? ws.warpMs / ws.warps : 0.0);
+                S.inInterp = S.inReal = S.inHeld = S.inPlain = 0;
+                S.inWhy = nullptr;
+                S.inDelaySum = 0;
+            }
             if (ws.px) {
                 const double px = (double)ws.px;
-                Log("  spacewarp search (every 256th display pixel, %llu sampled): moved %.1f%%, holes filled from the "
-                    "background %.2f%% (of them %.2f%% not filled: a moving part kept its own pixel), nearest-depth pick differs from the plain fixed "
-                    "point %.2f%%",
-                    (unsigned long long)ws.px, 100.0 * ws.moving / px, 100.0 * ws.holes / px, 100.0 * ws.kept / px,
-                    100.0 * ws.picks / px);
+                Log("  spacewarp splat (every 256th display pixel, %llu sampled): moved %.1f%%, a surface blended at its "
+                    "edge %.2f%%, holes filled from the background %.2f%%, nothing found (the pixel's own source) %.3f%%",
+                    (unsigned long long)ws.px, 100.0 * ws.moving / px, 100.0 * ws.edges / px, 100.0 * ws.holes / px,
+                    100.0 * ws.own / px);
             }
             S.swPairs = S.swPairsNo = S.swFrames = S.swRewarps = S.swPlainOnly = S.swCannot = S.swDtN = 0;
             S.swDtSum = S.swDispSum = 0;
@@ -4239,9 +4478,9 @@ void LogStats()
         S.statTurnMax = 0;
         if (S.statLockFrames) {
             const double hz = S.tickPeriod > 0 ? 1e9 / S.tickPeriod : 0;
-            Log("  frame lock: %.1f fps (every %d headset frames at %.1f Hz), image age %d headset frames (%.1f ms); "
+            Log("  frame lock: %.1f fps (every %d headset frames at %.1f Hz), %s; "
                 "pairs on time %llu, late %llu, dropped %llu; game overran its slot %llu times; paced %.1f ms per frame%s",
-                hz / S.pace.N(), S.pace.N(), hz, S.pace.D(), S.pace.D() * S.tickPeriod / 1e6, (unsigned long long)S.statOnTime,
+                hz / S.pace.N(), S.pace.N(), hz, AgeText().c_str(), (unsigned long long)S.statOnTime,
                 (unsigned long long)S.statLate, (unsigned long long)S.statDropped, (unsigned long long)S.statOverrun,
                 S.tLockSleep / n * 1000, S.dashFps ? " [SteamVR dashboard open: capped, N above is the normal one]" : "");
         }
@@ -4385,6 +4624,7 @@ LONGLONG NextSlot(bool stereo)
         t = S.tick + std::max<int64_t>(0, ahead);
     }
     S.slot = t;
+    S.slotN = lockN;
     if (!dash && !held)
         S.pace.Frame(S.tFrameStart.QuadPart ? (double)(now - S.tFrameStart.QuadPart) / QpcPerNs() / 1e6 : 0.0, overrun);
     S.statLockFrames++;
@@ -5126,6 +5366,64 @@ bool NextFrameIsSecondEye()
     if (!S.running || S.vrOff || !S.lastWasStereo || PlanesMode()) return false;  // two planes: no frozen frames
     uint64_t next = S.presentCount + (uint64_t)S.lag;
     return IsSecondOfPair(next);
+}
+
+bool RequestScreenshot(std::string& msg)
+{
+    // the images' descriptions under the state lock; shot::Start (folder, thread) without it, so the
+    // compositor never waits for the file system
+    ID3D12Device* device = nullptr;
+    shot::Target eyes[2], hud, quad;
+    shot::WarpTargets wt;
+    bool stereo = false, haveWarp = false;
+    const char* why = nullptr;
+    {
+        std::lock_guard<std::recursive_mutex> lock(S.mtx);
+        if (!S.session || !S.running || !S.device || S.vrOff) why = "VR is not running";
+        else if (!S.async || !S.compAlive) why = "needs asyncSubmit=1 (the compositor thread)";
+        auto target = [](const Chain& c) {
+            shot::Target t;
+            if (c.handle && !c.images.empty() && c.images[0]) {
+                t.desc = c.images[0]->GetDesc();
+                t.format = S.chainFormat;
+            }
+            return t;
+        };
+        if (!why) {
+            eyes[0] = target(S.eyes[0]), eyes[1] = target(S.eyes[1]), hud = target(S.hud), quad = target(S.quad);
+            stereo = S.showStereo;
+            // the warp dump: the images and fields of a pair that has a field (the sets' are alike)
+            for (int s = 0; s < S.sets && !haveWarp; s++) {
+                warp::FieldView v[2];
+                if (!S.pub[s].warp || !S.eyes[0].staging[s] || !S.eyes[1].staging[s] || !warp::GetField(s, 0, v[0]) ||
+                    !warp::GetField(s, 1, v[1]))
+                    continue;
+                haveWarp = true;
+                wt.format = S.chainFormat;
+                wt.maxWarp = v[0].maxWarp;
+                wt.worldScale = g_config.worldScale > 0 ? g_config.worldScale : 1.0f;
+                wt.fieldW = std::max(v[0].useW, v[1].useW), wt.fieldH = std::max(v[0].useH, v[1].useH);
+                for (int e = 0; e < 2; e++) {
+                    wt.src[e] = S.eyes[e].staging[s]->GetDesc();
+                    wt.field[e] = v[e].tex->GetDesc();
+                }
+            }
+            device = S.device;
+            device->AddRef();  // (a device change may release it meanwhile)
+        }
+    }
+    if (why) {
+        msg = why;
+        Log("screenshot: not taken: %s", why);
+        return false;
+    }
+    const bool ok = shot::Start(device, stereo, eyes, hud, quad, g_config.screenshotFrames, haveWarp ? &wt : nullptr, msg);
+    device->Release();
+    if (!ok) {
+        Log("screenshot: not taken: %s", msg.c_str());
+        return false;
+    }
+    return true;
 }
 
 bool IsCalibrating()

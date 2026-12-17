@@ -33,6 +33,7 @@ Right Alt + numpad 5: reset the head position
         <action name="FS25VR_SSAO" axisType="HALF" />
         <action name="FS25VR_PROJECTION" axisType="HALF" />
         <action name="FS25VR_SETTINGS" axisType="HALF" />
+        <action name="FS25VR_SCREENSHOT" axisType="HALF" />
         <action name="FS25VR_HEAD_LEFT" axisType="HALF" />
         <action name="FS25VR_HEAD_RIGHT" axisType="HALF" />
         <action name="FS25VR_HEAD_FORWARD" axisType="HALF" />
@@ -62,6 +63,9 @@ Right Alt + numpad 5: reset the head position
         </actionBinding>
         <actionBinding action="FS25VR_SETTINGS">
             <binding device="KB_MOUSE_DEFAULT" input="KEY_lalt KEY_s" />
+        </actionBinding>
+        <actionBinding action="FS25VR_SCREENSHOT">
+            <binding device="KB_MOUSE_DEFAULT" input="KEY_lalt KEY_p" />
         </actionBinding>
         <actionBinding action="FS25VR_HEAD_LEFT">
             <binding device="KB_MOUSE_DEFAULT" input="KEY_ralt KEY_KP_4" />
@@ -113,6 +117,10 @@ Right Alt + numpad 5: reset the head position
         <text name="input_FS25VR_SETTINGS">
             <en>VR: settings</en>
             <de>VR: Einstellungen</de>
+        </text>
+        <text name="input_FS25VR_SCREENSHOT">
+            <en>VR: screenshot of the headset view</en>
+            <de>VR: Bildschirmfoto der Headset-Ansicht</de>
         </text>
         <text name="input_FS25VR_HEAD_LEFT">
             <en>VR: head position left</en>

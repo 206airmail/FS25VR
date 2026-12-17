@@ -74,6 +74,9 @@ struct Config {
                                     // in the eyes instead of the warped image (red / green: x / y motion; black: none)
     int   spacewarpIsolate = 0;     // expert test (fs25vr.ini only): with spacewarp=2, 1 records the field pass but the
                                     // headset gets plain copies (no warp draw); 2 records no field pass (nothing warped)
+    bool  spacewarpInterp = true;   // expert (fs25vr.ini only, restart): with spacewarp=2, the headset frames between two game
+                                    // frames are interpolated from both; false pushes the newest one on (less delay, more artefacts)
+    int   screenshotFrames = 4;     // expert (fs25vr.ini only): headset frames saved per screenshot key press (1..16)
     bool  shadowPlaneFix  = true;   // expert (fs25vr.ini only): displayPlanes=4, right-eye sun shadows: every render pass uses
                                     // its own culling view's light data (0 = engine as is, mismatches are logged)
     int   dlssPreset      = 0;      // expert (fs25vr.ini only): DLSS model while the headset runs (needs dlssStereo 1 or 2): 0 = the game's
