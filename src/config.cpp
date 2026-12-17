@@ -84,6 +84,7 @@ const Key kKeys[] = {
     {L"startInVr", kBool, &C.startInVr, 0, 1, true},
     {L"flatDisplay", kInt, &C.flatDisplay, 0, 2, true, kLive},  // read at each VR / flat switch
     {L"profile", kBool, &C.profile, 0, 1, false},
+    {L"passProfile", kBool, &C.passProfile, 0, 1, false},  // expert, ini only (restart)
     {L"forceRender", kBool, &C.forceRender, 0, 1, false},
     {L"debugEyeCant", kFloat, &C.debugEyeCant, -30.0f, 30.0f, false},
     {L"deferPatches", kBool, &C.deferPatches, 0, 1, false},
@@ -94,6 +95,10 @@ const Key kKeys[] = {
     {L"spacewarpInterp", kBool, &C.spacewarpInterp, 0, 1, false},  // expert, ini only; read when the session starts
     {L"screenshotFrames", kInt, &C.screenshotFrames, 1, 16, false},  // expert, ini only; read at each screenshot key
     {L"shadowPlaneFix", kBool, &C.shadowPlaneFix, 0, 1, false},  // expert, ini only (restart)
+    {L"dlssPreset", kInt, &C.dlssPreset, 0, 13, false},  // expert, ini only (restart); checked in LoadConfig
+    {L"aoProjectionFix", kBool, &C.aoProjectionFix, 0, 1, false},  // expert, ini only (restart)
+    {L"depthOfField", kBool, &C.depthOfField, 0, 1, false},  // expert, ini only (restart)
+    {L"lensFlare", kBool, &C.lensFlare, 0, 1, false},  // expert, ini only (restart)
 };
 
 // Keys of older versions that are gone (no effect now): skipped without a warning. The four fixed
@@ -479,6 +484,12 @@ void LoadConfig()
 
     Log("config: hudLayer=%d hudFollow=%d (%.0f deg) hud=%.2fm away, %.1f deg = %.2fm wide, %.2fm up", C.hudLayer, C.hudFollow,
         C.hudFollowAngle, C.hudDistance, C.hudSize, C.hudWidth, C.hudHeight);
+    if (const int p = C.dlssPreset; p != 0 && p != 5 && p != 6 && p < 10) {  // presets that are gone or mean the default
+        Log("config: dlssPreset=%d is no usable preset (5, 6, 10 to 13); left to the game", p);
+        C.dlssPreset = 0;
+    }
+    Log("config: dlssPreset=%d aoProjectionFix=%d depthOfField=%d lensFlare=%d", C.dlssPreset, C.aoProjectionFix,
+        C.depthOfField, C.lensFlare);
     Log("config: menu screen %.2fm away, %.1f deg = %.2fm wide", C.menuDistance, C.menuSize, C.menuWidth);
     Log("config: enabled=%d forceNoVsync=%d presentLag=%d worldScale=%.2f menu=%.1fm/%.1fm fitWindow=%d syncEyes=%d/%d eyeOrder=%d symmetric=%d async=%d turn=%d displayPlanes=%d dlssStereo=%d frameLock=%d dashboardFps=%d dashboardHold=%d spacewarp=%d spacewarpInterp=%d eyeCant=%.1f debug=%d",
         C.enabled, C.forceNoVsync, C.presentLag, C.worldScale, C.menuDistance, C.menuWidth, C.fitWindow, C.syncEyes,

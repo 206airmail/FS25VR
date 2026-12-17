@@ -19,6 +19,7 @@
 #include "framelock.h"
 #include "log.h"
 #include "profile.h"
+#include "passprofile.h"
 #include "rendermodels.h"
 #include "shot.h"
 #include "window.h"
@@ -3048,6 +3049,7 @@ void OnSwapChainCreated(ID3D12CommandQueue* queue, IDXGISwapChain* swap)
         // the profiler's queries, lists and fence stay bound to the old queue (and could wait on
         // it if it hangs): it is off for the rest of the session
         prof::Disable();
+        passprof::Disable();
         // The compositor uses the session, spaces, swapchains and its GPU objects outside the
         // state lock: it must be out of CompositorFrame before any of them goes away. The old
         // queue must then finish everything we queued on it: the allocator rings and fences are
@@ -3080,6 +3082,7 @@ void OnSwapChainCreated(ID3D12CommandQueue* queue, IDXGISwapChain* swap)
     Log("swap chain created (queue %p, device %p)", queue, dev);
     prof::Init(dev, queue);
     prof::HookQueue(queue);
+    passprof::Init(dev, queue);
     fov::OnSwapChainCreated(dev, queue);
 }
 
@@ -3121,6 +3124,7 @@ void OnPresent(IDXGISwapChain* swap)
         S.tGame += S.cur.game;
     }
     prof::GameWorkDone(S.curFrame);
+    passprof::EndFrame();
     OnPresentImpl(swap, onPresentStart);
     prof::VrWorkDone(S.curFrame);
     S.tPresentStart = Now();

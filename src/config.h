@@ -49,6 +49,7 @@ struct Config {
     bool  submitDepth     = false;  // each eye's scene depth (the DLSS depth input) goes to the runtime with the eyes (XR_KHR_composition_layer_depth, depth.h)
     int   turnReprojection = 1;     // headset smooths turns: 0 off, 1 on foot, 2 also vehicles/other cameras
     bool  profile         = false;  // GPU timestamps + per-frame CSV
+    bool  passProfile     = false;  // expert: GPU time of each engine render pass, logged every 10 s (passprofile.h)
     bool  forceRender     = false;  // debug: do the full VR copy even when the headset is idle
     int   displayPlanes   = 0;      // experimental: 1 = IDisplay pass-through probe, 2 = two planes side by side, 3 = 2 + plane origin offset,
                                     // 4 = headset: both eyes in one frame (falls back to alternating eyes)
@@ -78,6 +79,11 @@ struct Config {
     int   screenshotFrames = 4;     // expert (fs25vr.ini only): headset frames saved per screenshot key press (1..16)
     bool  shadowPlaneFix  = true;   // expert (fs25vr.ini only): displayPlanes=4, right-eye sun shadows: every render pass uses
                                     // its own culling view's light data (0 = engine as is, mismatches are logged)
+    int   dlssPreset      = 0;      // expert (fs25vr.ini only): DLSS model while the headset runs (needs dlssStereo 1 or 2): 0 = the game's
+                                    // (NVIDIA's default), 5 = E, 6 = F (older, faster), 10 = J, 11 = K, 12 = L, 13 = M
+    bool  aoProjectionFix = true;   // expert (fs25vr.ini only): XeGTAO uses the off-centre projection (symmetricFrustum=0), see engineview.cpp
+    bool  depthOfField    = false;  // expert (fs25vr.ini only): the game's depth of field while the headset runs (0 = off in VR)
+    bool  lensFlare       = false;  // expert (fs25vr.ini only): the game's lens flare while the headset runs (0 = off in VR)
     float debugEyeCant    = 0;      // debug (displayPlanes=4): turn each eye outward by this many degrees, rendered and submitted
     bool  deferPatches    = false;  // debug: skip the load-time engine scan (simulates a DRM-wrapped exe)
     bool  debugLog        = false;  // verbose per-frame logging

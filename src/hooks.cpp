@@ -6,6 +6,8 @@
 #include "game.h"
 #include "display.h"
 #include "upscaler.h"
+#include "engineview.h"
+#include "passprofile.h"
 #include "sync.h"
 
 #include <windows.h>
@@ -63,6 +65,7 @@ HRESULT STDMETHODCALLTYPE Hook_Present(IDXGISwapChain* self, UINT sync, UINT fla
     // (retried only while the descriptor still differs), and a +0x215 reset seen once is ignored
     WatchUpscalerTargets();
     vr::OnPresent(self);
+    UpdateEngineView();  // after a pending VR/flat switch was applied
     HRESULT hr = o_Present(self, SyncInterval(sync), flags);
     vr::OnPostPresent();
     t_inPresent--;
@@ -76,6 +79,7 @@ HRESULT STDMETHODCALLTYPE Hook_Present1(IDXGISwapChain1* self, UINT sync, UINT f
     t_inPresent++;
     WatchUpscalerTargets();  // threading: as in Hook_Present
     vr::OnPresent(self);
+    UpdateEngineView();  // after a pending VR/flat switch was applied
     HRESULT hr = o_Present1(self, SyncInterval(sync), flags, params);
     vr::OnPostPresent();
     t_inPresent--;
@@ -163,8 +167,10 @@ void LateGameInit()
     InstallGamePatches(true);
     InstallEyeSync(true);
     InstallDisplayPlanes(true);
+    passprof::Install();
     InstallUpscalerHooks(true);
     InstallUpscalerTargetWatch(true);
+    InstallEngineView(true);
     CheckProfileDir();
     InstallWindowHooks();  // re-applies import hooks a wrapper may have overwritten
 }
