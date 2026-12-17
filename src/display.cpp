@@ -42,6 +42,7 @@
 #include "hooks.h"
 #include "log.h"
 #include "passprofile.h"
+#include "window.h"
 #include "xr.h"
 
 #include <windows.h>
@@ -255,13 +256,19 @@ bool S_PlaneActive(Wrapper* w, uint32_t plane)
 // texture ([rsi+0x2380]) instead of the overlay.
 void*    g_hudRet = nullptr;       // return address of the 0x3EA780 +0x48 call (manager in rsi)
 void*    g_hudRet2 = nullptr;      // return address of the 0x6155B0 +0x48 call (manager in rbx)
-// Overlay begin (rva 0x3EA280) sets the overlay's aspect (manager+0x4A58, used e.g. for rotated
-// elements: minimap icons, clock hands) to the overlay texture's w/h, then to +0x68 of the first
-// plane whose +0x48 is non-zero. On the HUD layer the overlay is shown at the texture's own aspect
-// (the window's), not an eye's: +0x48 answers 0 there so the w/h stays. Decided before the frame's
-// capture: on a frame where the capture then fails (first frame, overlay resize) the HUD goes into
-// the eye images with the window's aspect for rotated elements (accepted: such frames are rare).
+// Overlay begin (rva 0x3EA280) sets the overlay's aspect (manager+0x4A58, used for rotated
+// elements: the speedometer's tick segments, minimap icons, clock hands, rotated text) to the
+// overlay texture's w/h, then to +0x68(plane, 0) of the first plane whose +0x48 is non-zero. On the
+// HUD layer the panel shows the overlay at the UI's shape (the game's start size, UiSize; see
+// UiStretch in xr.cpp), not the texture's (the window's) nor an eye's: +0x48 answers as it is there
+// and the +0x68 call that follows a non-zero answer (g_aspectSetRet) answers the UI's w/h (the
+// panel's shape as long as UiStretch is within its clamp, i.e. any sane window). Without that call site
+// (or the UI size) +0x48 answers 0 so the texture's w/h stays. Decided before the frame's capture:
+// on a frame where the capture then fails (first frame, overlay resize) the HUD goes into the eye
+// images with the UI's aspect for rotated elements (accepted: such frames are rare).
 void*    g_aspectRet = nullptr;    // return address of that +0x48 call (rva 0x3EA6BD)
+void*    g_aspectSetRet = nullptr; // return address of the +0x68 call after it (rva 0x3EA6DC)
+bool     g_uiAspectNext = false;   // that +0x68 call answers the UI's aspect
 uint32_t g_overlayOff = 0;         // manager offset of the overlay texture pointer
 uint32_t g_hudFrame = ~0u;         // g_frame the result below is for (both planes ask)
 bool     g_hudStrip = false;
@@ -344,10 +351,20 @@ int S_Composite(Wrapper* w, uint32_t plane, uintptr_t rsi, uintptr_t rbx)
     }
     if (mgr && g_mode == 4 && g_stereo && plane < 2 && r && StripHud((const BYTE*)mgr))
         r = 0;
-    if (g_aspectRet && ret == g_aspectRet && g_mode == 4 && g_stereo && r && vr::HudCaptureAllowed()) {
-        static bool logged = false;
-        if (!logged) logged = true, Log("HUD layer: overlay aspect kept at the overlay texture's (window) aspect");
-        r = 0;
+    if (g_aspectRet && ret == g_aspectRet) {
+        g_uiAspectNext = false;
+        if (g_mode == 4 && g_stereo && r && vr::HudCaptureAllowed()) {
+            UINT uw = 0, uh = 0;
+            const bool ui = g_aspectSetRet && UiSize(uw, uh) && uw && uh;
+            static int logged = -1;
+            if (logged != (int)ui) {
+                logged = (int)ui;
+                if (ui) Log("HUD layer: overlay aspect set to the UI's %ux%u (%.4f), the HUD panel's shape", uw, uh, (float)uw / (float)uh);
+                else Log("HUD layer: overlay aspect kept at the overlay texture's (window) aspect");
+            }
+            if (ui) g_uiAspectNext = true;
+            else r = 0;
+        }
     }
     if (Verbose()) Log("display +0x48 composite(%u) -> %d", plane, r);
     return r;
@@ -433,7 +450,12 @@ float S_Aspect(Wrapper* w, uint32_t plane, uintptr_t flag)
     Count(13);
     float r = ((float (*)(void*, uint32_t, uintptr_t))RealVt()[13])(w->real, plane, flag);
     float out = r;
-    if (g_mode == 4 && g_stereo)
+    UINT uw = 0, uh = 0;
+    const bool uiAspect = g_aspectSetRet && RETURN_ADDRESS() == g_aspectSetRet && g_uiAspectNext;
+    if (uiAspect) g_uiAspectNext = false;
+    if (uiAspect && UiSize(uw, uh) && uw && uh)
+        out = (float)uw / (float)uh;  // the overlay's aspect on the HUD layer (see S_Composite)
+    else if (g_mode == 4 && g_stereo)
         out = (float)Plane(plane).w / (float)Plane(plane).h;
     else if (TwoPlanes())
         out = r * 0.5f;
@@ -676,7 +698,7 @@ void BuildVtable()
     g_vtbl[7] = (void*)S_NumPlanes;
     g_vtbl[8] = (void*)S_PlaneActive;
     static void* compositeStub = MakeCompositeStub();
-    if (!compositeStub) g_hudRet = g_hudRet2 = g_aspectRet = nullptr;  // the slot's extra arguments are then garbage: never read
+    if (!compositeStub) g_hudRet = g_hudRet2 = g_aspectRet = g_aspectSetRet = nullptr;  // the slot's extra arguments are then garbage: never read
     g_vtbl[9] = compositeStub ? compositeStub : (void*)S_Composite;
     g_vtbl[10] = (void*)S_Mode;
     g_vtbl[11] = (void*)S_Frustum;
@@ -899,9 +921,18 @@ void FindHudSites()
     // mov rcx,r14; call [rax+48h]  (the aspect loop's first +0x48 query)
     static const BYTE kAspectLoop[] = {0x49, 0x8B, 0x06, 0xFF, 0x50, 0x38, 0x85, 0xC0, 0x74};
     static const BYTE kAspectCall[] = {0x49, 0x8B, 0x06, 0x8B, 0xD3, 0x49, 0x8B, 0xCE, 0xFF, 0x50, 0x48};
-    if (memcmp(begin + 35, kAspectLoop, sizeof(kAspectLoop)) == 0 && memcmp(begin + 45, kAspectCall, sizeof(kAspectCall)) == 0)
+    // after it: mov r9,[r14]; mov rcx,r14; test eax,eax; jne +0Ch; (inc ebx; call [r9+38h]; cmp ebx,eax;
+    // jb; jmp); xor r8d,r8d; mov edx,ebx; call [r9+68h]; movss [rdi+4A58h],xmm0
+    static const BYTE kAspectHead[] = {0x4D, 0x8B, 0x0E, 0x49, 0x8B, 0xCE, 0x85, 0xC0, 0x75, 0x0C};
+    static const BYTE kAspectSet[] = {0x45, 0x33, 0xC0, 0x8B, 0xD3, 0x41, 0xFF, 0x51, 0x68, 0xF3, 0x0F, 0x11, 0x87};
+    if (memcmp(begin + 35, kAspectLoop, sizeof(kAspectLoop)) == 0 && memcmp(begin + 45, kAspectCall, sizeof(kAspectCall)) == 0) {
         g_aspectRet = begin + 56;
-    else
+        if (memcmp(begin + 56, kAspectHead, sizeof(kAspectHead)) == 0 && memcmp(begin + 78, kAspectSet, sizeof(kAspectSet)) == 0 &&
+            *(const uint32_t*)(begin + 91) == *(const uint32_t*)(begin + 31))  // the same aspect field
+            g_aspectSetRet = begin + 87;
+        else
+            Log("HUD layer: overlay aspect store not found; rotated HUD elements may look squeezed on the panel");
+    } else
         Log("HUD layer: overlay aspect query not found; rotated HUD elements may look stretched on the panel");
     // 0x6155B0: mov r9,[rsi+1B20h]; mov rbx,rax (the manager getter's result); test r9,r9; je;
     // mov rcx,[r9]; mov edx,[rsi+1B30h]; mov r8,[rcx+48h]; mov rcx,r9; call r8; test eax,eax; je;
@@ -912,8 +943,9 @@ void FindHudSites()
         g_hudRet2 = call2 + 34;
     else
         Log("HUD layer: post-processing composite not found; with post-processing on the HUD stays in the eye images");
-    Log("HUD layer: overlay texture at manager+0x%X, composite queries return to exe+%llx and exe+%llx, aspect query to exe+%llx",
-        g_overlayOff, Rva(g_hudRet), g_hudRet2 ? Rva(g_hudRet2) : 0ull, g_aspectRet ? Rva(g_aspectRet) : 0ull);
+    Log("HUD layer: overlay texture at manager+0x%X, composite queries return to exe+%llx and exe+%llx, aspect query to exe+%llx (store exe+%llx)",
+        g_overlayOff, Rva(g_hudRet), g_hudRet2 ? Rva(g_hudRet2) : 0ull, g_aspectRet ? Rva(g_aspectRet) : 0ull,
+        g_aspectSetRet ? Rva(g_aspectSetRet) : 0ull);
 }
 
 // ---------------------------------------------------------------------------------------------
